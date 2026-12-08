@@ -1,0 +1,207 @@
+"""tinytrack: minimalist, encrypted, cluster-native experiment tracker."""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import secrets
+import time
+from typing import Any, Mapping, Optional, Sequence
+
+from tinytrack._native import PyWriter
+
+__all__ = ["Run", "init"]
+
+_ACTIVE_RUNS: set["Run"] = set()
+
+
+def _atexit_flush() -> None:
+    for run in list(_ACTIVE_RUNS):
+        try:
+            run.finish("finished")
+        except Exception:
+            pass
+
+
+atexit.register(_atexit_flush)
+
+
+def _env_int(names: Sequence[str], default: int) -> int:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val.strip():
+            try:
+                return int(val.strip())
+            except ValueError:
+                pass
+    return default
+
+
+def _to_float(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    item = getattr(value, "item", None)
+    if callable(item):
+        return float(item())
+    return float(value)
+
+
+def _sanitize_shard(worker_id: str) -> str:
+    cleaned = "".join(
+        c if (c.isalnum() or c in ("-", "_")) else "_" for c in worker_id
+    )
+    return f"w_{cleaned or 'worker'}"
+
+
+class Run:
+    """Handle to a tinytrack run (or a zero-cost no-op on non-logging ranks)."""
+
+    def __init__(
+        self,
+        writer: Optional[PyWriter],
+        *,
+        project: str,
+        run_id: str,
+        dir: str,
+        shard: str,
+        rank: int,
+        local_rank: int,
+        world_size: int,
+    ) -> None:
+        self._writer = writer
+        self._finished = writer is None
+        self.enabled = writer is not None
+        self.project = project
+        self.id = run_id
+        self.dir = dir
+        self.shard = shard
+        self.rank = rank
+        self.local_rank = local_rank
+        self.world_size = world_size
+        self.run_dir: Optional[str] = writer.run_dir_name() if writer is not None else None
+        if writer is not None:
+            _ACTIVE_RUNS.add(self)
+
+    def log(self, metrics: Mapping[str, Any], step: int) -> None:
+        if self._writer is None or self._finished:
+            return
+        pairs = [(str(k), _to_float(v)) for k, v in metrics.items()]
+        if pairs:
+            self._writer.log_scalars(int(step), pairs)
+
+    def log_image(
+        self,
+        name: str,
+        data: bytes,
+        step: int,
+        mime: str = "image/png",
+    ) -> None:
+        if self._writer is None or self._finished:
+            return
+        self._writer.log_media(int(step), str(name), str(mime), bytes(data))
+
+    def summary(self, metrics: Mapping[str, Any]) -> None:
+        if self._writer is None or self._finished:
+            return
+        self._writer.set_summary(json.dumps(dict(metrics), default=str))
+
+    def flush(self) -> None:
+        if self._writer is None or self._finished:
+            return
+        self._writer.flush()
+
+    def finish(self, state: str = "finished") -> None:
+        if self._writer is None or self._finished:
+            return
+        self._finished = True
+        _ACTIVE_RUNS.discard(self)
+        self._writer.finish(state)
+
+    def __enter__(self) -> "Run":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if exc_type is None:
+            state = "finished"
+        elif issubclass(exc_type, KeyboardInterrupt):
+            state = "preempted"
+        else:
+            state = "crashed"
+        self.finish(state)
+        return False
+
+
+def init(
+    dir: Optional[str] = None,
+    project: str = "default",
+    id: Optional[str] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    tags: Optional[Sequence[str]] = None,
+    mode: str = "rank0",
+    enabled: Optional[bool] = None,
+    worker_id: Optional[str] = None,
+    key_file: Optional[str] = None,
+    encrypt: Optional[bool] = None,
+    flush_secs: float = 2.0,
+) -> Run:
+    """Initialize a tinytrack run (returns a no-op Run on non-logging ranks)."""
+    if mode not in ("rank0", "per_node", "all_ranks"):
+        raise ValueError(f"invalid mode {mode!r}; expected 'rank0', 'per_node', or 'all_ranks'")
+
+    rank = _env_int(("RANK", "SLURM_PROCID", "OMPI_COMM_WORLD_RANK"), 0)
+    local_rank = _env_int(("LOCAL_RANK", "SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK"), 0)
+    world_size = _env_int(("WORLD_SIZE", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE"), 1)
+
+    if enabled is not None:
+        is_enabled = bool(enabled)
+    elif mode == "rank0":
+        is_enabled = rank == 0
+    elif mode == "per_node":
+        is_enabled = rank == 0 or local_rank == 0
+    else:  # "all_ranks"
+        is_enabled = True
+
+    root_dir = str(dir or os.environ.get("TINYTRACK_DIR") or "./runs")
+    run_id = id if id is not None else f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+    shard = _sanitize_shard(worker_id) if worker_id is not None else f"r{rank:04d}"
+
+    if not is_enabled:
+        return Run(
+            None,
+            project=project,
+            run_id=run_id,
+            dir=root_dir,
+            shard=shard,
+            rank=rank,
+            local_rank=local_rank,
+            world_size=world_size,
+        )
+
+    config_json = json.dumps(dict(config) if config is not None else {}, default=str)
+    tag_list = [str(t) for t in (tags or ())]
+    flush_ms = max(1, int(flush_secs * 1000))
+    write_meta = (rank == 0) or (enabled is True) or (worker_id is not None)
+
+    writer = PyWriter.open(
+        root_dir=root_dir,
+        project=project,
+        run_id=run_id,
+        shard=shard,
+        config_json=config_json,
+        tags=tag_list,
+        key_file=str(key_file) if key_file is not None else None,
+        encrypt=encrypt,
+        flush_interval_ms=flush_ms,
+        write_meta=write_meta,
+    )
+    return Run(
+        writer,
+        project=project,
+        run_id=run_id,
+        dir=root_dir,
+        shard=shard,
+        rank=rank,
+        local_rank=local_rank,
+        world_size=world_size,
+    )

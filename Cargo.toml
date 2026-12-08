@@ -1,0 +1,32 @@
+[package]
+name = "tinytrack"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Minimalist, encrypted, cluster-native experiment tracker"
+
+[lib]
+name = "tinytrack"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "tinytrack-server"
+path = "src/bin/server.rs"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+server = ["dep:tiny_http"]
+python = ["dep:pyo3"]
+gpu = ["dep:nvml-wrapper"]
+
+[dependencies]
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+crossbeam-channel = "0.5"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = { version = "0.12", optional = true }
+pyo3 = { version = "0.22", features = ["extension-module"], optional = true }
+nvml-wrapper = { version = "0.10", optional = true }

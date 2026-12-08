@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinytrack</title>
+<style>
+  :root {
+    --bg: #fafafa; --surface: #fff; --ink: #111827; --ink-2: #4b5563; --ink-3: #9ca3af;
+    --line: #e5e7eb; --line-soft: #f3f4f6; --accent: #2563eb; --accent-soft: #eff6ff;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+  .app { display: grid; grid-template-columns: 270px 1fr; height: 100vh; overflow: hidden; }
+  aside { background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .brand { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .brand-title { font-weight: 600; font-size: 14px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 7px; }
+  .brand-dot { width: 8px; height: 8px; border-radius: 2px; background: var(--accent); }
+  .pill { font: 11px/1 var(--mono); color: var(--ink-2); background: var(--line-soft); padding: 3px 6px; border-radius: 4px; }
+  .filters { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+  .filters input, .filters select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); font: 12px var(--sans); outline: none; }
+  .filters input:focus, .filters select:focus { border-color: var(--accent); background: var(--surface); }
+  .sel-bar { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-3); padding-top: 2px; }
+  .link-btn { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
+  .link-btn:hover { text-decoration: underline; }
+  .run-list { overflow-y: auto; flex: 1; padding: 6px; }
+  .run-item { display: grid; grid-template-columns: 14px 10px 1fr; align-items: start; gap: 7px; padding: 7px 8px; border-radius: 6px; cursor: pointer; }
+  .run-item:hover { background: var(--bg); }
+  .run-item input { margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
+  .swatch { width: 8px; height: 8px; border-radius: 50%; margin-top: 4px; flex-shrink: 0; display: inline-block; }
+  .run-meta { min-width: 0; }
+  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .run-id { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .run-sub { display: flex; gap: 6px; margin-top: 2px; font: 11px var(--mono); color: var(--ink-3); flex-wrap: wrap; }
+  .badge { font: 10px/1 var(--mono); padding: 2px 5px; border-radius: 3px; border: 1px solid transparent; }
+  .b-running { color: var(--accent); background: var(--accent-soft); border-color: #bfdbfe; }
+  .b-finished { color: #047857; background: #ecfdf5; border-color: #a7f3d0; }
+  .b-preempted { color: #b45309; background: #fffbeb; border-color: #fde68a; }
+  .b-crashed { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 9px 18px; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .ctrl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+  .ctrl input[type=range] { width: 92px; accent-color: var(--accent); cursor: pointer; }
+  .ctrl input[type=checkbox] { accent-color: var(--accent); cursor: pointer; margin: 0; }
+  .mono { font-family: var(--mono); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+  .seg button { border: none; background: var(--surface); color: var(--ink-2); padding: 3px 8px; font: 11px var(--sans); cursor: pointer; }
+  .seg button.active { background: var(--accent); color: #fff; }
+  .spacer { flex: 1; }
+  .btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink); padding: 4px 9px; border-radius: 5px; font: 12px var(--sans); cursor: pointer; }
+  .btn:hover { border-color: #d1d5db; background: var(--bg); }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+  .live-dot.on { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,.18); }
+  .content { flex: 1; overflow-y: auto; padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 22px; }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 7px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+  .sec-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-2); display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+  th { font: 500 11px var(--sans); color: var(--ink-2); background: var(--bg); border-bottom: 1px solid var(--line); }
+  tr.diff td { background: #f8fafc; }
+  tr.diff td:first-child { color: var(--accent); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
+  .chart-card { padding: 10px 12px 8px; }
+  .chart-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
+  .chart-name { font: 500 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chart-stat { font: 11px var(--mono); color: var(--ink-3); flex-shrink: 0; }
+  .chart-box { width: 100%; height: 196px; }
+  .chart-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  .tooltip { position: fixed; pointer-events: none; z-index: 50; display: none; min-width: 150px; background: rgba(17,24,39,.94); color: #f9fafb; border-radius: 6px; padding: 7px 9px; font: 11px/1.45 var(--mono); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+  .tt-head { color: #9ca3af; border-bottom: 1px solid rgba(255,255,255,.12); padding-bottom: 3px; margin-bottom: 4px; }
+  .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .tt-lbl { display: inline-flex; align-items: center; gap: 5px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .media-group { padding: 12px; margin-bottom: 12px; }
+  .media-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+  .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+  .media-tile { border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--bg); }
+  .media-tile img { width: 100%; height: 150px; object-fit: contain; display: block; background: #111827; cursor: zoom-in; }
+  .media-cap { padding: 5px 8px; display: flex; justify-content: space-between; gap: 6px; font: 11px var(--mono); color: var(--ink-2); background: var(--surface); border-top: 1px solid var(--line-soft); }
+  .empty { margin: auto; max-width: 440px; text-align: center; padding: 36px 24px; }
+  .empty h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
+  .empty p { margin: 0 0 14px; color: var(--ink-2); }
+  .empty pre { text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; font: 11.5px/1.5 var(--mono); overflow-x: auto; }
+  .muted { color: var(--ink-3); font-size: 12px; }
+  @media (max-width: 780px) { .app { grid-template-columns: 1fr; } aside { max-height: 36vh; border-right: none; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand">
+      <span class="brand-title"><span class="brand-dot"></span>tinytrack</span>
+      <span class="pill" id="runCount">0 runs</span>
+    </div>
+    <div class="filters">
+      <input id="searchInput" type="search" placeholder="Filter runs, tags, projects...">
+      <select id="projectFilter"><option value="">All projects</option></select>
+      <div class="sel-bar">
+        <span id="selSummary">0 selected</span>
+        <span><button class="link-btn" id="selAll">All</button> · <button class="link-btn" id="selNone">None</button></span>
+      </div>
+    </div>
+    <div class="run-list" id="runList"></div>
+  </aside>
+  <main>
+    <div class="controls">
+      <label class="ctrl">EMA <input id="emaSlider" type="range" min="0" max="0.99" step="0.01" value="0"> <span class="mono" id="emaVal">0.00</span></label>
+      <label class="ctrl"><input id="logY" type="checkbox"> Log Y</label>
+      <div class="ctrl">X <span class="seg"><button id="xStep" class="active" type="button">Step</button><button id="xTime" type="button">Rel Time</button></span></div>
+      <label class="ctrl"><input id="showPreempted" type="checkbox"> Show preempted tails</label>
+      <span class="spacer"></span>
+      <label class="ctrl"><span class="live-dot on" id="liveDot"></span><input id="liveToggle" type="checkbox" checked> Live 2s</label>
+      <button class="btn" id="refreshBtn" type="button">Refresh</button>
+    </div>
+    <div class="content" id="content"></div>
+  </main>
+</div>
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+(() => {
+  const PALETTE = ["#2563eb","#dc2626","#059669","#d97706","#7c3aed","#0891b2","#db2777","#4f46e5","#65a30d","#ea580c"];
+  const S = {
+    runs: [], deselected: new Set(), search: "", project: "",
+    ema: 0, logY: false, xMode: "step", showPreempted: false, live: true,
+    diffOnly: false, collapsed: new Set(), mediaStepIdx: {}, mediaIndex: new Map(),
+    series: new Map(), colorMap: new Map(), reqSeq: 0, charts: new Map(),
+  };
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  const runColor = (d) => (S.colorMap.has(d) || S.colorMap.set(d, PALETTE[S.colorMap.size % PALETTE.length]), S.colorMap.get(d));
+
+  function fmtNum(v) {
+    if (!Number.isFinite(v)) return "—";
+    const a = Math.abs(v);
+    if (a === 0) return "0";
+    if (a >= 1e6 || a < 1e-3) return v.toExponential(2);
+    if (a >= 1e4) return (v / 1e3).toFixed(1) + "k";
+    return Number(v.toPrecision(4)).toString();
+  }
+  function fmtDur(s) { return s < 60 ? s.toFixed(s < 10 ? 1 : 0) + "s" : s < 3600 ? (s / 60).toFixed(1) + "m" : (s / 3600).toFixed(2) + "h"; }
+  function ago(ms) {
+    if (!ms) return "";
+    const d = Math.max(0, (Date.now() - ms) / 1000);
+    return d < 60 ? Math.floor(d) + "s ago" : d < 3600 ? Math.floor(d / 60) + "m ago" : d < 86400 ? Math.floor(d / 3600) + "h ago" : Math.floor(d / 86400) + "d ago";
+  }
+  function flatten(obj, prefix = "", out = {}) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) { if (prefix) out[prefix] = obj; return out; }
+    for (const [k, v] of Object.entries(obj)) {
+      const key = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === "object" && !Array.isArray(v)) flatten(v, key, out); else out[key] = v;
+    }
+    return out;
+  }
+  function filteredRuns() {
+    const q = S.search.trim().toLowerCase();
+    return S.runs.filter((r) => (!S.project || r.project === S.project) && (!q || `${r.id} ${r.project} ${r.run_dir} ${(r.tags || []).join(" ")} ${r.status}`.toLowerCase().includes(q)));
+  }
+  const selectedRuns = () => filteredRuns().filter((r) => !S.deselected.has(r.run_dir));
+
+  function renderSidebar() {
+    const projects = [...new Set(S.runs.map((r) => r.project).filter(Boolean))].sort();
+    const pf = $("projectFilter");
+    pf.innerHTML = `<option value="">All projects</option>` + projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+    pf.value = projects.includes(S.project) ? S.project : (S.project = "");
+    const list = filteredRuns(), sel = list.filter((r) => !S.deselected.has(r.run_dir));
+    $("runCount").textContent = `${S.runs.length} ${S.runs.length === 1 ? "run" : "runs"}`;
+    $("selSummary").textContent = `${sel.length} of ${list.length} selected`;
+    $("runList").innerHTML = list.length ? list.map((r) => {
+      const st = ["running","finished","preempted","crashed"].includes(r.status) ? r.status : "running";
+      return `<label class="run-item">
+        <input type="checkbox" data-run="${esc(r.run_dir)}" ${S.deselected.has(r.run_dir) ? "" : "checked"}>
+        <span class="swatch" style="background:${runColor(r.run_dir)}"></span>
+        <span class="run-meta">
+          <span class="run-top"><span class="run-id" title="${esc(r.id)}">${esc(r.id || r.run_dir)}</span><span class="badge b-${st}">${st}</span></span>
+          <span class="run-sub">${!S.project && r.project ? `<span>${esc(r.project)}</span>` : ""}<span>a${r.attempts || 1}</span><span>${ago(r.updated_ms)}</span></span>
+        </span>
+      </label>`;
+    }).join("") : `<div class="muted" style="padding:14px 8px">No matching runs.</div>`;
+  }
+
+  function renderConfigSection(runs) {
+    const maps = runs.map((r) => flatten(r.config || {}));
+    const keys = [...new Set(maps.flatMap(Object.keys))].sort();
+    const rows = keys.map((k) => {
+      const vals = maps.map((m) => (k in m ? JSON.stringify(m[k]) : "—"));
+      return { k, vals, differs: new Set(vals).size > 1 };
+    });
+    const shown = S.diffOnly ? rows.filter((r) => r.differs) : rows;
+    const isCol = S.collapsed.has("__config__");
+    const body = isCol ? "" : (shown.length ? `<div class="card table-wrap"><table>
+      <thead><tr><th>Hyperparameter</th>${runs.map((r) => `<th><span class="swatch" style="margin:0 5px 0 0;background:${runColor(r.run_dir)}"></span>${esc(r.id)}</th>`).join("")}</tr></thead>
+      <tbody>${shown.map((r) => `<tr class="${r.differs ? "diff" : ""}"><td>${esc(r.k)}</td>${r.vals.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody>
+    </table></div>` : `<div class="muted">${keys.length ? "All hyperparameters match across selected runs." : "No config hyperparameters logged."}</div>`);
+    return `<section><div class="sec-head">
+      <div class="sec-title" data-toggle="__config__">${isCol ? "▸" : "▾"} Config <span class="pill">${shown.length}/${keys.length}</span></div>
+      <label class="ctrl"><input type="checkbox" id="diffOnly" ${S.diffOnly ? "checked" : ""}> Diff only</label>
+    </div>${body}</section>`;
+  }
+
+  function mediaTilesHtml(metric, runs, entries, targetStep) {
+    return runs.map((r) => {
+      const items = entries.filter((e) => e.run.run_dir === r.run_dir && e.item.step <= targetStep);
+      if (!items.length) return "";
+      items.sort((a, b) => b.item.step - a.item.step);
+      const it = items[0].item;
+      const url = `/api/media/${encodeURIComponent(r.run_dir)}/${it.rel_path.split("/").map(encodeURIComponent).join("/")}`;
+      const prev = (it.mime || "").startsWith("image/")
+        ? `<img src="${url}" alt="${esc(metric)}" loading="lazy" data-open="${esc(url)}">`
+        : `<div style="padding:18px;text-align:center"><a href="${url}" target="_blank" class="link-btn">Open ${esc(it.mime || "file")}</a></div>`;
+      return `<div class="media-tile">${prev}<div class="media-cap"><span class="tt-lbl"><span class="swatch" style="margin:0;background:${runColor(r.run_dir)}"></span>${esc(r.id)}</span><span>step ${it.step}</span></div></div>`;
+    }).join("");
+  }
+
+  function renderMediaSection(runs) {
+    S.mediaIndex.clear();
+    for (const r of runs) for (const m of (r.media || [])) {
+      if (!S.mediaIndex.has(m.metric)) S.mediaIndex.set(m.metric, []);
+      S.mediaIndex.get(m.metric).push({ run: r, item: m });
+    }
+    if (!S.mediaIndex.size) return "";
+    const isCol = S.collapsed.has("__media__");
+    let body = "";
+    if (!isCol) {
+      for (const [metric, entries] of [...S.mediaIndex.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const steps = [...new Set(entries.map((e) => e.item.step))].sort((a, b) => a - b);
+        const idx = Math.min(S.mediaStepIdx[metric] ?? steps.length - 1, steps.length - 1);
+        S.mediaStepIdx[metric] = idx;
+        body += `<div class="card media-group" data-mgroup="${esc(metric)}">
+          <div class="media-bar">
+            <span class="chart-name">${esc(metric)}</span>
+            <label class="ctrl">Step <input type="range" min="0" max="${Math.max(0, steps.length - 1)}" value="${idx}" data-media="${esc(metric)}"> <span class="mono" data-mstep="${esc(metric)}">${steps[idx]}</span></label>
+          </div>
+          <div class="media-grid" data-mgrid="${esc(metric)}">${mediaTilesHtml(metric, runs, entries, steps[idx])}</div>
+        </div>`;
+      }
+    }
+    return `<section><div class="sec-head"><div class="sec-title" data-toggle="__media__">${isCol ? "▸" : "▾"} Media <span class="pill">${S.mediaIndex.size}</span></div></div>${body}</section>`;
+  }
+
+  function groupMetrics(runs) {
+    const groups = new Map();
+    for (const m of [...new Set(runs.flatMap((r) => r.metrics || []))].sort()) {
+      const i = m.indexOf("/"), g = i > 0 ? m.slice(0, i) : "metrics";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(m);
+    }
+    const ord = (g) => ({ train: 0, eval: 1, val: 2, sys: 3, metrics: 4 }[g] ?? 9);
+    return [...groups.entries()].sort((a, b) => ord(a[0]) - ord(b[0]) || a[0].localeCompare(b[0]));
+  }
+
+  function renderMain() {
+    const el = $("content");
+    S.charts.clear();
+    if (!S.runs.length) {
+      el.innerHTML = `<div class="empty"><h2>No runs yet</h2><p>Start logging experiments to this directory and they will appear here automatically.</p>
+        <pre>import tinytrack\n\nwith tinytrack.init(project="demo", config={"lr": 3e-4}) as run:\n    for step in range(100):\n        run.log({"train/loss": 1.0 / (step + 1)}, step=step)</pre></div>`;
+      return;
+    }
+    const runs = selectedRuns();
+    if (!runs.length) {
+      el.innerHTML = `<div class="empty"><h2>No runs selected</h2><p>Select one or more runs in the sidebar to inspect metrics and hyperparameters.</p></div>`;
+      return;
+    }
+    const metricsHtml = groupMetrics(runs).map(([g, list]) => {
+      const isCol = S.collapsed.has("g:" + g);
+      return `<section><div class="sec-head"><div class="sec-title" data-toggle="g:${esc(g)}">${isCol ? "▸" : "▾"} ${esc(g)} <span class="pill">${list.length}</span></div></div>
+        ${isCol ? "" : `<div class="chart-grid">${list.map((m) => `<div class="card chart-card">
+          <div class="chart-head"><span class="chart-name" title="${esc(m)}">${esc(m)}</span><span class="chart-stat" data-stat="${esc(m)}"></span></div>
+          <div class="chart-box"><canvas data-metric="${esc(m)}"></canvas></div>
+        </div>`).join("")}</div>`}</section>`;
+    }).join("");
+
+    el.innerHTML = renderConfigSection(runs) + metricsHtml + renderMediaSection(runs);
+    el.querySelectorAll("canvas[data-metric]").forEach((cv) => {
+      const m = cv.dataset.metric;
+      S.charts.set(m, { canvas: cv, hoverX: null, meta: null });
+      cv.addEventListener("mousemove", (e) => onHover(m, e));
+      cv.addEventListener("mouseleave", () => onLeave(m));
+    });
+    drawAllCharts();
+  }
+
+  function nearestPoint(pts, targetX) {
+    let best = pts[0], bestD = Math.abs(pts[0].x - targetX);
+    for (let i = 1; i < pts.length; i++) {
+      const d = Math.abs(pts[i].x - targetX);
+      if (d < bestD) { bestD = d; best = pts[i]; }
+    }
+    return best;
+  }
+
+  function drawChart(metric) {
+    const entry = S.charts.get(metric);
+    if (!entry) return;
+    const cv = entry.canvas, rect = cv.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = window.devicePixelRatio || 1, w = Math.round(rect.width), h = Math.round(rect.height);
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { l: 50, r: 12, t: 10, b: 24 }, pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+    const data = S.series.get(metric) || {}, series = [];
+    for (const r of selectedRuns()) {
+      const pts = data[r.run_dir];
+      if (!pts || !pts.length) continue;
+      const t0 = r.created_ms || pts[0].wall_ms || 0, mapped = [];
+      for (const p of pts) {
+        const x = S.xMode === "step" ? p.step : Math.max(0, (p.wall_ms - t0) / 1000);
+        const y = S.logY ? (p.value > 0 ? Math.log10(p.value) : NaN) : p.value;
+        if (Number.isFinite(x) && Number.isFinite(y)) mapped.push({ x, y, raw: p.value });
+      }
+      if (mapped.length) series.push({ run: r, color: runColor(r.run_dir), pts: mapped });
+    }
+    const statEl = document.querySelector(`[data-stat="${CSS.escape(metric)}"]`);
+    if (statEl) statEl.textContent = series.length ? (series.length === 1 ? fmtNum(series[0].pts[series[0].pts.length - 1].raw) : `${series.length} runs`) : "";
+    if (!series.length) {
+      ctx.fillStyle = "#9ca3af"; ctx.font = "11px -apple-system, sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(S.logY ? "No positive values for log scale" : "No data points", w / 2, h / 2);
+      entry.meta = null; return;
+    }
+
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+    for (const s of series) for (const p of s.pts) {
+      if (p.x < xMin) xMin = p.x; if (p.x > xMax) xMax = p.x;
+      if (p.y < yMin) yMin = p.y; if (p.y > yMax) yMax = p.y;
+    }
+    if (xMin === xMax) { xMin -= 1; xMax += 1; }
+    if (yMin === yMax) { const d = Math.abs(yMin) * 0.1 || 1; yMin -= d; yMax += d; }
+    else { const dy = (yMax - yMin) * 0.06; yMin -= dy; yMax += dy; }
+    const toX = (x) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
+    const toY = (y) => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
+    entry.meta = { pad, pw, xMin, xMax, series };
+
+    ctx.strokeStyle = "#f1f5f9"; ctx.lineWidth = 1;
+    ctx.fillStyle = "#6b7280"; ctx.font = '10px "SF Mono", ui-monospace, monospace';
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let i = 0; i <= 4; i++) {
+      const yv = yMin + (i / 4) * (yMax - yMin), py = Math.round(toY(yv)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(pad.l, py); ctx.lineTo(w - pad.r, py); ctx.stroke();
+      ctx.fillText(fmtNum(S.logY ? Math.pow(10, yv) : yv), pad.l - 6, py);
+    }
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (let i = 0; i <= 4; i++) {
+      const xv = xMin + (i / 4) * (xMax - xMin), px = Math.round(toX(xv)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
+      ctx.fillText(S.xMode === "step" ? fmtNum(Math.round(xv)) : fmtDur(xv), px, pad.t + ph + 6);
+    }
+    ctx.strokeStyle = "#e5e7eb";
+    ctx.beginPath(); ctx.moveTo(pad.l, pad.t + ph + 0.5); ctx.lineTo(w - pad.r, pad.t + ph + 0.5); ctx.stroke();
+
+    ctx.save(); ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
+    ctx.lineJoin = "round"; ctx.lineCap = "round";
+    for (const s of series) {
+      ctx.strokeStyle = s.color; ctx.lineWidth = 1.6; ctx.beginPath();
+      s.pts.forEach((p, idx) => (idx ? ctx.lineTo(toX(p.x), toY(p.y)) : ctx.moveTo(toX(p.x), toY(p.y))));
+      ctx.stroke();
+      if (s.pts.length === 1) { ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(toX(s.pts[0].x), toY(s.pts[0].y), 2.5, 0, Math.PI * 2); ctx.fill(); }
+    }
+    ctx.restore();
+
+    if (entry.hoverX != null) {
+      const hx = Math.round(toX(entry.hoverX)) + 0.5;
+      ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke(); ctx.setLineDash([]);
+      for (const s of series) {
+        const pt = nearestPoint(s.pts, entry.hoverX);
+        ctx.fillStyle = "#fff"; ctx.strokeStyle = s.color; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(toX(pt.x), toY(pt.y), 3.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+    }
+  }
+
+  function onHover(metric, e) {
+    const entry = S.charts.get(metric);
+    if (!entry || !entry.meta) return;
+    const { pad, pw, xMin, xMax, series } = entry.meta, mx = e.clientX - entry.canvas.getBoundingClientRect().left;
+    if (mx < pad.l || mx > pad.l + pw) return onLeave(metric);
+    const xVal = xMin + ((mx - pad.l) / pw) * (xMax - xMin);
+    entry.hoverX = xVal; drawChart(metric);
+    const tt = $("tooltip");
+    tt.innerHTML = `<div class="tt-head">${S.xMode === "step" ? `step ${Math.round(xVal)}` : `t = ${fmtDur(xVal)}`}</div>` +
+      series.map((s) => `<div class="tt-row"><span class="tt-lbl"><span class="swatch" style="margin:0;background:${s.color}"></span>${esc(s.run.id)}</span><span>${fmtNum(nearestPoint(s.pts, xVal).raw)}</span></div>`).join("");
+    tt.style.display = "block";
+    tt.style.left = Math.min(window.innerWidth - tt.offsetWidth - 10, e.clientX + 14) + "px";
+    tt.style.top = Math.min(window.innerHeight - tt.offsetHeight - 10, e.clientY + 14) + "px";
+  }
+  function onLeave(metric) {
+    const entry = S.charts.get(metric);
+    if (entry && entry.hoverX != null) { entry.hoverX = null; drawChart(metric); }
+    $("tooltip").style.display = "none";
+  }
+  const drawAllCharts = () => S.charts.forEach((_, m) => drawChart(m));
+
+  async function fetchSeries() {
+    const runs = selectedRuns(), metrics = [...S.charts.keys()];
+    if (!runs.length || !metrics.length) return;
+    const seq = ++S.reqSeq, runParam = runs.map((r) => r.run_dir).join(",");
+    await Promise.all(metrics.map(async (m) => {
+      const qs = new URLSearchParams({ runs: runParam, metric: m, points: "1000", ema: S.ema.toFixed(2), show_preempted: S.showPreempted ? "1" : "0" });
+      try {
+        const res = await fetch(`/api/series?${qs}`);
+        if (!res.ok || seq !== S.reqSeq) return;
+        S.series.set(m, await res.json()); drawChart(m);
+      } catch (_) {}
+    }));
+  }
+
+  async function refresh(full = false) {
+    try {
+      const res = await fetch("/api/runs");
+      if (!res.ok) return;
+      const next = await res.json();
+      const sig = (a) => a.map((r) => `${r.run_dir}:${(r.metrics || []).length}:${(r.media || []).length}:${r.status}:${r.attempts}`).join("|");
+      const changed = sig(S.runs) !== sig(next);
+      S.runs = next;
+      renderSidebar();
+      if (full || changed || !$("content").children.length) renderMain();
+      await fetchSeries();
+    } catch (_) {}
+  }
+
+  const rerender = () => { renderSidebar(); renderMain(); fetchSeries(); };
+  $("searchInput").addEventListener("input", (e) => { S.search = e.target.value; rerender(); });
+  $("projectFilter").addEventListener("change", (e) => { S.project = e.target.value; rerender(); });
+  $("selAll").addEventListener("click", () => { filteredRuns().forEach((r) => S.deselected.delete(r.run_dir)); rerender(); });
+  $("selNone").addEventListener("click", () => { filteredRuns().forEach((r) => S.deselected.add(r.run_dir)); renderSidebar(); renderMain(); });
+  $("runList").addEventListener("change", (e) => {
+    const rd = e.target.dataset.run; if (!rd) return;
+    e.target.checked ? S.deselected.delete(rd) : S.deselected.add(rd); rerender();
+  });
+  let emaTimer = null;
+  $("emaSlider").addEventListener("input", (e) => {
+    S.ema = parseFloat(e.target.value) || 0; $("emaVal").textContent = S.ema.toFixed(2);
+    clearTimeout(emaTimer); emaTimer = setTimeout(fetchSeries, 80);
+  });
+  $("logY").addEventListener("change", (e) => { S.logY = e.target.checked; drawAllCharts(); });
+  $("xStep").addEventListener("click", () => { S.xMode = "step"; $("xStep").classList.add("active"); $("xTime").classList.remove("active"); drawAllCharts(); });
+  $("xTime").addEventListener("click", () => { S.xMode = "time"; $("xTime").classList.add("active"); $("xStep").classList.remove("active"); drawAllCharts(); });
+  $("showPreempted").addEventListener("change", (e) => { S.showPreempted = e.target.checked; fetchSeries(); });
+  $("liveToggle").addEventListener("change", (e) => { S.live = e.target.checked; $("liveDot").classList.toggle("on", S.live); });
+  $("refreshBtn").addEventListener("click", () => refresh(true));
+
+  $("content").addEventListener("click", (e) => {
+    const open = e.target.closest("[data-open]");
+    if (open) { window.open(open.dataset.open, "_blank", "noopener"); return; }
+    const t = e.target.closest("[data-toggle]");
+    if (!t) return;
+    const k = t.dataset.toggle;
+    S.collapsed.has(k) ? S.collapsed.delete(k) : S.collapsed.add(k);
+    renderMain(); fetchSeries();
+  });
+  $("content").addEventListener("change", (e) => { if (e.target.id === "diffOnly") { S.diffOnly = e.target.checked; renderMain(); } });
+  $("content").addEventListener("input", (e) => {
+    const m = e.target.dataset.media; if (m == null) return;
+    const entries = S.mediaIndex.get(m) || [], steps = [...new Set(entries.map((x) => x.item.step))].sort((a, b) => a - b);
+    const idx = Math.min(Math.max(0, parseInt(e.target.value, 10) || 0), steps.length - 1);
+    S.mediaStepIdx[m] = idx;
+    const stepEl = document.querySelector(`[data-mstep="${CSS.escape(m)}"]`), gridEl = document.querySelector(`[data-mgrid="${CSS.escape(m)}"]`);
+    if (stepEl) stepEl.textContent = steps[idx];
+    if (gridEl) gridEl.innerHTML = mediaTilesHtml(m, selectedRuns(), entries, steps[idx]);
+  });
+
+  window.addEventListener("resize", drawAllCharts);
+  setInterval(() => { if (S.live && !document.hidden) refresh(false); }, 2000);
+  refresh(true);
+})();
+</script>
+</body>
+</html>

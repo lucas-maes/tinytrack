@@ -1,0 +1,57 @@
+# API Reference
+
+## Python API
+
+```python
+import tinytrack
+
+with tinytrack.init(
+    dir="./runs",                   # Defaults to TINYTRACK_DIR or "./runs"
+    project="default",
+    id=None,                        # Explicit ID enables deterministic preemption resume
+    config={"lr": 3e-4, "bs": 64},
+    tags=["baseline"],
+    mode="rank0",                   # "rank0" | "per_node" | "all_ranks"
+    enabled=None,                   # Optional explicit bool override (e.g., last PP stage)
+    worker_id=None,                 # Optional custom shard name (e.g., "actor-3")
+    key_file=None,                  # Defaults to TINYTRACK_KEY_FILE / TINYTRACK_KEY
+    encrypt=None,                   # None = auto (encrypt if key available), True/False to force
+    flush_secs=2.0,
+) as run:
+    run.log({"train/loss": 2.41, "train/lr": 3e-4}, step=1)
+    run.log_image("eval/sample", png_bytes, step=100, mime="image/png")
+    run.summary({"best_val_loss": 1.82})
+```
+
+### Methods
+
+- `run.log(metrics: dict[str, float | int | Tensor], step: int)` — Non-blocking enqueue. Automatically calls `.item()` on 0-D PyTorch/NumPy scalars.
+- `run.log_image(name: str, data: bytes, step: int, mime: str = "image/png")` — Writes an immutable blob into `media/` and logs a `MediaRef`.
+- `run.summary(metrics: dict[str, Any])` — Atomically updates `summary.enc`.
+- `run.flush()` — Flushes buffered records to disk.
+- `run.finish(state: str = "finished")` — Flushes and writes a `Lifecycle` record (`"finished"`, `"preempted"`, `"crashed"`). Automatically invoked on context exit and `atexit`.
+
+## Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `TINYTRACK_DIR` | Default root directory for runs (fallback: `./runs`). |
+| `TINYTRACK_KEY_FILE` | Path to a file containing a 32-byte hex or raw key (`chmod 600`). |
+| `TINYTRACK_KEY` | 64-char hex string key (32 bytes). |
+| `RANK`, `LOCAL_RANK`, `WORLD_SIZE` | Standard PyTorch / `torchrun` / DeepSpeed distributed vars. |
+| `SLURM_PROCID`, `SLURM_LOCALID`, `SLURM_NTASKS` | Optional SLURM fallbacks. |
+| `OMPI_COMM_WORLD_RANK`, `OMPI_COMM_WORLD_LOCAL_RANK`, `OMPI_COMM_WORLD_SIZE` | Optional OpenMPI fallbacks. |
+
+## Viewer Server CLI & HTTP API
+
+```bash
+cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
+# Optional: --dev-ui ui/index.html to reload UI without recompiling
+```
+
+### Endpoints
+
+- `GET /` — Serves the embedded `ui/index.html`.
+- `GET /api/runs` — Returns all discovered runs (`run_dir`, `project`, `id`, `config`, `tags`, `summary`, `metrics`, `status`, `attempts`, `updated_ms`).
+- `GET /api/series?runs=dir1,dir2&metric=train/loss&points=1000&ema=0.0&show_preempted=0` — Returns downsampled (LTTB) and optionally EMA-smoothed `{step, wall_ms, value}` arrays per run.
+- `GET /api/media/<run_dir>/<filename>` — Decrypts and streams a media blob.
