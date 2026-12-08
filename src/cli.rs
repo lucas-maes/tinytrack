@@ -396,14 +396,11 @@ fn cmd_ls(args: &[String]) -> Result<(), String> {
     }
 
     println!(
-        "{:<14} {:<20} {:<10} {:>3} {:>7} {:<24} {:>8}",
-        style.dim("PROJECT"),
-        style.dim("ID"),
-        style.dim("STATUS"),
-        style.dim("ATT"),
-        style.dim("METRICS"),
-        style.dim("SUMMARY"),
-        style.dim("UPDATED"),
+        "{}",
+        style.dim(&format!(
+            "{:<14} {:<20} {:<10} {:>3} {:>7} {:<24} {:>8}",
+            "PROJECT", "ID", "STATUS", "ATT", "METRICS", "SUMMARY", "UPDATED"
+        ))
     );
     println!("{}", style.dim(&"─".repeat(92)));
     for r in &runs {
@@ -507,12 +504,11 @@ fn cmd_show(args: &[String]) -> Result<(), String> {
 
     if !metric_rows.is_empty() {
         println!(
-            "\n{:<24} {:>10} {:>10} {:>10}  {}",
-            style.dim("METRIC"),
-            style.dim("MIN"),
-            style.dim("LAST"),
-            style.dim("MAX"),
-            style.dim("TREND"),
+            "\n{}",
+            style.dim(&format!(
+                "{:<24} {:>10} {:>10} {:>10}  {}",
+                "METRIC", "MIN", "LAST", "MAX", "TREND"
+            ))
         );
         println!("{}", style.dim(&"─".repeat(76)));
         for (idx, (m, min, last, max, spark, _)) in metric_rows.iter().enumerate() {
@@ -592,6 +588,8 @@ fn render_plot(
         y_max += pad;
     }
 
+    let width = width.max(4);
+    let height = height.max(2);
     let mut canvas = BrailleCanvas::new(width, height);
     let pw = (canvas.px_width() - 1) as f64;
     let ph = (canvas.px_height() - 1) as f64;
@@ -604,8 +602,12 @@ fn render_plot(
             .unwrap_or_default();
         let mut prev: Option<(isize, isize)> = None;
         for p in &pts {
-            let x = (((p.step as f64 - x_min) / (x_max - x_min)) * pw).round() as isize;
-            let y = (ph - ((p.value - y_min) / (y_max - y_min)) * ph).round() as isize;
+            let x = (((p.step as f64 - x_min) / (x_max - x_min)) * pw)
+                .clamp(0.0, pw)
+                .round() as isize;
+            let y = (ph - ((p.value - y_min) / (y_max - y_min)) * ph)
+                .clamp(0.0, ph)
+                .round() as isize;
             if let Some((px, py)) = prev {
                 canvas.draw_line(px, py, x, y, idx as u8);
             } else if x >= 0 && y >= 0 {
@@ -638,18 +640,29 @@ fn render_plot(
         } else {
             String::new()
         };
-        println!(
-            "{:>10} {}{}",
-            style.dim(&label),
-            style.dim("│"),
-            canvas.render_row(row, style)
-        );
+        let y_col = if label.is_empty() {
+            " ".repeat(10)
+        } else {
+            style.dim(&format!("{label:>10}"))
+        };
+        println!("{} {}{}", y_col, style.dim("│"), canvas.render_row(row, style));
     }
-    println!("{:>10} {}{}", "", style.dim("└"), style.dim(&"─".repeat(width)));
+    println!(
+        "{} {}{}",
+        " ".repeat(10),
+        style.dim("└"),
+        style.dim(&"─".repeat(width))
+    );
     let x_left = format!("{}", x_min as u64);
     let x_right = format!("{}", x_max as u64);
     let pad = width.saturating_sub(x_left.len() + x_right.len());
-    println!("{:>12}{}{}{}", "", style.dim(&x_left), " ".repeat(pad), style.dim(&x_right));
+    println!(
+        "{}{}{}{}",
+        " ".repeat(12),
+        style.dim(&x_left),
+        " ".repeat(pad),
+        style.dim(&x_right)
+    );
 
     let legend_line = legend
         .iter()
@@ -812,9 +825,10 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
 
     let style = Style::new(no_color);
     let col_w = 16;
-    print!("{:<24}", style.dim("KEY"));
+    print!("{}", style.dim(&format!("{:<24}", "KEY")));
     for (idx, r) in runs.iter().enumerate() {
-        print!(" {:<col_w$}", style.series(idx, &truncate(&r.id, col_w)));
+        let col = format!("{:<col_w$}", truncate(&r.id, col_w));
+        print!(" {}", style.series(idx, &col));
     }
     println!("\n{}", style.dim(&"─".repeat(24 + runs.len() * (col_w + 1))));
 

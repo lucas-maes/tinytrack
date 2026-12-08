@@ -1,271 +1,793 @@
 use crate::cli::{
-    cmd_keygen, default_dir, flatten_json, fmt_age, fmt_num, load_store, resolve_run, sparkline,
-    truncate, BrailleCanvas, Style,
+    flatten_json, fmt_age, fmt_num, resolve_run, sparkline, truncate, Style, PALETTE,
 };
+use crate::crypto::MasterKey;
+use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
+use crate::server::{run_args as run_server_args, SourceManager};
+use crate::theme::{
+    get_theme, load_all_themes, load_config, parse_hex_rgb, save_config, themes_dir, Theme,
+    UserConfig,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{env, thread};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-    Runs,
-    Detail,
-    Plot,
-    Diff,
-    Help,
-}
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-#[derive(Clone, Copy)]
-struct SlashCmd {
-    name: &'static str,
-    usage: &'static str,
-    desc: &'static str,
-}
-
-const SLASH_CMDS: &[SlashCmd] = &[
-    SlashCmd { name: "/ls", usage: "/ls [project]", desc: "Browse runs list (optional project filter)" },
-    SlashCmd { name: "/show", usage: "/show [run]", desc: "Inspect run config & metric sparklines" },
-    SlashCmd { name: "/plot", usage: "/plot [metric]", desc: "Braille chart for a metric across selected runs" },
-    SlashCmd { name: "/diff", usage: "/diff [r1 r2 ...]", desc: "Compare config & latest metrics side by side" },
-    SlashCmd { name: "/dir", usage: "/dir <path>", desc: "Switch runs directory" },
-    SlashCmd { name: "/ema", usage: "/ema <0.0-0.99>", desc: "Set EMA smoothing factor" },
-    SlashCmd { name: "/preempted", usage: "/preempted", desc: "Toggle discarded preempted tails" },
-    SlashCmd { name: "/select", usage: "/select <all|none|run>", desc: "Select or deselect runs for plots & diff" },
-    SlashCmd { name: "/export", usage: "/export <run> <metric> [file]", desc: "Export metric series to TSV" },
-    SlashCmd { name: "/ui", usage: "/ui [port]", desc: "Start local web UI in background (default 8080)" },
-    SlashCmd { name: "/refresh", usage: "/refresh", desc: "Rescan runs directory from disk" },
-    SlashCmd { name: "/keygen", usage: "/keygen [path]", desc: "Generate a 32-byte encryption key" },
-    SlashCmd { name: "/help", usage: "/help", desc: "Show commands and keyboard shortcuts" },
-    SlashCmd { name: "/quit", usage: "/quit", desc: "Exit tinytrack CLI" },
+const COMMANDS: &[(&str, &str)] = &[
+    ("/ls", "Show runs list"),
+    ("/runs", "Show runs list"),
+    ("/show", "Inspect run: /show <run>"),
+    ("/plot", "Plot metric: /plot <metric>"),
+    ("/diff", "Compare selected runs"),
+    ("/ema", "Set EMA smoothing: /ema <0.0..0.99>"),
+    ("/preempted", "Toggle preempted tails"),
+    ("/theme", "List or switch theme: /theme [name]"),
+    ("/config", "Show persisted options & themes dir"),
+    ("/set", "Persist option: /set <key> <val>"),
+    ("/ssh", "Sync remote dir: /ssh <spec>"),
+    ("/dir", "Switch local dir: /dir <path>"),
+    ("/wandb", "Pull W&B runs: /wandb <entity/project[/run]|url|dir>"),
+    ("/swanlab", "Pull SwanLab runs: /swanlab <entity/project[/run]|url>"),
+    ("/export", "Export series: /export <run> <metric> [tsv|jsonl]"),
+    ("/ui", "Start web UI: /ui [port]"),
+    ("/refresh", "Refresh runs / SSH sync now"),
+    ("/help", "Toggle keybindings & command help"),
+    ("/quit", "Exit tinytrack"),
+    ("/exit", "Exit tinytrack"),
 ];
 
-struct RawTerminal {
-    saved: Option<String>,
+const CONFIG_KEYS: &[&str] = &["theme", "ema", "sync_secs", "show_preempted"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SlashCmd {
+    Ls,
+    Show(String),
+    Plot(Option<String>),
+    Diff,
+    Ema(f64),
+    Preempted,
+    Theme(Option<String>),
+    Config,
+    Set { key: String, val: String },
+    Ssh(String),
+    Dir(String),
+    Wandb(String),
+    Swanlab(String),
+    Export { run: String, metric: String, fmt: String },
+    Ui(u16),
+    Refresh,
+    Help,
+    Quit,
 }
 
-impl RawTerminal {
-    fn enter() -> io::Result<Self> {
-        let saved = stty_capture(&["-g"]);
-        let ok = Command::new("stty")
-            .args(["raw", "-echo", "min", "1", "time", "0"])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "interactive mode requires a TTY (use subcommands like `tt ls` when piped)",
-            ));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Suggestion {
+    pub(crate) text: String,
+    pub(crate) desc: String,
+}
+
+pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty command".into());
+    }
+    let body = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let mut parts = body.split_whitespace();
+    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = body[cmd.len()..].trim();
+
+    match cmd.as_str() {
+        "ls" | "runs" => Ok(SlashCmd::Ls),
+        "show" => {
+            if rest.is_empty() {
+                Err("usage: /show <run>".into())
+            } else {
+                Ok(SlashCmd::Show(rest.to_string()))
+            }
         }
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
-        let _ = out.flush();
-        Ok(Self { saved })
+        "plot" => {
+            if rest.is_empty() {
+                Ok(SlashCmd::Plot(None))
+            } else {
+                Ok(SlashCmd::Plot(Some(rest.to_string())))
+            }
+        }
+        "diff" => Ok(SlashCmd::Diff),
+        "ema" => {
+            let v: f64 = rest
+                .parse()
+                .map_err(|_| "usage: /ema <0.0..0.99>".to_string())?;
+            if !(0.0..1.0).contains(&v) {
+                return Err("ema must be in [0.0, 0.99]".into());
+            }
+            Ok(SlashCmd::Ema(v))
+        }
+        "preempted" => Ok(SlashCmd::Preempted),
+        "theme" => {
+            if rest.is_empty() {
+                Ok(SlashCmd::Theme(None))
+            } else {
+                Ok(SlashCmd::Theme(Some(rest.to_string())))
+            }
+        }
+        "config" => Ok(SlashCmd::Config),
+        "set" => {
+            let mut it = rest.splitn(2, char::is_whitespace);
+            let key = it.next().unwrap_or("").trim();
+            let val = it.next().unwrap_or("").trim();
+            if key.is_empty() || val.is_empty() {
+                Err("usage: /set <theme|ema|sync_secs|show_preempted> <val>".into())
+            } else {
+                Ok(SlashCmd::Set {
+                    key: key.to_ascii_lowercase(),
+                    val: val.to_string(),
+                })
+            }
+        }
+        "ssh" => {
+            if rest.is_empty() {
+                Err("usage: /ssh <user@host:/path>".into())
+            } else {
+                Ok(SlashCmd::Ssh(rest.to_string()))
+            }
+        }
+        "dir" => {
+            if rest.is_empty() {
+                Err("usage: /dir <path>".into())
+            } else {
+                Ok(SlashCmd::Dir(rest.to_string()))
+            }
+        }
+        "wandb" => {
+            if rest.is_empty() {
+                Err("usage: /wandb <entity/project[/run_id] | url | local_dir>".into())
+            } else {
+                Ok(SlashCmd::Wandb(rest.to_string()))
+            }
+        }
+        "swanlab" => {
+            if rest.is_empty() {
+                Err("usage: /swanlab <entity/project[/run_id] | url>".into())
+            } else {
+                Ok(SlashCmd::Swanlab(rest.to_string()))
+            }
+        }
+        "export" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            if args.len() < 2 || args.len() > 3 {
+                return Err("usage: /export <run> <metric> [tsv|jsonl]".into());
+            }
+            let fmt = args.get(2).copied().unwrap_or("tsv").to_ascii_lowercase();
+            if fmt != "tsv" && fmt != "jsonl" {
+                return Err(format!("unsupported format '{fmt}' (use tsv or jsonl)"));
+            }
+            Ok(SlashCmd::Export {
+                run: args[0].to_string(),
+                metric: args[1].to_string(),
+                fmt,
+            })
+        }
+        "ui" => {
+            let port = if rest.is_empty() {
+                8080
+            } else {
+                rest.parse::<u16>()
+                    .map_err(|_| "usage: /ui [port]".to_string())?
+            };
+            Ok(SlashCmd::Ui(port))
+        }
+        "refresh" => Ok(SlashCmd::Refresh),
+        "help" | "?" => Ok(SlashCmd::Help),
+        "quit" | "exit" | "q" => Ok(SlashCmd::Quit),
+        other => Err(format!("unknown command '/{other}' (try /help)")),
     }
 }
 
-impl Drop for RawTerminal {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?25h\x1b[?1049l\x1b[0m");
-        let _ = out.flush();
-        if let Some(ref mode) = self.saved {
-            let _ = Command::new("stty")
-                .arg(mode)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        } else {
-            let _ = Command::new("stty")
-                .arg("sane")
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+pub(crate) fn autocomplete(
+    input: &str,
+    runs: &[String],
+    metrics: &[String],
+    themes: &[String],
+) -> Vec<Suggestion> {
+    let raw = input.trim_start();
+    if !raw.starts_with('/') {
+        return Vec::new();
+    }
+    if !raw.contains(' ') {
+        let lower = raw.to_ascii_lowercase();
+        return COMMANDS
+            .iter()
+            .filter(|(c, _)| c.starts_with(&lower))
+            .take(5)
+            .map(|(c, d)| Suggestion {
+                text: (*c).to_string(),
+                desc: (*d).to_string(),
+            })
+            .collect();
+    }
+
+    let trailing_space = raw.ends_with(' ');
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let cmd = tokens[0].to_ascii_lowercase();
+
+    match cmd.as_str() {
+        "/plot" => {
+            let prefix = if trailing_space { "" } else { tokens.get(1).copied().unwrap_or("") };
+            metrics
+                .iter()
+                .filter(|m| m.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                .take(5)
+                .map(|m| Suggestion {
+                    text: format!("/plot {m}"),
+                    desc: "metric".into(),
+                })
+                .collect()
+        }
+        "/show" => {
+            let prefix = if trailing_space { "" } else { tokens.get(1).copied().unwrap_or("") };
+            runs.iter()
+                .filter(|r| r.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                .take(5)
+                .map(|r| Suggestion {
+                    text: format!("/show {r}"),
+                    desc: "run".into(),
+                })
+                .collect()
+        }
+        "/theme" => {
+            let prefix = if trailing_space { "" } else { tokens.get(1).copied().unwrap_or("") };
+            themes
+                .iter()
+                .filter(|t| t.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                .take(5)
+                .map(|t| Suggestion {
+                    text: format!("/theme {t}"),
+                    desc: "theme".into(),
+                })
+                .collect()
+        }
+        "/set" => {
+            let arg_idx = if trailing_space { tokens.len() } else { tokens.len().saturating_sub(1) };
+            match arg_idx {
+                1 => {
+                    let prefix = if trailing_space { "" } else { tokens.get(1).copied().unwrap_or("") };
+                    CONFIG_KEYS
+                        .iter()
+                        .filter(|k| k.starts_with(&prefix.to_ascii_lowercase()))
+                        .map(|k| Suggestion {
+                            text: format!("/set {k} "),
+                            desc: "option".into(),
+                        })
+                        .collect()
+                }
+                2 => {
+                    let key = tokens.get(1).copied().unwrap_or("").to_ascii_lowercase();
+                    let prefix = if trailing_space { "" } else { tokens.get(2).copied().unwrap_or("") };
+                    if key == "theme" {
+                        themes
+                            .iter()
+                            .filter(|t| t.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                            .take(5)
+                            .map(|t| Suggestion {
+                                text: format!("/set theme {t}"),
+                                desc: "theme".into(),
+                            })
+                            .collect()
+                    } else if key == "show_preempted" {
+                        ["true", "false"]
+                            .iter()
+                            .filter(|v| v.starts_with(&prefix.to_ascii_lowercase()))
+                            .map(|v| Suggestion {
+                                text: format!("/set show_preempted {v}"),
+                                desc: "bool".into(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            }
+        }
+        "/export" => {
+            let arg_idx = if trailing_space { tokens.len() } else { tokens.len().saturating_sub(1) };
+            match arg_idx {
+                1 => {
+                    let prefix = if trailing_space { "" } else { tokens.get(1).copied().unwrap_or("") };
+                    runs.iter()
+                        .filter(|r| r.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                        .take(5)
+                        .map(|r| Suggestion {
+                            text: format!("/export {r} "),
+                            desc: "run".into(),
+                        })
+                        .collect()
+                }
+                2 => {
+                    let run = tokens.get(1).copied().unwrap_or("");
+                    let prefix = if trailing_space { "" } else { tokens.get(2).copied().unwrap_or("") };
+                    metrics
+                        .iter()
+                        .filter(|m| m.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+                        .take(5)
+                        .map(|m| Suggestion {
+                            text: format!("/export {run} {m}"),
+                            desc: "metric".into(),
+                        })
+                        .collect()
+                }
+                3 => {
+                    let run = tokens.get(1).copied().unwrap_or("");
+                    let metric = tokens.get(2).copied().unwrap_or("");
+                    let prefix = if trailing_space { "" } else { tokens.get(3).copied().unwrap_or("") };
+                    ["tsv", "jsonl"]
+                        .iter()
+                        .filter(|f| f.starts_with(&prefix.to_ascii_lowercase()))
+                        .map(|f| Suggestion {
+                            text: format!("/export {run} {metric} {f}"),
+                            desc: "format".into(),
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+struct ThemeColors {
+    name: String,
+    fg: (u8, u8, u8),
+    muted: (u8, u8, u8),
+    border: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    palette: Vec<(u8, u8, u8)>,
+}
+
+impl ThemeColors {
+    fn from_theme(t: &Theme) -> Self {
+        let palette: Vec<(u8, u8, u8)> = t
+            .palette
+            .iter()
+            .filter_map(|hex| parse_hex_rgb(hex))
+            .collect();
+        Self {
+            name: t.name.clone(),
+            fg: parse_hex_rgb(&t.fg).unwrap_or((62, 73, 82)),
+            muted: parse_hex_rgb(&t.muted).unwrap_or((100, 112, 122)),
+            border: parse_hex_rgb(&t.border).unwrap_or((63, 70, 80)),
+            accent: parse_hex_rgb(&t.accent).unwrap_or((37, 99, 235)),
+            palette: if palette.is_empty() {
+                PALETTE.to_vec()
+            } else {
+                palette
+            },
         }
     }
-}
 
-fn stty_capture(args: &[&str]) -> Option<String> {
-    let out = Command::new("stty")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    fn series_rgb(&self, idx: usize) -> (u8, u8, u8) {
+        self.palette[idx % self.palette.len()]
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
 }
 
-fn term_size() -> (usize, usize) {
-    if let Some(s) = stty_capture(&["size"]) {
-        let mut it = s.split_whitespace();
-        if let (Some(r), Some(c)) = (it.next(), it.next()) {
-            if let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>()) {
-                return (cols.max(40), rows.max(14));
+struct ThemedBraille {
+    cols: usize,
+    rows: usize,
+    cells: Vec<u8>,
+    colors: Vec<Option<u8>>,
+}
+
+impl ThemedBraille {
+    fn new(cols: usize, rows: usize) -> Self {
+        let (cols, rows) = (cols.max(4), rows.max(2));
+        Self {
+            cols,
+            rows,
+            cells: vec![0; cols * rows],
+            colors: vec![None; cols * rows],
+        }
+    }
+
+    fn px_width(&self) -> usize {
+        self.cols * 2
+    }
+
+    fn px_height(&self) -> usize {
+        self.rows * 4
+    }
+
+    fn set(&mut self, x: usize, y: usize, color_idx: u8) {
+        if x >= self.px_width() || y >= self.px_height() {
+            return;
+        }
+        let bit: u8 = match (x % 2, y % 4) {
+            (0, 0) => 0x01,
+            (0, 1) => 0x02,
+            (0, 2) => 0x04,
+            (0, 3) => 0x40,
+            (1, 0) => 0x08,
+            (1, 1) => 0x10,
+            (1, 2) => 0x20,
+            (1, 3) => 0x80,
+            _ => 0,
+        };
+        let idx = (y / 4) * self.cols + (x / 2);
+        self.cells[idx] |= bit;
+        self.colors[idx] = Some(color_idx);
+    }
+
+    fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color_idx: u8) {
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        loop {
+            if x >= 0 && y >= 0 {
+                self.set(x as usize, y as usize, color_idx);
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
             }
         }
     }
-    (100, 30)
+
+    fn render_row(&self, row: usize, style: Style, theme: &ThemeColors) -> String {
+        let mut out = String::with_capacity(self.cols * 4);
+        for col in 0..self.cols {
+            let idx = row * self.cols + col;
+            let bits = self.cells[idx];
+            if bits == 0 {
+                out.push(' ');
+                continue;
+            }
+            let ch = char::from_u32(0x2800 + bits as u32).unwrap_or(' ');
+            if let Some(ci) = self.colors[idx] {
+                let (r, g, b) = theme.series_rgb(ci as usize);
+                let mut buf = [0u8; 4];
+                out.push_str(&style.rgb(r, g, b, ch.encode_utf8(&mut buf)));
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+struct TermGuard {
+    saved_stty: String,
+}
+
+impl TermGuard {
+    #[cfg(unix)]
+    fn enter() -> io::Result<Self> {
+        let out = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "tinytrack TUI requires an interactive terminal (use subcommands like `tt ls` for scripts)",
+            ));
+        }
+        let saved_stty = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let status = Command::new("stty")
+            .args(["raw", "-echo", "min", "0", "time", "1"])
+            .stdin(Stdio::inherit())
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::new(io::ErrorKind::Other, "failed to configure raw terminal"));
+        }
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = stdout.flush();
+        Ok(Self { saved_stty })
+    }
+
+    #[cfg(not(unix))]
+    fn enter() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interactive TUI requires a Unix terminal",
+        ))
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = Command::new("stty")
+                .arg(&self.saved_stty)
+                .stdin(Stdio::inherit())
+                .status();
+        }
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stdout.flush();
+    }
+}
+
+fn term_size() -> (usize, usize) {
+    #[cfg(unix)]
+    if let Ok(out) = Command::new("stty").arg("size").stdin(Stdio::inherit()).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut it = s.split_whitespace();
+            if let (Some(r), Some(c)) = (it.next(), it.next()) {
+                if let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>()) {
+                    if cols >= 40 && rows >= 12 {
+                        return (cols, rows);
+                    }
+                }
+            }
+        }
+    }
+    let cols = env::var("COLUMNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rows = env::var("LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    (cols.max(40), rows.max(12))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
-    Char(char),
-    Enter,
-    Backspace,
-    Tab,
-    Esc,
     Up,
     Down,
     Left,
     Right,
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
     CtrlC,
-    CtrlD,
-    CtrlU,
+    Char(char),
 }
 
-fn read_key(stdin: &mut io::StdinLock<'_>) -> io::Result<Option<Key>> {
-    let mut b = [0u8; 1];
-    if stdin.read(&mut b)? == 0 {
-        return Ok(None);
+fn read_key() -> Option<Key> {
+    let mut buf = [0u8; 8];
+    let n = io::stdin().read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
     }
-    match b[0] {
-        3 => Ok(Some(Key::CtrlC)),
-        4 => Ok(Some(Key::CtrlD)),
-        9 => Ok(Some(Key::Tab)),
-        10 | 13 => Ok(Some(Key::Enter)),
-        21 => Ok(Some(Key::CtrlU)),
-        127 | 8 => Ok(Some(Key::Backspace)),
+    match buf[0] {
+        3 => Some(Key::CtrlC),
+        13 | 10 => Some(Key::Enter),
+        9 => Some(Key::Tab),
+        127 | 8 => Some(Key::Backspace),
         27 => {
-            let mut seq = [0u8; 1];
-            // Peek escape sequence if available via raw read; handle CSI arrows cleanly.
-            // Use non-blocking stty only if needed? Wait: CSI arrives atomically from terminal.
-            if stdin.read(&mut seq)? == 0 {
-                return Ok(Some(Key::Esc));
-            }
-            if seq[0] == b'[' || seq[0] == b'O' {
-                let mut code = [0u8; 1];
-                if stdin.read(&mut code)? == 0 {
-                    return Ok(Some(Key::Esc));
-                }
-                match code[0] {
-                    b'A' => Ok(Some(Key::Up)),
-                    b'B' => Ok(Some(Key::Down)),
-                    b'C' => Ok(Some(Key::Right)),
-                    b'D' => Ok(Some(Key::Left)),
-                    _ => Ok(Some(Key::Esc)),
+            if n >= 3 && buf[1] == b'[' {
+                match buf[2] {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
+                    b'C' => Some(Key::Right),
+                    b'D' => Some(Key::Left),
+                    _ => Some(Key::Esc),
                 }
             } else {
-                Ok(Some(Key::Esc))
+                Some(Key::Esc)
             }
         }
-        c if c >= 32 => {
-            // Decode UTF-8 sequence if multibyte
-            let width = if c < 0x80 {
-                1
-            } else if c & 0xE0 == 0xC0 {
-                2
-            } else if c & 0xF0 == 0xE0 {
-                3
-            } else {
-                4
-            };
-            let mut buf = [0u8; 4];
-            buf[0] = c;
-            if width > 1 {
-                let _ = stdin.read_exact(&mut buf[1..width]);
-            }
-            let ch = std::str::from_utf8(&buf[..width])
-                .ok()
-                .and_then(|s| s.chars().next())
-                .unwrap_or(' ');
-            Ok(Some(Key::Char(ch)))
-        }
-        _ => Ok(Some(Key::Esc)),
+        b if b >= 32 => std::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .map(Key::Char),
+        _ => None,
     }
+}
+
+#[derive(Clone)]
+enum View {
+    Runs,
+    Detail { run_dir: String, metric_idx: usize },
+    Plot { metric: String },
+    Diff { scroll: usize },
+    Info { title: String, lines: Vec<String> },
+}
+
+struct PullResult {
+    provider: &'static str,
+    focus_single: bool,
+    outcome: Result<Vec<String>, String>,
+    runs: Option<Vec<RunInfo>>,
 }
 
 struct App {
-    dir: PathBuf,
-    store: Store,
+    source: SourceManager,
+    key: Option<MasterKey>,
+    encrypted: bool,
+    style: Style,
+    config: UserConfig,
+    theme: ThemeColors,
     runs: Vec<RunInfo>,
-    selected: HashSet<String>,
-    project_filter: Option<String>,
+    selected: BTreeSet<String>,
+    cursor: usize,
     view: View,
-    run_cursor: usize,
-    metric_cursor: usize,
-    active_run: Option<String>,
-    active_metric: Option<String>,
-    diff_runs: Vec<String>,
     ema: f64,
     show_preempted: bool,
-    style: Style,
-    prompt_active: bool,
-    input: String,
-    menu_idx: usize,
+    cmd_mode: bool,
+    cmd_buf: String,
+    ac_idx: usize,
+    help_open: bool,
     status_msg: String,
     ui_url: Option<String>,
-    should_quit: bool,
+    tick: usize,
+    spinner_hold: usize,
+    refreshing: Arc<AtomicBool>,
+    refresh_rx: Option<Receiver<Vec<RunInfo>>>,
+    pulling_label: Option<String>,
+    pull_rx: Option<Receiver<PullResult>>,
+    last_refresh: Instant,
+    cols: usize,
+    rows: usize,
 }
 
 impl App {
-    fn new(dir: PathBuf, no_color: bool) -> Result<Self, String> {
-        let store = load_store(&dir)?;
-        let runs = store.list_runs();
-        let selected: HashSet<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
-        let active_metric = runs.first().and_then(|r| r.metrics.first().cloned());
-        let active_run = runs.first().map(|r| r.run_dir.clone());
-        let status_msg = format!(
-            "Loaded {} run(s) from {}  •  Type / for commands",
-            runs.len(),
-            dir.display()
-        );
-        Ok(Self {
-            dir,
-            store,
-            runs,
-            selected,
-            project_filter: None,
+    fn new(source: SourceManager, key: Option<MasterKey>, config: UserConfig) -> Self {
+        let (cols, rows) = term_size();
+        let encrypted = key.is_some();
+        let theme = ThemeColors::from_theme(&get_theme(&config.theme));
+        let ema = config.ema.clamp(0.0, 0.99);
+        let show_preempted = config.show_preempted;
+        let mut app = Self {
+            source,
+            key,
+            encrypted,
+            style: Style::new(false),
+            config,
+            theme,
+            runs: Vec::new(),
+            selected: BTreeSet::new(),
+            cursor: 0,
             view: View::Runs,
-            run_cursor: 0,
-            metric_cursor: 0,
-            active_run,
-            active_metric,
-            diff_runs: Vec::new(),
-            ema: 0.0,
-            show_preempted: false,
-            style: Style::new(no_color),
-            prompt_active: false,
-            input: String::new(),
-            menu_idx: 0,
-            status_msg,
+            ema,
+            show_preempted,
+            cmd_mode: false,
+            cmd_buf: String::new(),
+            ac_idx: 0,
+            help_open: false,
+            status_msg: String::new(),
             ui_url: None,
-            should_quit: false,
-        })
+            tick: 0,
+            spinner_hold: 3,
+            refreshing: Arc::new(AtomicBool::new(false)),
+            refresh_rx: None,
+            pulling_label: None,
+            pull_rx: None,
+            last_refresh: Instant::now(),
+            cols,
+            rows,
+        };
+        app.trigger_refresh();
+        app
     }
 
-    fn visible_runs(&self) -> Vec<&RunInfo> {
-        self.runs
-            .iter()
-            .filter(|r| {
-                self.project_filter
-                    .as_deref()
-                    .map(|p| r.project == p)
-                    .unwrap_or(true)
-            })
-            .collect()
+    fn trigger_refresh(&mut self) {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let store: Arc<Mutex<Store>> = self.source.store();
+        let flag = Arc::clone(&self.refreshing);
+        let (tx, rx) = mpsc::channel();
+        self.refresh_rx = Some(rx);
+        self.last_refresh = Instant::now();
+        thread::spawn(move || {
+            let runs = if let Ok(mut s) = store.lock() {
+                let _ = s.refresh();
+                s.list_runs()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(runs);
+            flag.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn start_pull(&mut self, provider: &'static str, spec: String) {
+        if self.pull_rx.is_some() {
+            self.status_msg = "A pull is already in progress".into();
+            return;
+        }
+        let snap = self.source.status();
+        let out_dir = snap.cache_dir.unwrap_or_else(|| PathBuf::from(&snap.dir));
+        let key = self.key.clone();
+        let store = self.source.store();
+        let (tx, rx) = mpsc::channel();
+        self.pulling_label = Some(format!("Pulling from {provider}..."));
+        self.pull_rx = Some(rx);
+        self.status_msg = format!("Pulling from {provider}...");
+
+        thread::spawn(move || {
+            let mut focus_single = false;
+            let outcome: Result<Vec<String>, String> =
+                if provider == "wandb" && Path::new(&spec).exists() {
+                    convert_wandb_dir(Path::new(&spec), &out_dir, key).map_err(|e| e.to_string())
+                } else {
+                    match parse_remote_spec(&spec) {
+                        Ok(remote) => {
+                            focus_single = remote.run_id.is_some();
+                            let res = if provider == "wandb" {
+                                pull_wandb(&remote, &out_dir, key)
+                            } else {
+                                pull_swanlab(&remote, &out_dir, key)
+                            };
+                            res.map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+            let runs = if outcome.is_ok() {
+                store.lock().ok().map(|mut s| {
+                    let _ = s.refresh();
+                    s.list_runs()
+                })
+            } else {
+                None
+            };
+            let _ = tx.send(PullResult {
+                provider,
+                focus_single,
+                outcome,
+                runs,
+            });
+        });
+    }
+
+    fn poll_refresh(&mut self) {
+        if let Some(rx) = &self.refresh_rx {
+            if let Ok(runs) = rx.try_recv() {
+                self.runs = runs;
+                if self.cursor >= self.runs.len() {
+                    self.cursor = self.runs.len().saturating_sub(1);
+                }
+                self.refresh_rx = None;
+            }
+        }
+        if let Some(rx) = &self.pull_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.pull_rx = None;
+                self.pulling_label = None;
+                if let Some(runs) = res.runs {
+                    self.runs = runs;
+                    if self.cursor >= self.runs.len() {
+                        self.cursor = self.runs.len().saturating_sub(1);
+                    }
+                }
+                match res.outcome {
+                    Ok(ids) => {
+                        let n = ids.len();
+                        if (res.focus_single || n == 1) && !ids.is_empty() {
+                            if let Ok(r) = resolve_run(&self.runs, &ids[0]) {
+                                let rd = r.run_dir.clone();
+                                self.view = View::Detail { run_dir: rd, metric_idx: 0 };
+                            }
+                        }
+                        self.status_msg = format!("Loaded {n} run(s) from {}", res.provider);
+                    }
+                    Err(e) => self.status_msg = format!("{} error: {e}", res.provider),
+                }
+            }
+        }
+        let interval = Duration::from_secs(self.source.sync_secs.max(2));
+        if self.last_refresh.elapsed() >= interval && !self.refreshing.load(Ordering::Relaxed) {
+            self.trigger_refresh();
+        }
     }
 
     fn all_metrics(&self) -> Vec<String> {
@@ -278,1083 +800,1092 @@ impl App {
         set.into_iter().collect()
     }
 
-    fn refresh(&mut self) {
-        match load_store(&self.dir) {
-            Ok(store) => {
-                let prev_known: HashSet<String> = self.runs.iter().map(|r| r.run_dir.clone()).collect();
-                self.runs = store.list_runs();
-                self.store = store;
-                for r in &self.runs {
-                    if !prev_known.contains(&r.run_dir) {
-                        self.selected.insert(r.run_dir.clone());
-                    }
-                }
-                let vis_len = self.visible_runs().len();
-                if vis_len == 0 {
-                    self.run_cursor = 0;
-                } else if self.run_cursor >= vis_len {
-                    self.run_cursor = vis_len - 1;
-                }
-                if self.active_metric.is_none() {
-                    self.active_metric = self.all_metrics().into_iter().next();
-                }
-                self.status_msg = format!("Refreshed {} run(s) from {}", self.runs.len(), self.dir.display());
-            }
-            Err(e) => self.status_msg = format!("Refresh error: {e}"),
+    fn run_names(&self) -> Vec<String> {
+        self.runs.iter().map(|r| r.id.clone()).collect()
+    }
+
+    fn theme_names(&self) -> Vec<String> {
+        load_all_themes().into_iter().map(|t| t.name).collect()
+    }
+
+    fn comparison_runs(&self, max: usize) -> Vec<&RunInfo> {
+        let checked: Vec<&RunInfo> = self
+            .runs
+            .iter()
+            .filter(|r| self.selected.contains(&r.run_dir))
+            .take(max)
+            .collect();
+        if !checked.is_empty() {
+            checked
+        } else {
+            self.runs.iter().take(max).collect()
         }
     }
 
-    fn completions(&self) -> Vec<(String, String)> {
-        let trimmed = self.input.trim_start();
-        if !trimmed.starts_with('/') {
+    fn current_suggestions(&self) -> Vec<Suggestion> {
+        if !self.cmd_mode {
             return Vec::new();
         }
-        // Complete metric names after "/plot "
-        if let Some(rest) = trimmed.strip_prefix("/plot ") {
-            let q = rest.trim().to_ascii_lowercase();
-            return self
-                .all_metrics()
-                .into_iter()
-                .filter(|m| q.is_empty() || m.to_ascii_lowercase().contains(&q))
-                .take(8)
-                .map(|m| (format!("/plot {m}"), "metric".to_string()))
-                .collect();
-        }
-        // Complete run IDs after "/show "
-        if let Some(rest) = trimmed.strip_prefix("/show ") {
-            let q = rest.trim().to_ascii_lowercase();
-            return self
-                .runs
-                .iter()
-                .filter(|r| q.is_empty() || r.id.to_ascii_lowercase().contains(&q))
-                .take(8)
-                .map(|r| (format!("/show {}", r.id), format!("{} · {}", r.project, r.status)))
-                .collect();
-        }
-        let q = trimmed.to_ascii_lowercase();
-        SLASH_CMDS
-            .iter()
-            .filter(|c| c.name.starts_with(&q) || c.usage.to_ascii_lowercase().contains(&q))
-            .map(|c| (c.usage.to_string(), c.desc.to_string()))
-            .collect()
+        autocomplete(
+            &self.cmd_buf,
+            &self.run_names(),
+            &self.all_metrics(),
+            &self.theme_names(),
+        )
     }
 
-    fn execute_command(&mut self, raw: &str) {
-        let line = raw.trim();
-        if line.is_empty() {
-            return;
-        }
-        let normalized = if line.starts_with('/') {
-            line.to_string()
-        } else {
-            format!("/{line}")
+    fn apply_theme_by_name(&mut self, name: &str) -> Result<String, String> {
+        let themes = load_all_themes();
+        let found = themes
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| format!("unknown theme '{name}' (run /theme to list)"))?;
+        self.theme = ThemeColors::from_theme(&found);
+        self.config.theme = found.name.clone();
+        let save_note = match save_config(&self.config) {
+            Ok(()) => "saved",
+            Err(_) => "session only",
         };
-        let parts: Vec<&str> = normalized.split_whitespace().collect();
-        let cmd = parts[0];
-        let args = &parts[1..];
+        Ok(format!("Theme → {} ({save_note})", found.name))
+    }
 
-        match cmd {
-            "/ls" | "/runs" => {
-                self.project_filter = args.first().map(|s| s.to_string());
-                self.run_cursor = 0;
+    fn execute_slash(&mut self, input: &str) -> bool {
+        match parse_slash_command(input) {
+            Ok(SlashCmd::Ls) => {
                 self.view = View::Runs;
-                self.status_msg = match &self.project_filter {
-                    Some(p) => format!("Filtered runs to project '{p}'"),
-                    None => format!("Showing all {} run(s)", self.runs.len()),
-                };
+                self.status_msg = "Runs view".into();
             }
-            "/show" => {
-                if let Some(q) = args.first() {
-                    match resolve_run(&self.runs, q) {
-                        Ok(r) => {
-                            self.active_run = Some(r.run_dir.clone());
-                            self.metric_cursor = 0;
-                            self.view = View::Detail;
-                            self.status_msg = format!("Inspecting {}/{}", r.project, r.id);
-                        }
-                        Err(e) => self.status_msg = e,
+            Ok(SlashCmd::Show(q)) => match resolve_run(&self.runs, &q) {
+                Ok(r) => {
+                    let dir = r.run_dir.clone();
+                    self.status_msg = format!("Inspecting {}/{}", r.project, r.id);
+                    self.view = View::Detail { run_dir: dir, metric_idx: 0 };
+                }
+                Err(e) => self.status_msg = e,
+            },
+            Ok(SlashCmd::Plot(metric)) => {
+                let target = metric.or_else(|| self.all_metrics().into_iter().next());
+                match target {
+                    Some(m) => {
+                        self.view = View::Plot { metric: m.clone() };
+                        self.status_msg = format!("Plotting {m}");
                     }
-                } else if let Some((rd, proj, id)) = self
-                    .visible_runs()
-                    .get(self.run_cursor)
-                    .map(|r| (r.run_dir.clone(), r.project.clone(), r.id.clone()))
-                {
-                    self.active_run = Some(rd);
-                    self.metric_cursor = 0;
-                    self.view = View::Detail;
-                    self.status_msg = format!("Inspecting {proj}/{id}");
-                } else {
-                    self.status_msg = "No run selected".into();
+                    None => self.status_msg = "No metrics available to plot".into(),
                 }
             }
-            "/plot" => {
-                let target = if let Some(m) = args.first() {
-                    let exact = self.all_metrics().into_iter().find(|x| x == m);
-                    exact.or_else(|| {
-                        let q = m.to_ascii_lowercase();
-                        self.all_metrics()
-                            .into_iter()
-                            .find(|x| x.to_ascii_lowercase().contains(&q))
-                    })
+            Ok(SlashCmd::Diff) => {
+                if self.runs.len() < 2 {
+                    self.status_msg = "Need at least 2 runs to diff".into();
                 } else {
-                    self.active_metric
-                        .clone()
-                        .or_else(|| self.all_metrics().into_iter().next())
-                };
-                if let Some(m) = target {
-                    self.active_metric = Some(m.clone());
-                    self.view = View::Plot;
-                    self.status_msg = format!("Plotting '{m}' (←/→ switch metric, +/- EMA, p preempted)");
-                } else {
-                    self.status_msg = "No metrics found to plot".into();
+                    self.view = View::Diff { scroll: 0 };
+                    self.status_msg = "Diff view".into();
                 }
             }
-            "/diff" => {
-                if args.len() >= 2 {
-                    let mut dirs = Vec::new();
-                    for q in args {
-                        match resolve_run(&self.runs, q) {
-                            Ok(r) => dirs.push(r.run_dir.clone()),
-                            Err(e) => {
-                                self.status_msg = e;
-                                return;
-                            }
-                        }
-                    }
-                    self.diff_runs = dirs;
-                } else {
-                    self.diff_runs = self
-                        .runs
-                        .iter()
-                        .filter(|r| self.selected.contains(&r.run_dir))
-                        .map(|r| r.run_dir.clone())
-                        .collect();
-                }
-                if self.diff_runs.len() < 2 {
-                    self.status_msg = "Select at least 2 runs (Space) or pass `/diff run1 run2`".into();
-                } else {
-                    self.view = View::Diff;
-                    self.status_msg = format!("Comparing {} runs", self.diff_runs.len());
-                }
+            Ok(SlashCmd::Ema(v)) => {
+                self.ema = v;
+                self.status_msg = format!("EMA set to {v:.2}");
             }
-            "/dir" => {
-                let Some(p) = args.first() else {
-                    self.status_msg = format!("Current dir: {}", self.dir.display());
-                    return;
-                };
-                let expanded = if let Some(rest) = p.strip_prefix("~/") {
-                    std::env::var("HOME")
-                        .map(|h| PathBuf::from(h).join(rest))
-                        .unwrap_or_else(|_| PathBuf::from(p))
-                } else {
-                    PathBuf::from(p)
-                };
-                match load_store(&expanded) {
-                    Ok(store) => {
-                        self.dir = expanded;
-                        self.runs = store.list_runs();
-                        self.store = store;
-                        self.selected = self.runs.iter().map(|r| r.run_dir.clone()).collect();
-                        self.project_filter = None;
-                        self.run_cursor = 0;
-                        self.active_run = self.runs.first().map(|r| r.run_dir.clone());
-                        self.active_metric = self.all_metrics().into_iter().next();
-                        self.view = View::Runs;
-                        self.status_msg = format!(
-                            "Switched to {} ({} run(s))",
-                            self.dir.display(),
-                            self.runs.len()
-                        );
-                    }
-                    Err(e) => self.status_msg = e,
-                }
-            }
-            "/ema" => {
-                let Some(val) = args.first() else {
-                    self.status_msg = format!("Current EMA smoothing: {:.2}", self.ema);
-                    return;
-                };
-                match val.parse::<f64>() {
-                    Ok(v) if (0.0..1.0).contains(&v) => {
-                        self.ema = v;
-                        self.status_msg = format!("EMA smoothing set to {:.2}", self.ema);
-                    }
-                    _ => self.status_msg = "EMA must be between 0.0 and 0.99".into(),
-                }
-            }
-            "/preempted" => {
+            Ok(SlashCmd::Preempted) => {
                 self.show_preempted = !self.show_preempted;
                 self.status_msg = format!(
-                    "Show preempted tails: {}",
-                    if self.show_preempted { "ON" } else { "OFF" }
+                    "Preempted tails: {}",
+                    if self.show_preempted { "shown" } else { "masked" }
                 );
             }
-            "/select" => {
-                match args.first().copied() {
-                    Some("all") => {
-                        self.selected = self.runs.iter().map(|r| r.run_dir.clone()).collect();
-                        self.status_msg = format!("Selected all {} runs", self.selected.len());
-                    }
-                    Some("none") | Some("clear") => {
-                        self.selected.clear();
-                        self.status_msg = "Cleared run selection".into();
-                    }
-                    Some(q) => match resolve_run(&self.runs, q) {
-                        Ok(r) => {
-                            let rd = r.run_dir.clone();
-                            if !self.selected.remove(&rd) {
-                                self.selected.insert(rd);
-                            }
-                            self.status_msg = format!("Toggled {}", r.id);
-                        }
-                        Err(e) => self.status_msg = e,
-                    },
-                    None => self.status_msg = "Usage: /select <all|none|run>".into(),
+            Ok(SlashCmd::Theme(None)) => {
+                let themes = load_all_themes();
+                let mut rows = Vec::new();
+                for t in &themes {
+                    let active = if t.name.eq_ignore_ascii_case(&self.theme.name) {
+                        self.accent("▸")
+                    } else {
+                        " ".into()
+                    };
+                    let dots: String = t
+                        .palette
+                        .iter()
+                        .take(5)
+                        .filter_map(|h| parse_hex_rgb(h))
+                        .map(|(r, g, b)| self.style.rgb(r, g, b, "●"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    rows.push(format!(
+                        "  {active} {} {}   {}",
+                        self.bold(&format!("{:<18}", t.name)),
+                        dots,
+                        self.muted(&format!("accent={} bg={}", t.accent, t.bg))
+                    ));
                 }
+                rows.push(String::new());
+                rows.push(format!(
+                    "  {} {}",
+                    self.muted("Custom themes folder:"),
+                    themes_dir().display()
+                ));
+                rows.push(format!(
+                    "  {}",
+                    self.muted("Switch with /theme <name>  (Esc to return)")
+                ));
+                self.view = View::Info {
+                    title: format!("Themes ({} available)", themes.len()),
+                    lines: rows,
+                };
             }
-            "/export" => {
-                if args.len() < 2 {
-                    self.status_msg = "Usage: /export <run> <metric> [out.tsv]".into();
-                    return;
-                }
-                match resolve_run(&self.runs, args[0]) {
-                    Ok(run) => {
-                        let metric = args[1];
-                        let map = self.store.query_series(
-                            std::slice::from_ref(&run.run_dir),
-                            metric,
-                            0,
-                            self.ema,
-                            self.show_preempted,
-                        );
-                        let pts = map.get(&run.run_dir).map(Vec::as_slice).unwrap_or(&[]);
-                        let out_file = args.get(2).map(|s| s.to_string()).unwrap_or_else(|| {
-                            format!(
-                                "{}_{}.tsv",
-                                run.id.replace('/', "_"),
-                                metric.replace('/', "_")
-                            )
-                        });
-                        let mut buf = String::from("step\twall_ms\tvalue\n");
-                        for p in pts {
-                            buf.push_str(&format!("{}\t{}\t{}\n", p.step, p.wall_ms, p.value));
-                        }
-                        match fs::write(&out_file, buf) {
-                            Ok(()) => {
-                                self.status_msg =
-                                    format!("Exported {} points to {}", pts.len(), out_file)
-                            }
-                            Err(e) => self.status_msg = format!("Export failed: {e}"),
-                        }
-                    }
+            Ok(SlashCmd::Theme(Some(name))) => match self.apply_theme_by_name(&name) {
+                Ok(msg) => self.status_msg = msg,
+                Err(e) => self.status_msg = e,
+            },
+            Ok(SlashCmd::Config) => {
+                let rows = vec![
+                    format!("  {} {}", self.muted(&format!("{:<18}", "theme")), self.bold(&self.config.theme)),
+                    format!("  {} {:.2}", self.muted(&format!("{:<18}", "ema")), self.config.ema),
+                    format!("  {} {}s", self.muted(&format!("{:<18}", "sync_secs")), self.config.sync_secs),
+                    format!("  {} {}", self.muted(&format!("{:<18}", "show_preempted")), self.config.show_preempted),
+                    String::new(),
+                    format!("  {} {}", self.muted(&format!("{:<18}", "themes_dir")), themes_dir().display()),
+                    String::new(),
+                    format!(
+                        "  {}",
+                        self.muted("Persist changes with /set <key> <val> or /theme <name>  (Esc to return)")
+                    ),
+                ];
+                self.view = View::Info {
+                    title: "Persisted Configuration".into(),
+                    lines: rows,
+                };
+            }
+            Ok(SlashCmd::Set { key, val }) => match key.as_str() {
+                "theme" => match self.apply_theme_by_name(&val) {
+                    Ok(msg) => self.status_msg = msg,
                     Err(e) => self.status_msg = e,
+                },
+                "ema" => match val.parse::<f64>() {
+                    Ok(v) if (0.0..1.0).contains(&v) => {
+                        self.ema = v;
+                        self.config.ema = v;
+                        let _ = save_config(&self.config);
+                        self.status_msg = format!("Saved ema={v:.2}");
+                    }
+                    _ => self.status_msg = "ema must be in [0.0, 0.99]".into(),
+                },
+                "sync_secs" => match val.parse::<u64>() {
+                    Ok(s) if s >= 1 => {
+                        self.config.sync_secs = s;
+                        let snap = self.source.status();
+                        let _ = self.source.switch(snap.ssh, snap.dir, s);
+                        let _ = save_config(&self.config);
+                        self.status_msg = format!("Saved sync_secs={s}");
+                    }
+                    _ => self.status_msg = "sync_secs must be >= 1".into(),
+                },
+                "show_preempted" => match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" | "yes" => {
+                        self.show_preempted = true;
+                        self.config.show_preempted = true;
+                        let _ = save_config(&self.config);
+                        self.status_msg = "Saved show_preempted=true".into();
+                    }
+                    "false" | "0" | "off" | "no" => {
+                        self.show_preempted = false;
+                        self.config.show_preempted = false;
+                        let _ = save_config(&self.config);
+                        self.status_msg = "Saved show_preempted=false".into();
+                    }
+                    _ => self.status_msg = "show_preempted expects true or false".into(),
+                },
+                other => {
+                    self.status_msg = format!(
+                        "unknown option '{other}' (use theme, ema, sync_secs, show_preempted)"
+                    );
+                }
+            },
+            Ok(SlashCmd::Ssh(spec)) => {
+                let fallback = self.source.dir.clone();
+                let secs = self.source.sync_secs;
+                match self.source.switch(spec.clone(), fallback, secs) {
+                    Ok(_) => {
+                        self.runs.clear();
+                        self.selected.clear();
+                        self.view = View::Runs;
+                        self.spinner_hold = 6;
+                        self.trigger_refresh();
+                        self.status_msg = format!("Syncing ssh {spec}");
+                    }
+                    Err(e) => self.status_msg = format!("ssh error: {e}"),
                 }
             }
-            "/ui" | "/serve" => {
+            Ok(SlashCmd::Dir(path)) => {
+                let secs = self.source.sync_secs;
+                match self.source.switch(String::new(), path.clone(), secs) {
+                    Ok(_) => {
+                        self.runs.clear();
+                        self.selected.clear();
+                        self.view = View::Runs;
+                        self.spinner_hold = 3;
+                        self.trigger_refresh();
+                        self.status_msg = format!("Switched to {path}");
+                    }
+                    Err(e) => self.status_msg = format!("dir error: {e}"),
+                }
+            }
+            Ok(SlashCmd::Wandb(spec)) => self.start_pull("wandb", spec),
+            Ok(SlashCmd::Swanlab(spec)) => self.start_pull("swanlab", spec),
+            Ok(SlashCmd::Export { run, metric, fmt }) => match resolve_run(&self.runs, &run) {
+                Ok(r) => {
+                    let store = self.source.store();
+                    let pts: Vec<Point> = store
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            s.query_series(
+                                std::slice::from_ref(&r.run_dir),
+                                &metric,
+                                0,
+                                0.0,
+                                self.show_preempted,
+                            )
+                            .remove(&r.run_dir)
+                        })
+                        .unwrap_or_default();
+                    let fname = format!(
+                        "./{}_{}.{fmt}",
+                        sanitize_filename(&r.id),
+                        sanitize_filename(&metric)
+                    );
+                    match write_export(&fname, &fmt, &pts) {
+                        Ok(()) => self.status_msg = format!("Exported {} pts → {fname}", pts.len()),
+                        Err(e) => self.status_msg = format!("export failed: {e}"),
+                    }
+                }
+                Err(e) => self.status_msg = e,
+            },
+            Ok(SlashCmd::Ui(port)) => {
                 if let Some(ref url) = self.ui_url {
                     self.status_msg = format!("Web UI already running at {url}");
-                    return;
-                }
-                let port = args.first().copied().unwrap_or("8080").to_string();
-                let dir_str = self.dir.display().to_string();
-                let url = format!("http://127.0.0.1:{port}");
-                thread::spawn(move || {
-                    let srv_args = vec![
-                        "--dir".to_string(),
-                        dir_str,
+                } else {
+                    let snap = self.source.status();
+                    let mut args = vec![
                         "--port".to_string(),
-                        port,
+                        port.to_string(),
+                        "--dir".to_string(),
+                        snap.dir,
+                        "--sync-secs".to_string(),
+                        snap.sync_secs.to_string(),
                     ];
-                    let _ = crate::server::run_args(&srv_args);
-                });
-                self.ui_url = Some(url.clone());
-                self.status_msg = format!("Started local web UI in background at {url}");
-            }
-            "/refresh" | "/r" => self.refresh(),
-            "/keygen" => {
-                let mut kg_args = Vec::new();
-                if let Some(p) = args.first() {
-                    kg_args.push("--out".to_string());
-                    kg_args.push((*p).to_string());
-                }
-                match cmd_keygen(&kg_args) {
-                    Ok(()) => self.status_msg = "Generated new encryption key".into(),
-                    Err(e) => self.status_msg = e,
+                    if snap.mode == "ssh" && !snap.ssh.is_empty() {
+                        args.push("--ssh".to_string());
+                        args.push(snap.ssh);
+                    }
+                    thread::spawn(move || {
+                        let _ = run_server_args(&args);
+                    });
+                    let url = format!("http://127.0.0.1:{port}");
+                    self.ui_url = Some(url.clone());
+                    self.status_msg = format!("Web UI live at {url}");
                 }
             }
-            "/help" | "/?" => {
-                self.view = View::Help;
-                self.status_msg = "Showing commands & shortcuts (Esc to return)".into();
+            Ok(SlashCmd::Refresh) => {
+                self.spinner_hold = 4;
+                self.trigger_refresh();
+                self.status_msg = "Refreshing...".into();
             }
-            "/quit" | "/q" | "/exit" => {
-                self.should_quit = true;
-            }
-            other => {
-                self.status_msg = format!("Unknown command '{other}' — type /help");
-            }
+            Ok(SlashCmd::Help) => self.help_open = !self.help_open,
+            Ok(SlashCmd::Quit) => return true,
+            Err(e) => self.status_msg = e,
         }
+        false
     }
 
-    fn handle_key(&mut self, key: Key) {
-        if key == Key::CtrlC || key == Key::CtrlD {
-            self.should_quit = true;
-            return;
+    fn handle_key(&mut self, key: Key) -> bool {
+        if key == Key::CtrlC {
+            return true;
         }
-
-        if self.prompt_active {
-            let comps = self.completions();
+        if self.help_open {
+            if matches!(key, Key::Esc | Key::Enter | Key::Char('?') | Key::Char('q')) {
+                self.help_open = false;
+            }
+            return false;
+        }
+        if self.cmd_mode {
             match key {
                 Key::Esc => {
-                    self.prompt_active = false;
-                    self.input.clear();
-                    self.menu_idx = 0;
-                }
-                Key::CtrlU => {
-                    self.input.clear();
-                    self.menu_idx = 0;
-                }
-                Key::Backspace => {
-                    self.input.pop();
-                    self.menu_idx = 0;
-                    if self.input.is_empty() {
-                        self.prompt_active = false;
-                    }
-                }
-                Key::Up => {
-                    if !comps.is_empty() {
-                        self.menu_idx = if self.menu_idx == 0 {
-                            comps.len() - 1
-                        } else {
-                            self.menu_idx - 1
-                        };
-                    }
-                }
-                Key::Down => {
-                    if !comps.is_empty() {
-                        self.menu_idx = (self.menu_idx + 1) % comps.len();
-                    }
-                }
-                Key::Tab => {
-                    if let Some((cand, _)) = comps.get(self.menu_idx) {
-                        // Fill command prefix up to first arg placeholder if it's a slash command usage
-                        let fill = if cand.contains('[') || cand.contains('<') {
-                            let cmd = cand.split_whitespace().next().unwrap_or(cand);
-                            format!("{cmd} ")
-                        } else {
-                            cand.clone()
-                        };
-                        self.input = fill;
-                        self.menu_idx = 0;
-                    }
+                    self.cmd_mode = false;
+                    self.cmd_buf.clear();
+                    self.ac_idx = 0;
                 }
                 Key::Enter => {
-                    let cmd_to_run = if self.input.trim() == "/" {
-                        comps
-                            .get(self.menu_idx)
-                            .map(|(c, _)| c.split_whitespace().next().unwrap_or(c).to_string())
-                            .unwrap_or_default()
-                    } else if !self.input.contains(' ')
-                        && self.input.starts_with('/')
-                        && !SLASH_CMDS.iter().any(|c| c.name == self.input.trim())
-                    {
-                        comps
-                            .get(self.menu_idx)
-                            .map(|(c, _)| c.split_whitespace().next().unwrap_or(c).to_string())
-                            .unwrap_or_else(|| self.input.clone())
-                    } else {
-                        self.input.clone()
-                    };
-                    self.prompt_active = false;
-                    self.input.clear();
-                    self.menu_idx = 0;
-                    self.execute_command(&cmd_to_run);
+                    let cmd = std::mem::take(&mut self.cmd_buf);
+                    self.cmd_mode = false;
+                    self.ac_idx = 0;
+                    return self.execute_slash(&cmd);
+                }
+                Key::Tab => {
+                    let sugs = self.current_suggestions();
+                    if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
+                        self.cmd_buf = s.text.clone();
+                        if !self.cmd_buf.contains(' ')
+                            && matches!(
+                                self.cmd_buf.as_str(),
+                                "/show"
+                                    | "/plot"
+                                    | "/ema"
+                                    | "/theme"
+                                    | "/set"
+                                    | "/ssh"
+                                    | "/dir"
+                                    | "/wandb"
+                                    | "/swanlab"
+                                    | "/export"
+                                    | "/ui"
+                            )
+                        {
+                            self.cmd_buf.push(' ');
+                        }
+                        self.ac_idx = 0;
+                    }
+                }
+                Key::Up => self.ac_idx = self.ac_idx.saturating_sub(1),
+                Key::Down => {
+                    let len = self.current_suggestions().len();
+                    if len > 0 {
+                        self.ac_idx = (self.ac_idx + 1).min(len - 1);
+                    }
+                }
+                Key::Backspace => {
+                    self.cmd_buf.pop();
+                    self.ac_idx = 0;
+                    if self.cmd_buf.is_empty() {
+                        self.cmd_mode = false;
+                    }
                 }
                 Key::Char(c) => {
-                    self.input.push(c);
-                    self.menu_idx = 0;
+                    self.cmd_buf.push(c);
+                    self.ac_idx = 0;
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
 
-        // Navigation mode
         match key {
             Key::Char('/') => {
-                self.prompt_active = true;
-                self.input = "/".to_string();
-                self.menu_idx = 0;
+                self.cmd_mode = true;
+                self.cmd_buf = "/".to_string();
+                self.ac_idx = 0;
+                return false;
             }
-            Key::Char('q') => self.should_quit = true,
-            Key::Char('?') => self.view = View::Help,
-            Key::Char('r') => self.refresh(),
-            Key::Char('1') => self.view = View::Runs,
-            Key::Char('2') => {
-                if self.active_run.is_none() {
-                    self.active_run = self.visible_runs().get(self.run_cursor).map(|r| r.run_dir.clone());
+            Key::Char('?') => {
+                self.help_open = true;
+                return false;
+            }
+            Key::Char('q') => return true,
+            Key::Char('r') => {
+                self.spinner_hold = 4;
+                self.trigger_refresh();
+                self.status_msg = "Refreshing...".into();
+                return false;
+            }
+            _ => {}
+        }
+
+        match self.view.clone() {
+            View::Runs => match key {
+                Key::Up | Key::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+                Key::Down | Key::Char('j') => {
+                    if !self.runs.is_empty() {
+                        self.cursor = (self.cursor + 1).min(self.runs.len() - 1);
+                    }
                 }
-                self.view = View::Detail;
-            }
-            Key::Char('3') => {
-                if self.active_metric.is_none() {
-                    self.active_metric = self.all_metrics().into_iter().next();
+                Key::Char(' ') => {
+                    if let Some(r) = self.runs.get(self.cursor) {
+                        if !self.selected.remove(&r.run_dir) {
+                            self.selected.insert(r.run_dir.clone());
+                        }
+                    }
                 }
-                self.view = View::Plot;
+                Key::Enter => {
+                    if let Some(r) = self.runs.get(self.cursor) {
+                        self.view = View::Detail {
+                            run_dir: r.run_dir.clone(),
+                            metric_idx: 0,
+                        };
+                    }
+                }
+                Key::Char('p') => {
+                    let metric = self
+                        .runs
+                        .get(self.cursor)
+                        .and_then(|r| r.metrics.first().cloned())
+                        .or_else(|| self.all_metrics().into_iter().next());
+                    if let Some(m) = metric {
+                        self.view = View::Plot { metric: m };
+                    } else {
+                        self.status_msg = "No metrics to plot".into();
+                    }
+                }
+                Key::Char('d') => {
+                    if self.runs.len() >= 2 {
+                        self.view = View::Diff { scroll: 0 };
+                    } else {
+                        self.status_msg = "Need at least 2 runs to diff".into();
+                    }
+                }
+                _ => {}
+            },
+            View::Detail { run_dir, metric_idx } => {
+                let metrics: Vec<String> = self
+                    .runs
+                    .iter()
+                    .find(|r| r.run_dir == run_dir)
+                    .map(|r| r.metrics.clone())
+                    .unwrap_or_default();
+                match key {
+                    Key::Esc | Key::Backspace | Key::Char('b') => self.view = View::Runs,
+                    Key::Up | Key::Char('k') => {
+                        self.view = View::Detail {
+                            run_dir,
+                            metric_idx: metric_idx.saturating_sub(1),
+                        };
+                    }
+                    Key::Down | Key::Char('j') => {
+                        let next = if metrics.is_empty() {
+                            0
+                        } else {
+                            (metric_idx + 1).min(metrics.len() - 1)
+                        };
+                        self.view = View::Detail { run_dir, metric_idx: next };
+                    }
+                    Key::Enter => {
+                        if let Some(m) = metrics.get(metric_idx) {
+                            self.view = View::Plot { metric: m.clone() };
+                        }
+                    }
+                    _ => {}
+                }
             }
-            Key::Char('4') | Key::Char('d') => {
-                self.execute_command("/diff");
+            View::Plot { metric } => {
+                let all = self.all_metrics();
+                match key {
+                    Key::Esc | Key::Backspace => self.view = View::Runs,
+                    Key::Left | Key::Char('h') => {
+                        if let Some(pos) = all.iter().position(|m| m == &metric) {
+                            let prev = if pos == 0 { all.len() - 1 } else { pos - 1 };
+                            self.view = View::Plot { metric: all[prev].clone() };
+                        }
+                    }
+                    Key::Right | Key::Char('l') => {
+                        if let Some(pos) = all.iter().position(|m| m == &metric) {
+                            let next = (pos + 1) % all.len();
+                            self.view = View::Plot { metric: all[next].clone() };
+                        }
+                    }
+                    Key::Char('[') => self.ema = ((self.ema - 0.1).max(0.0) * 100.0).round() / 100.0,
+                    Key::Char(']') => self.ema = ((self.ema + 0.1).min(0.95) * 100.0).round() / 100.0,
+                    Key::Char('t') => self.show_preempted = !self.show_preempted,
+                    _ => {}
+                }
             }
-            Key::Esc => {
-                if self.view != View::Runs {
+            View::Diff { scroll } => match key {
+                Key::Esc | Key::Backspace => self.view = View::Runs,
+                Key::Up | Key::Char('k') => self.view = View::Diff { scroll: scroll.saturating_sub(1) },
+                Key::Down | Key::Char('j') => self.view = View::Diff { scroll: scroll + 1 },
+                _ => {}
+            },
+            View::Info { .. } => {
+                if matches!(key, Key::Esc | Key::Backspace | Key::Enter) {
                     self.view = View::Runs;
                 }
             }
-            _ => match self.view {
-                View::Runs => match key {
-                    Key::Up | Key::Char('k') => {
-                        let len = self.visible_runs().len();
-                        if len > 0 {
-                            self.run_cursor = if self.run_cursor == 0 { len - 1 } else { self.run_cursor - 1 };
-                        }
-                    }
-                    Key::Down | Key::Char('j') => {
-                        let len = self.visible_runs().len();
-                        if len > 0 {
-                            self.run_cursor = (self.run_cursor + 1) % len;
-                        }
-                    }
-                    Key::Char(' ') => {
-                        if let Some(r) = self.visible_runs().get(self.run_cursor) {
-                            let rd = r.run_dir.clone();
-                            if !self.selected.remove(&rd) {
-                                self.selected.insert(rd);
-                            }
-                        }
-                    }
-                    Key::Char('a') => {
-                        if self.selected.len() == self.runs.len() {
-                            self.selected.clear();
-                        } else {
-                            self.selected = self.runs.iter().map(|r| r.run_dir.clone()).collect();
-                        }
-                    }
-                    Key::Enter => {
-                        if let Some(r) = self.visible_runs().get(self.run_cursor) {
-                            self.active_run = Some(r.run_dir.clone());
-                            self.metric_cursor = 0;
-                            self.view = View::Detail;
-                        }
-                    }
-                    Key::Char('p') => {
-                        if self.active_metric.is_none() {
-                            self.active_metric = self.all_metrics().into_iter().next();
-                        }
-                        self.view = View::Plot;
-                    }
-                    _ => {}
-                },
-                View::Detail => {
-                    let metric_len = self
-                        .active_run
-                        .as_deref()
-                        .and_then(|rd| self.runs.iter().find(|r| r.run_dir == rd))
-                        .map(|r| r.metrics.len())
-                        .unwrap_or(0);
-                    match key {
-                        Key::Up | Key::Char('k') if metric_len > 0 => {
-                            self.metric_cursor = if self.metric_cursor == 0 {
-                                metric_len - 1
-                            } else {
-                                self.metric_cursor - 1
-                            };
-                        }
-                        Key::Down | Key::Char('j') if metric_len > 0 => {
-                            self.metric_cursor = (self.metric_cursor + 1) % metric_len;
-                        }
-                        Key::Enter | Key::Char('p') => {
-                            if let Some(m) = self
-                                .active_run
-                                .as_deref()
-                                .and_then(|rd| self.runs.iter().find(|r| r.run_dir == rd))
-                                .and_then(|r| r.metrics.get(self.metric_cursor))
-                                .cloned()
-                            {
-                                self.active_metric = Some(m);
-                                self.view = View::Plot;
-                            }
-                        }
-                        Key::Backspace => self.view = View::Runs,
-                        _ => {}
-                    }
-                }
-                View::Plot => {
-                    let metrics = self.all_metrics();
-                    match key {
-                        Key::Left | Key::Char('[') | Key::Char('h') if !metrics.is_empty() => {
-                            let idx = self
-                                .active_metric
-                                .as_deref()
-                                .and_then(|m| metrics.iter().position(|x| x == m))
-                                .unwrap_or(0);
-                            let next = if idx == 0 { metrics.len() - 1 } else { idx - 1 };
-                            self.active_metric = Some(metrics[next].clone());
-                        }
-                        Key::Right | Key::Char(']') | Key::Char('l') if !metrics.is_empty() => {
-                            let idx = self
-                                .active_metric
-                                .as_deref()
-                                .and_then(|m| metrics.iter().position(|x| x == m))
-                                .unwrap_or(0);
-                            self.active_metric = Some(metrics[(idx + 1) % metrics.len()].clone());
-                        }
-                        Key::Char('+') | Key::Char('=') => {
-                            self.ema = (self.ema + 0.1).min(0.95);
-                            self.status_msg = format!("EMA smoothing: {:.2}", self.ema);
-                        }
-                        Key::Char('-') => {
-                            self.ema = (self.ema - 0.1).max(0.0);
-                            self.status_msg = format!("EMA smoothing: {:.2}", self.ema);
-                        }
-                        Key::Char('p') => {
-                            self.show_preempted = !self.show_preempted;
-                            self.status_msg = format!(
-                                "Show preempted tails: {}",
-                                if self.show_preempted { "ON" } else { "OFF" }
-                            );
-                        }
-                        Key::Backspace => self.view = View::Runs,
-                        _ => {}
-                    }
-                }
-                View::Diff | View::Help => {
-                    if key == Key::Backspace {
-                        self.view = View::Runs;
-                    }
-                }
-            },
+        }
+        false
+    }
+
+    fn accent(&self, text: &str) -> String {
+        let (r, g, b) = self.theme.accent;
+        self.style.rgb(r, g, b, text)
+    }
+
+    fn muted(&self, text: &str) -> String {
+        let (r, g, b) = self.theme.muted;
+        self.style.rgb(r, g, b, text)
+    }
+
+    fn border(&self, text: &str) -> String {
+        let (r, g, b) = self.theme.border;
+        self.style.rgb(r, g, b, text)
+    }
+
+    fn fg(&self, text: &str) -> String {
+        let (r, g, b) = self.theme.fg;
+        self.style.rgb(r, g, b, text)
+    }
+
+    fn series(&self, idx: usize, text: &str) -> String {
+        let (r, g, b) = self.theme.series_rgb(idx);
+        self.style.rgb(r, g, b, text)
+    }
+
+    fn bold(&self, text: &str) -> String {
+        if self.style.color {
+            format!("\x1b[1m{text}\x1b[0m")
+        } else {
+            text.to_string()
         }
     }
 
-    fn render(&self, cols: usize, rows: usize) -> String {
-        let mut lines: Vec<String> = Vec::with_capacity(rows);
-        let s = self.style;
-        let rule = s.dim(&"─".repeat(cols));
+    fn render(&self) -> io::Result<()> {
+        let (w, h) = (self.cols, self.rows);
+        let snap = self.source.status();
+        let is_busy = self.refreshing.load(Ordering::Relaxed)
+            || snap.syncing
+            || self.spinner_hold > 0
+            || self.pulling_label.is_some();
+        let sugs = self.current_suggestions();
+        let ac_lines = sugs.len();
+        let body_h = h.saturating_sub(4 + ac_lines);
 
-        // 1. Top Header Bar (2 lines)
-        let tabs = [
-            (View::Runs, "1:Runs"),
-            (View::Detail, "2:Show"),
-            (View::Plot, "3:Plot"),
-            (View::Diff, "4:Diff"),
-            (View::Help, "?:Help"),
-        ];
-        let mut tab_str = String::new();
-        for (v, lbl) in tabs {
-            if v == self.view {
-                tab_str.push_str(&s.rgb(37, 99, 235, &format!("[{lbl}]")));
-            } else {
-                tab_str.push_str(&s.dim(lbl));
-            }
-            tab_str.push(' ');
-        }
-        let ui_tag = self
-            .ui_url
-            .as_deref()
-            .map(|u| format!("  {} ", s.rgb(13, 148, 136, u)))
-            .unwrap_or_default();
-        let header = format!(
-            " {}  {}  {}  {}{}",
-            s.rgb(62, 73, 82, "▪ tinytrack"),
-            tab_str.trim_end(),
-            s.dim(&format!("dir:{}", truncate(&self.dir.display().to_string(), 28))),
-            s.dim(&format!(
-                "ema:{:.2}  sel:{}/{}",
-                self.ema,
-                self.selected.len(),
-                self.runs.len()
-            )),
-            ui_tag
-        );
-        lines.push(header);
-        lines.push(rule.clone());
+        let mut lines: Vec<String> = Vec::with_capacity(h);
 
-        // Reserve bottom lines: 1 status line + 3 prompt box lines + autocomplete dropdown if active
-        let comps = if self.prompt_active {
-            self.completions()
+        let emblem = self.accent("╲⣀");
+        let badge = if self.encrypted {
+            self.style.rgb(13, 148, 136, "● XChaCha20-Poly1305")
         } else {
-            Vec::new()
+            self.style.rgb(202, 138, 4, "○ plaintext")
         };
-        let menu_lines = if comps.is_empty() { 0 } else { comps.len().min(7) + 1 };
-        let bottom_reserved = 4 + menu_lines;
-        let body_height = rows.saturating_sub(2 + bottom_reserved).max(4);
+        let src = if snap.mode == "ssh" {
+            format!("ssh {}", truncate(&snap.ssh, 26))
+        } else {
+            format!("local {}", truncate(&snap.dir, 26))
+        };
+        let spin_part = if is_busy {
+            let sp = SPINNER[self.tick % SPINNER.len()];
+            let lbl = self
+                .pulling_label
+                .as_deref()
+                .unwrap_or(if snap.syncing { "Syncing SSH" } else { "Refreshing" });
+            format!("  {}", self.accent(&format!("{sp} {lbl}")))
+        } else if let Some(ref url) = self.ui_url {
+            format!("  {}", self.style.rgb(13, 148, 136, url))
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            " {emblem} {} {}  {}  {}  {}{spin_part}",
+            self.bold(&self.fg("tinytrack")),
+            self.muted("v0.1"),
+            badge,
+            self.muted(&src),
+            self.muted(&format!("[{}]", self.theme.name)),
+        ));
+        lines.push(self.border(&"─".repeat(w)));
 
-        // 2. Main Body View
-        let mut body = match self.view {
-            View::Runs => self.render_runs(cols, body_height),
-            View::Detail => self.render_detail(cols, body_height),
-            View::Plot => self.render_plot(cols, body_height),
-            View::Diff => self.render_diff(cols, body_height),
-            View::Help => self.render_help(cols),
+        let mut body = if self.help_open {
+            self.render_help()
+        } else {
+            match &self.view {
+                View::Runs => self.render_runs(w, body_h),
+                View::Detail { run_dir, metric_idx } => self.render_detail(run_dir, *metric_idx, w, body_h),
+                View::Plot { metric } => self.render_plot(metric, w, body_h),
+                View::Diff { scroll } => self.render_diff(*scroll, w, body_h),
+                View::Info { title, lines } => {
+                    let mut v = vec![format!("  {}", self.bold(title)), String::new()];
+                    v.extend(lines.iter().cloned());
+                    v
+                }
+            }
         };
-        body.truncate(body_height);
-        while body.len() < body_height {
+        body.truncate(body_h);
+        while body.len() < body_h {
             body.push(String::new());
         }
         lines.extend(body);
 
-        // 3. Slash-command autocomplete dropdown (right above prompt box, Claude Code / Codex style)
-        if !comps.is_empty() {
-            lines.push(rule.clone());
-            for (idx, (cmd, desc)) in comps.iter().take(7).enumerate() {
-                let marker = if idx == self.menu_idx { "▸" } else { " " };
-                let left = format!("{:<24}", truncate(cmd, 24));
-                let right = truncate(desc, cols.saturating_sub(30));
-                if idx == self.menu_idx {
-                    lines.push(format!(
-                        " {} {} {}",
-                        s.rgb(37, 99, 235, marker),
-                        s.rgb(37, 99, 235, &left),
-                        right
-                    ));
-                } else {
-                    lines.push(format!(" {} {} {}", marker, left, s.dim(&right)));
-                }
-            }
+        for (i, s) in sugs.iter().enumerate() {
+            let marker = if i == self.ac_idx { self.accent("▸") } else { " ".into() };
+            let padded = format!("{:<26}", truncate(&s.text, 26));
+            let cmd_txt = if i == self.ac_idx { self.bold(&padded) } else { padded };
+            lines.push(format!("  {marker} {cmd_txt} {}", self.muted(&s.desc)));
         }
 
-        // 4. Status line + Bottom Prompt Box
-        lines.push(format!(" {}", s.dim(&truncate(&self.status_msg, cols.saturating_sub(2)))));
-        let box_inner = cols.saturating_sub(4);
-        let top_border = format!("╭{}╮", "─".repeat(cols.saturating_sub(2)));
-        let bot_border = format!("╰{}╯", "─".repeat(cols.saturating_sub(2)));
-        let prompt_content = if self.prompt_active {
-            let shown = format!("> {}█", self.input);
-            format!("│ {:<w$} │", truncate(&shown, box_inner), w = box_inner)
+        lines.push(self.border(&"─".repeat(w)));
+        let prompt_line = if self.cmd_mode {
+            format!("{} {}", self.accent("❯"), self.cmd_buf)
         } else {
-            let hint = "> Press / for commands (ls, show, plot, diff, dir, ui, quit)  •  ↑↓ navigate  Space select  Enter open";
-            format!("│ {} │", s.dim(&format!("{:<w$}", truncate(hint, box_inner), w = box_inner)))
+            let err_or_msg = snap
+                .last_error
+                .as_ref()
+                .map(|e| self.style.rgb(190, 24, 93, &truncate(e, 36)))
+                .or_else(|| {
+                    if !self.status_msg.is_empty() {
+                        Some(self.muted(&truncate(&self.status_msg, 44)))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    self.muted("Type / for commands · ↑↓ nav · Space select · Enter inspect · p plot · d diff · ? help · q quit")
+                });
+            format!("{} {}", self.muted("❯"), err_or_msg)
         };
-        lines.push(s.dim(&top_border));
-        lines.push(prompt_content);
-        lines.push(s.dim(&bot_border));
+        lines.push(prompt_line);
 
-        // Assemble with clear-to-EOL on every line for flicker-free redraw
-        let mut out = String::with_capacity(cols * rows * 2);
+        let mut out = String::with_capacity(w * h * 2);
         out.push_str("\x1b[H");
-        for (i, line) in lines.iter().take(rows).enumerate() {
+        for (idx, line) in lines.iter().enumerate() {
             out.push_str(line);
             out.push_str("\x1b[K");
-            if i + 1 < rows {
+            if idx + 1 < lines.len() {
                 out.push_str("\r\n");
             }
         }
-        out
-    }
-
-    fn render_runs(&self, cols: usize, height: usize) -> Vec<String> {
-        let s = self.style;
-        let vis = self.visible_runs();
-        let mut out = Vec::new();
-        if vis.is_empty() {
-            out.push(String::new());
-            out.push(format!("  {}", s.dim(&format!("No runs found in {}", self.dir.display()))));
-            out.push(format!("  {}", s.dim("Use `/dir <path>` to point to a runs directory.")));
-            return out;
-        }
-        out.push(format!(
-            "  {}",
-            s.dim(&format!(
-                "  {:<3} {:<12} {:<20} {:<10} {:>3} {:>4}  {:<24} {}",
-                "SEL", "PROJECT", "RUN ID", "STATUS", "ATT", "MET", "SUMMARY", "UPDATED"
-            ))
-        ));
-        let max_rows = height.saturating_sub(2);
-        let start = if self.run_cursor >= max_rows {
-            self.run_cursor + 1 - max_rows
+        out.push_str("\x1b[J");
+        if self.cmd_mode {
+            let col = (3 + self.cmd_buf.chars().count()).min(w);
+            out.push_str(&format!("\x1b[{h};{col}H\x1b[?25h"));
         } else {
-            0
-        };
-        for (idx, r) in vis.iter().enumerate().skip(start).take(max_rows) {
-            let is_cur = idx == self.run_cursor;
-            let cursor = if is_cur { s.rgb(37, 99, 235, "▸") } else { " ".to_string() };
-            let sel_box = if self.selected.contains(&r.run_dir) {
-                s.series(idx, "[×]")
+            out.push_str("\x1b[?25l");
+        }
+
+        let mut stdout = io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()
+    }
+
+    fn render_runs(&self, w: usize, body_h: usize) -> Vec<String> {
+        if self.runs.is_empty() {
+            return vec![
+                String::new(),
+                format!("  {}", self.bold("No runs found yet")),
+                format!("  {}", self.muted("Start logging in Python or switch to an existing runs directory:")),
+                String::new(),
+                format!("    {}", self.series(2, "import tinytrack as tt")),
+                format!("    {}", self.series(2, "run = tt.init(project=\"llm\", id=\"exp-01\")")),
+                format!("    {}", self.series(2, "run.log({\"train/loss\": 1.42}, step=1)")),
+                String::new(),
+                format!(
+                    "  {}  {}   {}   {}   {}",
+                    self.muted("Try:"),
+                    self.accent("/dir <path>"),
+                    self.accent("/ssh user@host:/path"),
+                    self.accent("/theme"),
+                    self.accent("/help"),
+                ),
+            ];
+        }
+
+        let mut out = Vec::new();
+        out.push(format!(
+            "  {}  {} {} {}  {} {}",
+            self.muted("SEL"),
+            self.muted(&format!("{:<26}", "PROJECT / RUN")),
+            self.muted(&format!("{:<11}", "STATUS")),
+            self.muted(&format!("{:>3}", "ATT")),
+            self.muted(&format!("{:<22}", "LATEST")),
+            self.muted(&format!("{:>8}", "UPDATED")),
+        ));
+        let max_rows = body_h.saturating_sub(2).max(1);
+        let start = if self.cursor >= max_rows { self.cursor + 1 - max_rows } else { 0 };
+        for (i, r) in self.runs.iter().enumerate().skip(start).take(max_rows) {
+            let active = i == self.cursor;
+            let ptr = if active { self.accent("▸") } else { " ".into() };
+            let dot = self.series(i, "●");
+            let chk = if self.selected.contains(&r.run_dir) {
+                self.accent("[x]")
             } else {
-                s.dim("[ ]")
+                self.muted("[ ]")
             };
-            let mut sum_map = BTreeMap::new();
-            flatten_json(&r.summary, "", &mut sum_map);
-            let sum_str = sum_map
-                .iter()
-                .take(2)
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let id_str = if is_cur {
-                s.rgb(37, 99, 235, &format!("{:<20}", truncate(&r.id, 20)))
+            let name_padded = format!("{:<26}", truncate(&format!("{}/{}", r.project, r.id), 26));
+            let name_styled = if active { self.bold(&name_padded) } else { name_padded };
+            let (icon, st_label) = match r.status.as_str() {
+                "running" => ("●", "running"),
+                "preempted" => ("◐", "preempted"),
+                "crashed" => ("✕", "crashed"),
+                _ => ("✓", "finished"),
+            };
+            let st_txt = self.style.status(&format!("{icon} {st_label:<9}"));
+            let mut sum = BTreeMap::new();
+            flatten_json(&r.summary, "", &mut sum);
+            let latest = if !sum.is_empty() {
+                sum.iter().take(2).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
             } else {
-                format!("{:<20}", truncate(&r.id, 20))
+                format!("{} metrics", r.metrics.len())
             };
-            let line = format!(
-                " {} {} {:<12} {} {:<10} {:>3} {:>4}  {:<24} {}",
-                cursor,
-                sel_box,
-                truncate(&r.project, 12),
-                id_str,
-                s.status(&format!("{:<10}", r.status)),
-                r.attempts,
-                r.metrics.len(),
-                truncate(&sum_str, cols.saturating_sub(74).clamp(12, 24)),
-                s.dim(&fmt_age(r.updated_ms)),
-            );
-            out.push(line);
+            let att = format!("a{}", r.attempts.max(1));
+            out.push(format!(
+                "{ptr}{dot}{chk} {} {} {}  {:<22} {}",
+                name_styled,
+                st_txt,
+                self.muted(&format!("{att:>3}")),
+                truncate(&latest, w.saturating_sub(62).min(22)),
+                self.muted(&format!("{:>8}", fmt_age(r.updated_ms))),
+            ));
         }
         out
     }
 
-    fn render_detail(&self, cols: usize, height: usize) -> Vec<String> {
-        let s = self.style;
-        let Some(run) = self
-            .active_run
-            .as_deref()
-            .and_then(|rd| self.runs.iter().find(|r| r.run_dir == rd))
-            .or_else(|| self.runs.first())
-        else {
-            return vec![format!("  {}", s.dim("No run available."))];
+    fn render_detail(&self, run_dir: &str, metric_idx: usize, _w: usize, body_h: usize) -> Vec<String> {
+        let Some(run) = self.runs.iter().find(|r| r.run_dir == run_dir) else {
+            return vec![format!("  {}", self.muted("Run no longer available (press Esc)"))];
         };
-
         let mut out = Vec::new();
+        let tags = if run.tags.is_empty() {
+            String::new()
+        } else {
+            format!("  tags=[{}]", run.tags.join(", "))
+        };
         out.push(format!(
-            "  {}  {}  {}  {}",
-            s.rgb(37, 99, 235, &format!("{}/{}", run.project, run.id)),
-            s.status(&run.status),
-            s.dim(&format!("attempts:{}", run.attempts)),
-            s.dim(&format!("updated {}", fmt_age(run.updated_ms)))
+            "  {}  {}  a{}  {}{}",
+            self.bold(&format!("{}/{}", run.project, run.id)),
+            self.style.status(&run.status),
+            run.attempts.max(1),
+            self.muted(&fmt_age(run.updated_ms)),
+            self.muted(&tags),
         ));
 
         let mut cfg = BTreeMap::new();
         flatten_json(&run.config, "", &mut cfg);
         if !cfg.is_empty() {
-            let kv = cfg
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("  ");
-            out.push(format!("  {} {}", s.dim("config:"), truncate(&kv, cols.saturating_sub(12))));
+            let kv = cfg.iter().take(5).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("  ");
+            out.push(format!("  {} {}", self.muted("config:"), truncate(&kv, 86)));
+        }
+        let mut sum = BTreeMap::new();
+        flatten_json(&run.summary, "", &mut sum);
+        if !sum.is_empty() {
+            let kv = sum.iter().take(5).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("  ");
+            out.push(format!("  {} {}", self.muted("summary:"), truncate(&kv, 85)));
         }
         out.push(String::new());
         out.push(format!(
-            "  {}",
-            s.dim(&format!(
-                "  {:<24} {:>10} {:>10} {:>10}  {}",
-                "METRIC (Enter to plot)", "MIN", "LAST", "MAX", "TREND"
-            ))
+            "    {} {} {} {}  {}",
+            self.muted(&format!("{:<24}", "METRIC (Enter to plot)")),
+            self.muted(&format!("{:>10}", "MIN")),
+            self.muted(&format!("{:>10}", "LAST")),
+            self.muted(&format!("{:>10}", "MAX")),
+            self.muted("TREND"),
         ));
 
-        let max_rows = height.saturating_sub(out.len());
-        for (idx, m) in run.metrics.iter().enumerate().take(max_rows) {
-            let map = self
-                .store
-                .query_series(std::slice::from_ref(&run.run_dir), m, 0, self.ema, self.show_preempted);
+        let store_arc = self.source.store();
+        let Ok(store) = store_arc.lock() else {
+            return out;
+        };
+        let avail = body_h.saturating_sub(out.len()).max(1);
+        let start = if metric_idx >= avail { metric_idx + 1 - avail } else { 0 };
+        for (i, m) in run.metrics.iter().enumerate().skip(start).take(avail) {
+            let map = store.query_series(
+                std::slice::from_ref(&run.run_dir),
+                m,
+                256,
+                self.ema,
+                self.show_preempted,
+            );
             let pts = map.get(&run.run_dir).map(Vec::as_slice).unwrap_or(&[]);
             let vals: Vec<f64> = pts.iter().map(|p| p.value).filter(|v| v.is_finite()).collect();
             let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
             let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let last = vals.last().copied().unwrap_or(f64::NAN);
-            let spark = sparkline(&vals, 18);
-            let is_cur = idx == self.metric_cursor;
-            let cursor = if is_cur { s.rgb(37, 99, 235, "▸") } else { " ".to_string() };
-            let name = if is_cur {
-                s.rgb(37, 99, 235, &format!("{:<24}", truncate(m, 24)))
-            } else {
-                format!("{:<24}", truncate(m, 24))
-            };
+            let spark = sparkline(&vals, 16);
+            let ptr = if i == metric_idx { self.accent("▸") } else { " ".into() };
+            let name_padded = format!("{:<24}", truncate(m, 24));
+            let name_styled = if i == metric_idx { self.bold(&name_padded) } else { name_padded };
             out.push(format!(
-                " {} {} {:>10} {:>10} {:>10}  {}",
-                cursor,
-                name,
-                if vals.is_empty() { "-".into() } else { fmt_num(min) },
-                if vals.is_empty() { "-".into() } else { fmt_num(last) },
-                if vals.is_empty() { "-".into() } else { fmt_num(max) },
-                s.series(idx, &spark)
+                "  {ptr} {} {:>10} {:>10} {:>10}  {}",
+                name_styled,
+                fmt_num(min),
+                fmt_num(last),
+                fmt_num(max),
+                self.series(i, &spark),
             ));
         }
         out
     }
 
-    fn render_plot(&self, cols: usize, height: usize) -> Vec<String> {
-        let s = self.style;
-        let Some(metric) = self.active_metric.as_deref() else {
-            return vec![format!("  {}", s.dim("No metric selected. Try `/plot train/loss`."))];
-        };
-        let target_runs: Vec<&RunInfo> = self
-            .runs
-            .iter()
-            .filter(|r| self.selected.contains(&r.run_dir))
+    fn render_plot(&self, metric: &str, w: usize, body_h: usize) -> Vec<String> {
+        let cap = self.theme.palette.len().max(6);
+        let mut selected: Vec<&RunInfo> = self
+            .comparison_runs(cap)
+            .into_iter()
+            .filter(|r| r.metrics.iter().any(|m| m == metric))
             .collect();
-        let target_runs = if target_runs.is_empty() {
-            self.runs.iter().take(4).collect()
-        } else {
-            target_runs
-        };
-        let run_dirs: Vec<String> = target_runs.iter().map(|r| r.run_dir.clone()).collect();
-        let chart_w = cols.saturating_sub(16).clamp(24, 120);
-        let chart_h = height.saturating_sub(5).clamp(6, 28);
-
-        let series_map = self
-            .store
-            .query_series(&run_dirs, metric, chart_w * 2, self.ema, self.show_preempted);
-
-        let mut plotted: Vec<(&RunInfo, Vec<Point>)> = Vec::new();
-        for r in target_runs {
-            let pts: Vec<Point> = series_map
-                .get(&r.run_dir)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| p.value.is_finite())
+        if selected.is_empty() {
+            selected = self
+                .runs
+                .iter()
+                .filter(|r| r.metrics.iter().any(|m| m == metric))
+                .take(cap)
                 .collect();
-            if !pts.is_empty() {
-                plotted.push((r, pts));
+        }
+        if selected.is_empty() {
+            return vec![format!("  No runs contain metric '{metric}' (press Esc)")];
+        }
+
+        let plot_w = w.saturating_sub(14).max(16);
+        let plot_h = body_h.saturating_sub(4).max(4);
+        let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
+        let store_arc = self.source.store();
+        let series_map = match store_arc.lock() {
+            Ok(s) => s.query_series(&run_dirs, metric, plot_w * 2, self.ema, self.show_preempted),
+            Err(_) => return vec!["  store busy".into()],
+        };
+
+        let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for r in &selected {
+            if let Some(pts) = series_map.get(&r.run_dir) {
+                for p in pts {
+                    if p.value.is_finite() {
+                        x_min = x_min.min(p.step as f64);
+                        x_max = x_max.max(p.step as f64);
+                        y_min = y_min.min(p.value);
+                        y_max = y_max.max(p.value);
+                    }
+                }
             }
         }
-
-        let mut out = Vec::new();
-        let metrics = self.all_metrics();
-        let idx = metrics.iter().position(|m| m == metric).unwrap_or(0);
-        out.push(format!(
-            "  {}  {}",
-            s.rgb(37, 99, 235, metric),
-            s.dim(&format!(
-                "({}/{})  [←/→ metric  +/- ema:{:.2}  p preempted:{}]",
-                idx + 1,
-                metrics.len().max(1),
-                self.ema,
-                if self.show_preempted { "on" } else { "off" }
-            ))
-        ));
-
-        if plotted.is_empty() {
-            out.push(format!("  {}", s.dim("No points logged for this metric across selected runs.")));
-            return out;
+        if !x_min.is_finite() || !y_min.is_finite() {
+            return vec![format!("  No finite points for '{metric}'")];
+        }
+        if (x_max - x_min).abs() < 1e-12 {
+            x_max = x_min + 1.0;
+        }
+        if (y_max - y_min).abs() < 1e-12 {
+            let pad = (y_min.abs() * 0.1).max(1.0);
+            y_min -= pad;
+            y_max += pad;
         }
 
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (_, pts) in &plotted {
-            for p in pts {
-                min_x = min_x.min(p.step as f64);
-                max_x = max_x.max(p.step as f64);
-                min_y = min_y.min(p.value);
-                max_y = max_y.max(p.value);
-            }
-        }
-        if (max_x - min_x).abs() < f64::EPSILON {
-            max_x = min_x + 1.0;
-        }
-        if (max_y - min_y).abs() < f64::EPSILON {
-            let pad = (min_y.abs() * 0.05).max(1.0);
-            min_y -= pad;
-            max_y += pad;
-        }
+        let mut canvas = ThemedBraille::new(plot_w, plot_h);
+        let (pw, ph) = ((canvas.px_width() - 1) as f64, (canvas.px_height() - 1) as f64);
+        let mut legend = Vec::new();
 
-        let mut canvas = BrailleCanvas::new(chart_w, chart_h);
-        let pw = (canvas.px_width() - 1) as f64;
-        let ph = (canvas.px_height() - 1) as f64;
-
-        for (ci, (_, pts)) in plotted.iter().enumerate() {
+        for (idx, r) in selected.iter().enumerate() {
+            let pts: Vec<&Point> = series_map
+                .get(&r.run_dir)
+                .map(|v| v.iter().filter(|p| p.value.is_finite()).collect())
+                .unwrap_or_default();
             let mut prev: Option<(isize, isize)> = None;
-            for p in pts {
-                let x = (((p.step as f64 - min_x) / (max_x - min_x)) * pw).round() as isize;
-                let y = ((1.0 - (p.value - min_y) / (max_y - min_y)) * ph).round() as isize;
+            for p in &pts {
+                let x = (((p.step as f64 - x_min) / (x_max - x_min)) * pw)
+                    .clamp(0.0, pw)
+                    .round() as isize;
+                let y = (ph - ((p.value - y_min) / (y_max - y_min)) * ph)
+                    .clamp(0.0, ph)
+                    .round() as isize;
                 if let Some((px, py)) = prev {
-                    canvas.draw_line(px, py, x, y, ci as u8);
-                } else if x >= 0 && y >= 0 {
-                    canvas.set(x as usize, y as usize, ci as u8);
+                    canvas.draw_line(px, py, x, y, idx as u8);
+                } else {
+                    canvas.set(x as usize, y as usize, idx as u8);
                 }
                 prev = Some((x, y));
             }
+            let last = pts.last().map(|p| fmt_num(p.value)).unwrap_or_else(|| "-".into());
+            legend.push(format!(
+                "{} {} {}",
+                self.series(idx, "●"),
+                truncate(&r.id, 18),
+                self.muted(&format!("({last})"))
+            ));
         }
 
-        let mid_y = (min_y + max_y) * 0.5;
-        let mid_row = chart_h / 2;
-        for row in 0..chart_h {
-            let lbl = if row == 0 {
-                fmt_num(max_y)
-            } else if row == chart_h - 1 {
-                fmt_num(min_y)
+        let mut out = Vec::with_capacity(plot_h + 4);
+        out.push(format!(
+            "  {}  {}",
+            self.bold(metric),
+            self.muted(&format!(
+                "ema={:.2}  runs={}{}  [←/→ metric · [/] ema · t preempted · Esc back]",
+                self.ema,
+                selected.len(),
+                if self.show_preempted { "  +preempted" } else { "" }
+            ))
+        ));
+        let mid_row = plot_h / 2;
+        let y_mid = (y_min + y_max) * 0.5;
+        for row in 0..plot_h {
+            let label = if row == 0 {
+                fmt_num(y_max)
             } else if row == mid_row {
-                fmt_num(mid_y)
+                fmt_num(y_mid)
+            } else if row + 1 == plot_h {
+                fmt_num(y_min)
             } else {
                 String::new()
             };
             out.push(format!(
-                "  {:>9} {} {}",
-                s.dim(&lbl),
-                s.dim("│"),
-                canvas.render_row(row, s)
+                "{} {}{}",
+                self.muted(&format!("{label:>10}")),
+                self.border("│"),
+                canvas.render_row(row, self.style, &self.theme),
             ));
         }
-        out.push(format!("  {:>9} └{}", "", s.dim(&"─".repeat(chart_w))));
-        let x0 = format!("{}", min_x as u64);
-        let x1 = format!("step {}", max_x as u64);
-        let gap = chart_w.saturating_sub(x0.len() + x1.len());
-        out.push(format!("  {:>11}{}{}{}", "", s.dim(&x0), " ".repeat(gap), s.dim(&x1)));
-
-        // Legend
-        let mut legend = String::from("  ");
-        for (ci, (r, pts)) in plotted.iter().enumerate() {
-            let last = pts.last().map(|p| fmt_num(p.value)).unwrap_or_else(|| "-".into());
-            legend.push_str(&format!("{} {}={}   ", s.series(ci, "━"), r.id, last));
-        }
-        out.push(legend);
+        out.push(format!(
+            "{:>10} {}{}",
+            "",
+            self.border("└"),
+            self.border(&"─".repeat(plot_w))
+        ));
+        let (xl, xr) = (format!("{}", x_min as u64), format!("{}", x_max as u64));
+        let pad = plot_w.saturating_sub(xl.len() + xr.len());
+        out.push(format!(
+            "{:>12}{}{}{}",
+            "",
+            self.muted(&xl),
+            " ".repeat(pad),
+            self.muted(&xr)
+        ));
+        out.push(format!("  {}", legend.join("   ")));
         out
     }
 
-    fn render_diff(&self, cols: usize, height: usize) -> Vec<String> {
-        let s = self.style;
-        let runs: Vec<&RunInfo> = self
-            .diff_runs
-            .iter()
-            .filter_map(|rd| self.runs.iter().find(|r| &r.run_dir == rd))
-            .collect();
+    fn render_diff(&self, scroll: usize, _w: usize, body_h: usize) -> Vec<String> {
+        let runs = self.comparison_runs(4);
         if runs.len() < 2 {
-            return vec![format!(
-                "  {}",
-                s.dim("Select 2+ runs with Space or run `/diff run1 run2`.")
-            )];
+            return vec![format!("  {}", self.muted("Select at least 2 runs to compare (Esc to go back)"))];
         }
-        let col_w = ((cols.saturating_sub(26)) / runs.len()).clamp(10, 18);
-        let mut out = Vec::new();
-
-        let mut hdr = format!("  {:<22}", s.dim("KEY"));
-        for (idx, r) in runs.iter().enumerate() {
-            hdr.push_str(&format!(" {:<col_w$}", s.series(idx, &truncate(&r.id, col_w))));
-        }
-        out.push(hdr);
-
         let mut flat_cfgs = Vec::new();
         let mut cfg_keys = BTreeSet::new();
         let mut metric_keys = BTreeSet::new();
         for r in &runs {
             let mut m = BTreeMap::new();
             flatten_json(&r.config, "", &mut m);
-            for k in m.keys() {
-                cfg_keys.insert(k.clone());
-            }
+            cfg_keys.extend(m.keys().cloned());
             flat_cfgs.push(m);
-            for mk in &r.metrics {
-                metric_keys.insert(mk.clone());
-            }
+            metric_keys.extend(r.metrics.iter().cloned());
         }
 
+        let col_w = 16;
+        let mut rows_out = Vec::new();
+        let mut hdr = format!("  {}", self.muted(&format!("{:<22}", "CONFIG DIFF")));
+        for (i, r) in runs.iter().enumerate() {
+            hdr.push_str(&format!(
+                " {}",
+                self.series(i, &format!("{:<col_w$}", truncate(&r.id, col_w)))
+            ));
+        }
+        rows_out.push(hdr);
+
+        let mut diff_count = 0;
         for k in cfg_keys {
             let vals: Vec<String> = flat_cfgs
                 .iter()
                 .map(|m| m.get(&k).cloned().unwrap_or_else(|| "-".into()))
                 .collect();
             if vals.iter().any(|v| v != &vals[0]) {
-                let mut row = format!("  {:<22}", truncate(&k, 22));
+                diff_count += 1;
+                let mut line = format!("  {:<22}", truncate(&k, 22));
                 for v in vals {
-                    row.push_str(&format!(" {:<col_w$}", truncate(&v, col_w)));
+                    line.push_str(&format!(" {:<col_w$}", truncate(&v, col_w)));
                 }
-                out.push(row);
+                rows_out.push(line);
             }
+        }
+        if diff_count == 0 {
+            rows_out.push(format!("  {}", self.muted("(all config keys identical)")));
         }
 
-        out.push(String::new());
-        out.push(format!("  {}", s.dim("LATEST METRICS")));
+        rows_out.push(String::new());
+        rows_out.push(format!("  {}", self.muted("LATEST METRICS")));
         let run_dirs: Vec<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
-        for mk in metric_keys {
-            if out.len() >= height {
-                break;
+        if let Ok(store) = self.source.store().lock() {
+            for mk in metric_keys {
+                let map = store.query_series(&run_dirs, &mk, 0, self.ema, self.show_preempted);
+                let mut line = format!("  {:<22}", truncate(&mk, 22));
+                for rd in &run_dirs {
+                    let v = map
+                        .get(rd)
+                        .and_then(|pts| pts.last())
+                        .map(|p| fmt_num(p.value))
+                        .unwrap_or_else(|| "-".into());
+                    line.push_str(&format!(" {:<col_w$}", truncate(&v, col_w)));
+                }
+                rows_out.push(line);
             }
-            let map = self.store.query_series(&run_dirs, &mk, 0, self.ema, self.show_preempted);
-            let mut row = format!("  {:<22}", truncate(&mk, 22));
-            for rd in &run_dirs {
-                let v = map
-                    .get(rd)
-                    .and_then(|pts| pts.last())
-                    .map(|p| fmt_num(p.value))
-                    .unwrap_or_else(|| "-".into());
-                row.push_str(&format!(" {:<col_w$}", truncate(&v, col_w)));
-            }
-            out.push(row);
         }
-        out
+        rows_out.into_iter().skip(scroll).take(body_h).collect()
     }
 
-    fn render_help(&self, cols: usize) -> Vec<String> {
-        let s = self.style;
+    fn render_help(&self) -> Vec<String> {
         let mut out = vec![
-            format!("  {}", s.rgb(37, 99, 235, "Slash Commands (press / anywhere)")),
+            format!("  {}", self.bold("tinytrack interactive harness — Help (Esc to close)")),
             String::new(),
+            format!("  {}", self.muted("NAVIGATION")),
+            "    ↑/↓ or j/k    Move cursor / scroll          Space   Toggle run selection".into(),
+            "    Enter         Inspect run / plot metric     Esc     Back to Runs".into(),
+            "    p / d         Plot / Diff selected runs     r       Refresh / sync now".into(),
+            "    ←/→ (Plot)    Cycle metrics                 [/]     Adjust EMA   t  Preempted".into(),
+            "    /             Slash-command bar (Tab completes)        q / Ctrl-C  Quit".into(),
+            String::new(),
+            format!("  {}", self.muted("SLASH COMMANDS")),
         ];
-        for c in SLASH_CMDS {
+        for (cmd, desc) in COMMANDS {
+            if *cmd == "/runs" || *cmd == "/exit" {
+                continue;
+            }
             out.push(format!(
-                "  {:<26} {}",
-                c.usage,
-                s.dim(&truncate(c.desc, cols.saturating_sub(30)))
+                "    {} {}",
+                self.accent(&format!("{cmd:<14}")),
+                self.muted(desc)
             ));
         }
-        out.push(String::new());
-        out.push(format!("  {}", s.rgb(37, 99, 235, "Navigation Shortcuts")));
-        out.push(format!(
-            "  {}",
-            s.dim("↑/↓ or j/k: move   Space: toggle select   Enter: open/plot   ←/→ or [/]: switch metric")
-        ));
-        out.push(format!(
-            "  {}",
-            s.dim("1-4: switch view   +/-: EMA smoothing   p: preempted tails   r: refresh   Esc: back   q: quit")
-        ));
         out
     }
+}
+
+fn sanitize_filename(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect()
+}
+
+fn write_export(path: &str, fmt: &str, pts: &[Point]) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    match fmt {
+        "tsv" => {
+            writeln!(f, "step\twall_ms\tvalue")?;
+            for p in pts {
+                writeln!(f, "{}\t{}\t{}", p.step, p.wall_ms, p.value)?;
+            }
+        }
+        _ => {
+            for p in pts {
+                writeln!(f, "{}", serde_json::to_string(p).unwrap_or_default())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn run_tui(
-    dir: PathBuf,
-    _ssh: Option<String>,
-    _sync_secs: u64,
-    _key: Option<crate::crypto::MasterKey>,
-) -> Result<(), String> {
-    let args = vec!["--dir".to_string(), dir.display().to_string()];
-    run_args(&args)
-}
-
-pub fn run_args(args: &[String]) -> Result<(), String> {
-    let mut dir = default_dir();
-    let mut no_color = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
-            }
-            "--no-color" => no_color = true,
-            other => return Err(format!("unknown flag: {other}")),
+    initial_dir: PathBuf,
+    initial_ssh: Option<String>,
+    sync_secs: u64,
+    key: Option<MasterKey>,
+) -> io::Result<()> {
+    let cfg = load_config();
+    let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs.max(1) };
+    let source = match initial_ssh {
+        Some(spec) if !spec.trim().is_empty() => {
+            SourceManager::new_ssh(spec, initial_dir.display().to_string(), key.clone(), effective_sync)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         }
-        i += 1;
-    }
+        _ => SourceManager::new_local(initial_dir, key.clone(), effective_sync),
+    };
 
-    let mut app = App::new(dir, no_color)?;
-    let _raw = RawTerminal::enter().map_err(|e| e.to_string())?;
-    let stdin = io::stdin();
-    let mut stdin_lock = stdin.lock();
-    let mut stdout = io::stdout();
+    let _guard = TermGuard::enter()?;
+    let mut app = App::new(source, key, cfg);
 
     loop {
-        let (cols, rows) = term_size();
-        let frame = app.render(cols, rows);
-        let _ = stdout.write_all(frame.as_bytes());
-        let _ = stdout.flush();
-
-        if app.should_quit {
-            break;
+        app.poll_refresh();
+        app.render()?;
+        if let Some(key) = read_key() {
+            if app.handle_key(key) {
+                break;
+            }
         }
-        match read_key(&mut stdin_lock) {
-            Ok(Some(k)) => app.handle_key(k),
-            Ok(None) | Err(_) => break,
+        app.tick = app.tick.wrapping_add(1);
+        app.spinner_hold = app.spinner_hold.saturating_sub(1);
+        if app.tick % 10 == 0 {
+            let (c, r) = term_size();
+            app.cols = c;
+            app.rows = r;
         }
     }
     Ok(())
@@ -1365,24 +1896,154 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slash_command_filtering() {
-        let dir = PathBuf::from("/tmp/tinytrack-nonexistent-test-dir");
-        let mut app = App::new(dir, true).unwrap();
-        app.prompt_active = true;
-        app.input = "/pl".to_string();
-        let comps = app.completions();
-        assert_eq!(comps.len(), 1);
-        assert!(comps[0].0.starts_with("/plot"));
+    fn parse_slash_commands() {
+        assert_eq!(parse_slash_command("/ls").unwrap(), SlashCmd::Ls);
+        assert_eq!(parse_slash_command("/runs").unwrap(), SlashCmd::Ls);
+        assert_eq!(
+            parse_slash_command("/show exp-01").unwrap(),
+            SlashCmd::Show("exp-01".into())
+        );
+        assert_eq!(
+            parse_slash_command("/plot train/loss").unwrap(),
+            SlashCmd::Plot(Some("train/loss".into()))
+        );
+        assert_eq!(parse_slash_command("/plot").unwrap(), SlashCmd::Plot(None));
+        assert_eq!(parse_slash_command("/diff").unwrap(), SlashCmd::Diff);
+        assert_eq!(parse_slash_command("/ema 0.6").unwrap(), SlashCmd::Ema(0.6));
+        assert!(parse_slash_command("/ema 1.2").is_err());
+        assert_eq!(parse_slash_command("/preempted").unwrap(), SlashCmd::Preempted);
+        assert_eq!(parse_slash_command("/theme").unwrap(), SlashCmd::Theme(None));
+        assert_eq!(
+            parse_slash_command("/theme nord").unwrap(),
+            SlashCmd::Theme(Some("nord".into()))
+        );
+        assert_eq!(parse_slash_command("/config").unwrap(), SlashCmd::Config);
+        assert_eq!(
+            parse_slash_command("/set ema 0.5").unwrap(),
+            SlashCmd::Set { key: "ema".into(), val: "0.5".into() }
+        );
+        assert!(parse_slash_command("/set ema").is_err());
+        assert_eq!(
+            parse_slash_command("/ssh user@gpu:/runs").unwrap(),
+            SlashCmd::Ssh("user@gpu:/runs".into())
+        );
+        assert_eq!(
+            parse_slash_command("/dir ./other").unwrap(),
+            SlashCmd::Dir("./other".into())
+        );
+        assert_eq!(
+            parse_slash_command("/wandb alice/llm/exp-1").unwrap(),
+            SlashCmd::Wandb("alice/llm/exp-1".into())
+        );
+        assert_eq!(
+            parse_slash_command("/swanlab https://swanlab.cn/@bob/vision/runs/r42").unwrap(),
+            SlashCmd::Swanlab("https://swanlab.cn/@bob/vision/runs/r42".into())
+        );
+        assert!(parse_slash_command("/wandb").is_err());
+        assert!(parse_slash_command("/swanlab").is_err());
+        assert_eq!(
+            parse_slash_command("/export exp-01 train/loss jsonl").unwrap(),
+            SlashCmd::Export {
+                run: "exp-01".into(),
+                metric: "train/loss".into(),
+                fmt: "jsonl".into(),
+            }
+        );
+        assert_eq!(parse_slash_command("/ui").unwrap(), SlashCmd::Ui(8080));
+        assert_eq!(parse_slash_command("/ui 9090").unwrap(), SlashCmd::Ui(9090));
+        assert_eq!(parse_slash_command("/refresh").unwrap(), SlashCmd::Refresh);
+        assert_eq!(parse_slash_command("/help").unwrap(), SlashCmd::Help);
+        assert_eq!(parse_slash_command("/quit").unwrap(), SlashCmd::Quit);
+        assert!(parse_slash_command("/nope").is_err());
     }
 
     #[test]
-    fn ema_and_preempted_commands() {
-        let dir = PathBuf::from("/tmp/tinytrack-nonexistent-test-dir");
-        let mut app = App::new(dir, true).unwrap();
-        app.execute_command("/ema 0.75");
-        assert!((app.ema - 0.75).abs() < 1e-9);
-        assert!(!app.show_preempted);
-        app.execute_command("/preempted");
-        assert!(app.show_preempted);
+    fn autocomplete_commands_and_args() {
+        let runs = vec!["exp-01".to_string(), "exp-02".to_string()];
+        let metrics = vec!["train/loss".to_string(), "val/loss".to_string(), "train/acc".to_string()];
+        let themes = vec!["paper".to_string(), "midnight".to_string(), "nord".to_string()];
+
+        let cmds = autocomplete("/p", &runs, &metrics, &themes);
+        let cmd_names: Vec<&str> = cmds.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(cmd_names, vec!["/plot", "/preempted"]);
+
+        let m_sugs = autocomplete("/plot loss", &runs, &metrics, &themes);
+        let m_names: Vec<&str> = m_sugs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(m_names, vec!["/plot train/loss", "/plot val/loss"]);
+
+        let r_sugs = autocomplete("/show exp", &runs, &metrics, &themes);
+        let r_names: Vec<&str> = r_sugs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(r_names, vec!["/show exp-01", "/show exp-02"]);
+
+        let t_sugs = autocomplete("/theme no", &runs, &metrics, &themes);
+        assert_eq!(t_sugs.len(), 1);
+        assert_eq!(t_sugs[0].text, "/theme nord");
+
+        let s_sugs = autocomplete("/set th", &runs, &metrics, &themes);
+        assert_eq!(s_sugs.len(), 1);
+        assert_eq!(s_sugs[0].text, "/set theme ");
+
+        let st_sugs = autocomplete("/set theme mid", &runs, &metrics, &themes);
+        assert_eq!(st_sugs.len(), 1);
+        assert_eq!(st_sugs[0].text, "/set theme midnight");
+
+        let e_sugs = autocomplete("/export exp-01 train/loss j", &runs, &metrics, &themes);
+        assert_eq!(e_sugs.len(), 1);
+        assert_eq!(e_sugs[0].text, "/export exp-01 train/loss jsonl");
+
+        let w_sugs = autocomplete("/wa", &runs, &metrics, &themes);
+        assert_eq!(w_sugs.len(), 1);
+        assert_eq!(w_sugs[0].text, "/wandb");
+
+        let sw_sugs = autocomplete("/sw", &runs, &metrics, &themes);
+        assert_eq!(sw_sugs.len(), 1);
+        assert_eq!(sw_sugs[0].text, "/swanlab");
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for n in chars.by_ref() {
+                    if n == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn braille_plot_axis_and_curve_aligned_with_color() {
+        let mut c = ThemedBraille::new(20, 6);
+        let theme = ThemeColors::from_theme(&get_theme("paper"));
+        let style = Style { color: true };
+        c.draw_line(0, 0, (c.px_width() - 1) as isize, (c.px_height() - 1) as isize, 0);
+
+        let mut axis_cols = Vec::new();
+        for row in 0..6 {
+            let label = match row {
+                0 => "2.500",
+                3 => "1.250",
+                5 => "0.000",
+                _ => "",
+            };
+            let line = format!(
+                "{} {}{}",
+                style.rgb(100, 112, 122, &format!("{label:>10}")),
+                style.rgb(63, 70, 80, "│"),
+                c.render_row(row, style, &theme),
+            );
+            let plain = strip_ansi(&line);
+            let bar_col = plain.chars().position(|ch| ch == '│').unwrap();
+            axis_cols.push(bar_col);
+            let after_bar: String = plain.chars().skip(bar_col + 1).collect();
+            assert!(after_bar.chars().any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch)));
+        }
+        assert!(axis_cols.iter().all(|&col| col == 11));
     }
 }
