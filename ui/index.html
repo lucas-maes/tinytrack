@@ -27,6 +27,11 @@
   .run-list { overflow-y: auto; flex: 1; padding: 8px; }
   .run-item { display: grid; grid-template-columns: 16px 10px 1fr; align-items: start; gap: 8px; padding: 8px 9px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; }
   .run-item:hover { background: var(--surface); border-color: var(--line); }
+  .run-item.focused { background: var(--surface); border-color: var(--line); border-left: 2px solid var(--ink); }
+  .focus-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
+  .focus-title { font-size: 16px; color: var(--ink); display: inline-flex; align-items: center; gap: 8px; }
+  .focus-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
+  .overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
   .run-item input { margin: 4px 0 0; accent-color: var(--ink); cursor: pointer; }
   .swatch { width: 9px; height: 9px; border-radius: 3px; margin-top: 5px; flex-shrink: 0; display: inline-block; }
   .run-meta { min-width: 0; }
@@ -64,7 +69,7 @@
   tr.diff td:first-child { color: var(--ink); border-left: 2px solid var(--ink); }
   tr:last-child td { border-bottom: none; }
   .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); gap: 16px; align-items: start; }
-  .chart-card { padding: 12px 14px 10px; display: flex; flex-direction: column; resize: both; overflow: hidden; min-width: 280px; min-height: 235px; }
+  .chart-card { padding: 12px 14px 10px; display: flex; flex-direction: column; resize: horizontal; overflow: hidden; min-width: 280px; max-width: 100%; }
   .chart-card.wide { grid-column: span 2; }
   .chart-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 8px; min-height: 24px; }
   .chart-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
@@ -76,7 +81,7 @@
   .chart-card:hover .chart-actions, .chart-card:focus-within .chart-actions { opacity: 1; }
   .act-btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font: 400 11.5px/1 var(--sans); padding: 3px 6px; border-radius: 3px; cursor: pointer; }
   .act-btn:hover { color: var(--ink); border-color: var(--ink); }
-  .chart-box { flex: 1; width: 100%; min-height: 180px; }
+  .chart-box { width: 100%; aspect-ratio: 1.65 / 1; min-height: 170px; }
   .chart-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
   .custom-bar { display: none; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--line); }
   .custom-bar.open { display: flex; }
@@ -211,6 +216,7 @@
     customPanes: loadLS("tinytrack.customPanes", []),
     titles: loadLS("tinytrack.titles", {}),
     widePanes: new Set(), fsPaneId: null, fsHoverX: null, fsMeta: null,
+    focusedRunDir: null,
   };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -256,6 +262,8 @@
     return S.runs.filter((r) => (!S.project || r.project === S.project) && (!q || `${r.id} ${r.project} ${r.run_dir} ${(r.tags || []).join(" ")} ${r.status}`.toLowerCase().includes(q)));
   }
   const selectedRuns = () => filteredRuns().filter((r) => !S.deselected.has(r.run_dir));
+  const focusedRun = () => (S.focusedRunDir ? S.runs.find((r) => r.run_dir === S.focusedRunDir) || null : null);
+  const activeRuns = () => { const f = focusedRun(); return f ? [f] : selectedRuns(); };
 
   function renderSidebar() {
     const projects = [...new Set(S.runs.map((r) => r.project).filter(Boolean))].sort();
@@ -267,15 +275,46 @@
     $("selSummary").textContent = `${sel.length} of ${list.length} selected`;
     $("runList").innerHTML = list.length ? list.map((r) => {
       const st = ["running","finished","preempted","crashed"].includes(r.status) ? r.status : "running";
-      return `<label class="run-item">
-        <input type="checkbox" data-run="${esc(r.run_dir)}" ${S.deselected.has(r.run_dir) ? "" : "checked"}>
+      const isFoc = S.focusedRunDir === r.run_dir;
+      return `<div class="run-item${isFoc ? " focused" : ""}" data-focus="${esc(r.run_dir)}" title="Click to focus this run">
+        <input type="checkbox" data-run="${esc(r.run_dir)}" ${S.deselected.has(r.run_dir) ? "" : "checked"} title="Include in comparison">
         <span class="swatch" style="background:${runColor(r.run_dir)}"></span>
         <span class="run-meta">
           <span class="run-top"><span class="run-id" title="${esc(r.id)}">${esc(r.id || r.run_dir)}</span><span class="badge b-${st}">${st}</span></span>
           <span class="run-sub">${!S.project && r.project ? `<span>${esc(r.project)}</span>` : ""}<span>Attempt ${r.attempts || 1}</span><span>${ago(r.updated_ms)}</span></span>
         </span>
-      </label>`;
+      </div>`;
     }).join("") : `<div class="muted" style="padding:14px 8px">No matching runs.</div>`;
+  }
+
+  function renderFocusHeader(r) {
+    const st = ["running","finished","preempted","crashed"].includes(r.status) ? r.status : "running";
+    const title = r.project ? `${r.project} / ${r.id || r.run_dir}` : (r.id || r.run_dir);
+    const tags = (r.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
+    return `<div class="focus-bar">
+      <button class="btn" type="button" data-unfocus="1">← All runs</button>
+      <span class="focus-title"><span class="swatch" style="margin:0;background:${runColor(r.run_dir)}"></span>${esc(title)}</span>
+      <span class="focus-meta">
+        <span class="badge b-${st}">${st}</span>
+        <span>Attempt ${r.attempts || 1}</span>
+        ${tags}
+        ${r.updated_ms ? `<span>Updated ${ago(r.updated_ms)}</span>` : ""}
+      </span>
+    </div>`;
+  }
+
+  function renderOverviewSection(r) {
+    const cfg = flatten(r.config || {}), sum = flatten(r.summary || {});
+    const cfgKeys = Object.keys(cfg).sort(), sumKeys = Object.keys(sum).sort();
+    const isCol = S.collapsed.has("__overview__");
+    const kvCard = (label, map, keys) => `<div class="card table-wrap"><table>
+      <thead><tr><th>${label}</th><th>Value</th></tr></thead>
+      <tbody>${keys.length ? keys.map((k) => `<tr><td>${esc(k)}</td><td>${esc(JSON.stringify(map[k]))}</td></tr>`).join("") : `<tr><td colspan="2" class="muted">None logged</td></tr>`}</tbody>
+    </table></div>`;
+    const body = isCol ? "" : `<div class="overview-grid">${kvCard("Config", cfg, cfgKeys)}${kvCard("Summary", sum, sumKeys)}</div>`;
+    return `<section><div class="sec-head">
+      <div class="sec-title" data-toggle="__overview__">${isCol ? "▸" : "▾"} Overview <span class="pill">${cfgKeys.length} config · ${sumKeys.length} summary</span></div>
+    </div>${body}</section>`;
   }
 
   function renderConfigSection(runs) {
@@ -377,7 +416,7 @@
         <pre>import tinytrack\n\nwith tinytrack.init(project="demo", config={"lr": 3e-4}) as run:\n    for step in range(100):\n        run.log({"train/loss": 1.0 / (step + 1)}, step=step)</pre></div>`;
       return;
     }
-    const runs = selectedRuns();
+    const foc = focusedRun(), runs = foc ? [foc] : selectedRuns();
     if (!runs.length) {
       el.innerHTML = `<div class="empty"><h2>No runs selected</h2><p>Select one or more runs in the sidebar to inspect metrics and hyperparameters.</p></div>`;
       return;
@@ -397,7 +436,8 @@
         ${isCol ? "" : `<div class="chart-grid">${panes.map(chartCardHtml).join("")}</div>`}</section>`;
     }).join("");
 
-    el.innerHTML = renderConfigSection(runs) + customHtml + metricsHtml + renderMediaSection(runs);
+    const topHtml = foc ? (renderFocusHeader(foc) + renderOverviewSection(foc)) : renderConfigSection(runs);
+    el.innerHTML = topHtml + customHtml + metricsHtml + renderMediaSection(runs);
     el.querySelectorAll("canvas[data-pid]").forEach((cv) => {
       const id = cv.dataset.pid, spec = specs.get(id);
       if (!spec) return;
@@ -422,7 +462,7 @@
     const xm = paneXMode(spec), yData = S.series.get(spec.yMetric) || {};
     const xData = (xm !== "step" && xm !== "rel_time") ? (S.series.get(xm) || {}) : null;
     const series = [];
-    for (const r of selectedRuns()) {
+    for (const r of activeRuns()) {
       const yPts = yData[r.run_dir];
       if (!yPts || !yPts.length) continue;
       const t0 = r.created_ms || yPts[0].wall_ms || 0, mapped = [];
@@ -606,7 +646,7 @@
   function closeFullscreen() { S.fsPaneId = null; S.fsHoverX = null; $("fsBackdrop").classList.remove("open"); $("tooltip").style.display = "none"; }
 
   async function fetchSeries() {
-    const runs = selectedRuns(), metricSet = new Set();
+    const runs = activeRuns(), metricSet = new Set();
     S.charts.forEach(({ spec }) => {
       metricSet.add(spec.yMetric);
       if (spec.xMetric && spec.xMetric !== "step" && spec.xMetric !== "rel_time") metricSet.add(spec.xMetric);
@@ -694,7 +734,7 @@
       S.srcOpen = false;
       $("srcForm").classList.remove("open");
       $("srcCaret").textContent = "▾";
-      S.runs = []; S.deselected.clear(); S.series.clear(); S.mediaStepIdx = {}; S.mediaIndex.clear(); S.colorMap.clear();
+      S.runs = []; S.focusedRunDir = null; S.deselected.clear(); S.series.clear(); S.mediaStepIdx = {}; S.mediaIndex.clear(); S.colorMap.clear();
       renderSource();
       await refresh(true);
     } catch (err) {
@@ -709,8 +749,17 @@
   $("projectFilter").addEventListener("change", (e) => { S.project = e.target.value; rerender(); });
   $("selAll").addEventListener("click", () => { filteredRuns().forEach((r) => S.deselected.delete(r.run_dir)); rerender(); });
   $("selNone").addEventListener("click", () => { filteredRuns().forEach((r) => S.deselected.add(r.run_dir)); renderSidebar(); renderMain(); });
+  $("runList").addEventListener("click", (e) => {
+    if (e.target.matches("input[data-run]")) { e.stopPropagation(); return; }
+    const row = e.target.closest("[data-focus]");
+    if (!row) return;
+    const rd = row.dataset.focus;
+    S.focusedRunDir = S.focusedRunDir === rd ? null : rd;
+    rerender();
+  });
   $("runList").addEventListener("change", (e) => {
     const rd = e.target.dataset.run; if (!rd) return;
+    e.stopPropagation();
     e.target.checked ? S.deselected.delete(rd) : S.deselected.add(rd); rerender();
   });
   let emaTimer = null;
@@ -753,9 +802,16 @@
   $("fsPng").addEventListener("click", () => { if (S.fsPaneId) exportPng(S.fsPaneId); });
   $("fsTsv").addEventListener("click", () => { if (S.fsPaneId) exportTsv(S.fsPaneId); });
   $("fsBackdrop").addEventListener("click", (e) => { if (e.target === $("fsBackdrop")) closeFullscreen(); });
-  window.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.fsPaneId) closeFullscreen(); });
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (S.fsPaneId) closeFullscreen();
+    else if (S.focusedRunDir && !(document.activeElement && document.activeElement.classList.contains("rename-in"))) {
+      S.focusedRunDir = null; rerender();
+    }
+  });
 
   $("content").addEventListener("click", (e) => {
+    if (e.target.closest("[data-unfocus]")) { S.focusedRunDir = null; rerender(); return; }
     const act = e.target.closest("[data-act]");
     if (act) {
       const { act: a, pid } = act.dataset;
@@ -818,7 +874,7 @@
     S.mediaStepIdx[m] = idx;
     const stepEl = document.querySelector(`[data-mstep="${CSS.escape(m)}"]`), gridEl = document.querySelector(`[data-mgrid="${CSS.escape(m)}"]`);
     if (stepEl) stepEl.textContent = steps[idx];
-    if (gridEl) gridEl.innerHTML = mediaTilesHtml(m, selectedRuns(), entries, steps[idx]);
+    if (gridEl) gridEl.innerHTML = mediaTilesHtml(m, activeRuns(), entries, steps[idx]);
   });
 
   window.addEventListener("resize", drawAllCharts);
