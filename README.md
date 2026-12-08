@@ -38,9 +38,13 @@ Or inspect runs directly in the terminal (sparklines + live Braille plots):
 
 ```bash
 tt ls --dir ./runs
+tt show exp-42
 tt plot train/loss --ema 0.85 --watch 2
-tt diff exp-42 exp-43
 ```
+
+<div align="center">
+  <img alt="tinytrack terminal CLI demo" src="assets/cli.gif" width="840">
+</div>
 
 Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer, CLI, and UI):
 
