@@ -98,3 +98,32 @@ with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 6
   ```
 
 See [Distributed Training](distributed.md) for `torchrun`, SLURM, and OpenMPI environment variable details.
+
+---
+
+## Importing Existing W&B & SwanLab Runs
+
+Pull runs directly from **Weights & Biases** or **SwanLab** into local (optionally encrypted) `tinytrack` storage so you can inspect, diff, and plot them alongside local runs in both the Web UI and Terminal TUI:
+
+```bash
+# Weights & Biases (`tt convert`, `tt import`, and `tt pull` are aliases)
+tt convert wandb my-entity/my-project
+tt convert wandb my-entity/my-project/abc123
+tt convert wandb https://wandb.ai/my-entity/my-project/runs/abc123
+tt convert wandb ./wandb/run-20260101_120000-abc123     # convert local W&B run dir
+
+# SwanLab (uses SWANLAB_API_KEY or ~/.swanlab/.netrc)
+tt convert swanlab my-user/my-project
+tt convert swanlab my-user/my-project/exp-01
+tt convert swanlab https://swanlab.cn/@my-user/my-project/runs/exp-01
+```
+
+Or pull directly inside the interactive `tt` terminal harness without leaving your session:
+
+```text
+❯ /wandb my-entity/my-project/abc123
+❯ /swanlab my-user/my-project/exp-01
+```
+
+- **Auth**: W&B checks `WANDB_API_KEY` then `~/.netrc` (`api.wandb.ai`); SwanLab checks `SWANLAB_API_KEY` then `~/.swanlab/.netrc`. Optional self-hosted endpoints are supported via `WANDB_BASE_URL` and `SWANLAB_BASE_URL`.
+- **Security**: API credentials are streamed via stdin (`curl -K -`) and never appear in `ps aux`. Pulled runs are encrypted at rest when `TINYTRACK_KEY_FILE` / `TINYTRACK_KEY` is configured.
