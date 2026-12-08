@@ -128,6 +128,18 @@
   .btn-primary { border: 1px solid var(--ink); background: var(--ink); color: var(--bg); padding: 5px 12px; border-radius: 4px; font: 400 13px var(--sans); cursor: pointer; }
   .btn-primary:hover { opacity: .9; }
   .btn-primary:disabled { opacity: .6; cursor: default; }
+  .ico { width: 15px; height: 15px; display: inline-block; vertical-align: middle; flex-shrink: 0; }
+  .ico-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink-2); cursor: pointer; }
+  .ico-btn:hover { color: var(--ink); border-color: var(--ink); }
+  .ico-btn.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .ico-sm { width: 24px; height: 24px; }
+  .ico-sm .ico { width: 14px; height: 14px; }
+  .search-wrap { position: relative; display: flex; align-items: center; }
+  .search-wrap .ico { position: absolute; left: 8px; color: var(--ink-3); pointer-events: none; width: 14px; height: 14px; }
+  .search-wrap input { padding-left: 28px !important; }
+  .st-ico { display: inline-flex; align-items: center; color: var(--ink-2); flex-shrink: 0; }
+  .st-running { color: var(--ink); }
+  .src-icon { display: inline-flex; align-items: center; color: var(--ink-2); flex-shrink: 0; }
   @media (max-width: 780px) { .app { grid-template-columns: 1fr; } aside { max-height: 38vh; border-right: none; border-bottom: 1px solid var(--line); } }
 </style>
 </head>
@@ -139,17 +151,18 @@
       <span class="pill" id="runCount">0 runs</span>
     </div>
     <div class="source-wrap">
-      <button class="source-bar" id="srcToggle" type="button" title="Click to switch local or remote SSH directory">
+      <button class="source-bar" id="srcToggle" type="button" title="Switch local or remote SSH directory">
         <span class="src-row">
-          <span class="src-mode" id="srcMode">Local</span>
+          <span class="src-icon" id="srcIcon"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/></svg></span>
           <span class="src-target" id="srcTarget">./runs</span>
+          <span class="src-dot" id="srcDot" title="Local"></span>
           <span class="muted" id="srcCaret">▾</span>
         </span>
-        <span class="src-sub" id="srcSub"><span class="src-dot" id="srcDot"></span><span id="srcStatus">Local folder</span></span>
+        <span class="src-sub" id="srcSub" style="display:none"><span id="srcStatus"></span></span>
       </button>
       <form class="src-form" id="srcForm">
-        <input id="srcSsh" type="text" placeholder="SSH host (optional): user@cluster" autocomplete="off" spellcheck="false">
-        <input id="srcDir" type="text" placeholder="Runs folder: /shared/runs or ./runs" autocomplete="off" spellcheck="false">
+        <input id="srcSsh" type="text" placeholder="user@cluster (optional)" autocomplete="off" spellcheck="false">
+        <input id="srcDir" type="text" placeholder="/shared/runs or ./runs" autocomplete="off" spellcheck="false">
         <div class="src-actions">
           <span class="src-err-txt" id="srcFormErr"></span>
           <button class="btn-primary" id="srcConnect" type="submit">Connect</button>
@@ -157,32 +170,45 @@
       </form>
     </div>
     <div class="filters">
-      <input id="searchInput" type="search" placeholder="Search runs, projects, tags...">
+      <div class="search-wrap">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+        <input id="searchInput" type="search" placeholder="Search runs...">
+      </div>
       <select id="projectFilter"><option value="">All projects</option></select>
       <div class="sel-bar">
-        <span id="selSummary">0 selected</span>
-        <span><button class="link-btn" id="selAll">Select all</button> · <button class="link-btn" id="selNone">Clear</button></span>
+        <span id="selSummary">0/0</span>
+        <span style="display:inline-flex;gap:4px">
+          <button class="ico-btn ico-sm" id="selAll" type="button" title="Select all runs"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="m5.5 8 1.8 1.8L10.8 6"/></svg></button>
+          <button class="ico-btn ico-sm" id="selNone" type="button" title="Hide all runs"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z"/><path d="M3 13 13 3"/></svg></button>
+        </span>
       </div>
     </div>
     <div class="run-list" id="runList"></div>
   </aside>
   <main>
     <div class="controls">
-      <label class="ctrl">Smoothing <input id="emaSlider" type="range" min="0" max="0.99" step="0.01" value="0"> <span class="mono" id="emaVal">0.00</span></label>
-      <label class="ctrl"><input id="logY" type="checkbox"> Log Y</label>
-      <div class="ctrl">X-axis <span class="seg"><button id="xStep" class="active" type="button">Step</button><button id="xTime" type="button">Time</button></span></div>
-      <label class="ctrl"><input id="showPreempted" type="checkbox"> Show preempted</label>
-      <button class="btn" id="newPlotBtn" type="button">+ New Plot</button>
+      <label class="ctrl" title="EMA smoothing">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 10.5C3.5 5 5.5 5 8 8s4.5 3 6.5-2.5"/></svg>
+        <input id="emaSlider" type="range" min="0" max="0.99" step="0.01" value="0">
+        <span class="mono" id="emaVal">0.00</span>
+      </label>
+      <button class="ico-btn" id="logYBtn" type="button" title="Logarithmic Y-axis"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M2.5 2.5v11"/><path d="M4.5 11.5C5.5 6.5 8 4.5 13 4"/></svg></button>
+      <span class="seg">
+        <button id="xStep" class="active" type="button" title="X-axis: Step" style="display:inline-flex;align-items:center;padding:5px 8px"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13V9M8 13V6M13 13V3"/></svg></button>
+        <button id="xTime" type="button" title="X-axis: Relative time" style="display:inline-flex;align-items:center;padding:5px 8px"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg></button>
+      </span>
+      <button class="ico-btn" id="preemptBtn" type="button" title="Show preempted tails"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h6.5a3.5 3.5 0 1 1 0 7H7"/><path d="M5.5 4.5 3 7l2.5 2.5"/></svg></button>
+      <button class="ico-btn" id="newPlotBtn" type="button" title="New custom plot"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M2.5 2.5v11M5 10l2.5-3 2 1.5 2.5-3.5"/><path d="M12 2.5v4M10 4.5h4"/></svg></button>
       <span class="spacer"></span>
-      <label class="ctrl"><span class="live-dot on" id="liveDot"></span><input id="liveToggle" type="checkbox" checked> Live (2s)</label>
-      <button class="btn" id="refreshBtn" type="button">Refresh</button>
+      <button class="ico-btn active" id="liveBtn" type="button" title="Toggle live refresh (2s)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="1.5" fill="currentColor"/><path d="M5 11a4.2 4.2 0 0 1 0-6M11 5a4.2 4.2 0 0 1 0 6M3 13a7 7 0 0 1 0-10M13 3a7 7 0 0 1 0 10"/></svg></button>
+      <button class="ico-btn" id="refreshBtn" type="button" title="Refresh now"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.6"/><path d="M13.5 2.5v2.5H11"/></svg></button>
     </div>
     <form class="custom-bar" id="customForm">
-      <label class="ctrl">Y-axis <select id="cpY"></select></label>
-      <label class="ctrl">X-axis <select id="cpX"></select></label>
-      <input id="cpTitle" type="text" placeholder="Plot title (optional)">
-      <button class="btn-primary" type="submit">Add plot</button>
-      <button class="btn" id="cpCancel" type="button">Cancel</button>
+      <label class="ctrl">Y <select id="cpY"></select></label>
+      <label class="ctrl">X <select id="cpX"></select></label>
+      <input id="cpTitle" type="text" placeholder="Title (optional)">
+      <button class="btn-primary" type="submit">Add</button>
+      <button class="ico-btn" id="cpCancel" type="button" title="Cancel"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
     </form>
     <div class="content" id="content"></div>
   </main>
@@ -191,10 +217,10 @@
   <div class="fs-modal">
     <div class="fs-head">
       <span class="chart-name" id="fsTitle"></span>
-      <span style="display:inline-flex;gap:6px;align-items:center">
-        <button class="act-btn" id="fsPng" type="button">PNG</button>
-        <button class="act-btn" id="fsTsv" type="button">TSV</button>
-        <button class="act-btn" id="fsClose" type="button" title="Close (Esc)">×</button>
+      <span style="display:inline-flex;gap:5px;align-items:center">
+        <button class="ico-btn ico-sm" id="fsPng" type="button" title="Download PNG"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.8" cy="6" r="1"/><path d="m2.5 11.5 3.2-3 2.5 2.2 2-1.8 3.3 2.6"/></svg></button>
+        <button class="ico-btn ico-sm" id="fsTsv" type="button" title="Download TSV"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5M5 7.5 8 10.5l3-3M2.5 13h11"/></svg></button>
+        <button class="ico-btn ico-sm" id="fsClose" type="button" title="Close (Esc)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
       </span>
     </div>
     <div class="fs-box" id="fsBox"><canvas id="fsCanvas"></canvas></div>
@@ -265,40 +291,60 @@
   const focusedRun = () => (S.focusedRunDir ? S.runs.find((r) => r.run_dir === S.focusedRunDir) || null : null);
   const activeRuns = () => { const f = focusedRun(); return f ? [f] : selectedRuns(); };
 
+  const svg = (d) => `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  const ICO = {
+    folder: svg('<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/>'),
+    ssh: svg('<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="m5 6.5 2 1.8-2 1.7M8.5 10h2.5"/>'),
+    running: svg('<circle cx="8" cy="8" r="3" fill="currentColor"/>'),
+    finished: svg('<path d="m3.5 8.5 3 3 6-6.5"/>'),
+    preempted: svg('<path d="M3 7h6.5a3.5 3.5 0 1 1 0 7H7"/><path d="M5.5 4.5 3 7l2.5 2.5"/>'),
+    crashed: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+    png: svg('<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.8" cy="6" r="1"/><path d="m2.5 11.5 3.2-3 2.5 2.2 2-1.8 3.3 2.6"/>'),
+    tsv: svg('<path d="M8 2.5v7.5M5 7.5 8 10.5l3-3M2.5 13h11"/>'),
+    wide: svg('<path d="M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3M3 8h10"/>'),
+    fs: svg('<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>'),
+    del: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+    back: svg('<path d="M13 8H3.5M7 4.5 3.5 8 7 11.5"/>'),
+    diff: svg('<path d="M2.5 3.5h11l-4 4.8v4.2l-3-1.5V8.3z"/>'),
+  };
+
   function renderSidebar() {
     const projects = [...new Set(S.runs.map((r) => r.project).filter(Boolean))].sort();
     const pf = $("projectFilter");
     pf.innerHTML = `<option value="">All projects</option>` + projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
     pf.value = projects.includes(S.project) ? S.project : (S.project = "");
     const list = filteredRuns(), sel = list.filter((r) => !S.deselected.has(r.run_dir));
-    $("runCount").textContent = `${S.runs.length} ${S.runs.length === 1 ? "run" : "runs"}`;
-    $("selSummary").textContent = `${sel.length} of ${list.length} selected`;
+    $("runCount").textContent = `${S.runs.length}`;
+    $("runCount").title = `${S.runs.length} ${S.runs.length === 1 ? "run" : "runs"}`;
+    $("selSummary").textContent = `${sel.length}/${list.length}`;
     $("runList").innerHTML = list.length ? list.map((r) => {
       const st = ["running","finished","preempted","crashed"].includes(r.status) ? r.status : "running";
       const isFoc = S.focusedRunDir === r.run_dir;
-      return `<div class="run-item${isFoc ? " focused" : ""}" data-focus="${esc(r.run_dir)}" title="Click to focus this run">
-        <input type="checkbox" data-run="${esc(r.run_dir)}" ${S.deselected.has(r.run_dir) ? "" : "checked"} title="Include in comparison">
+      const tip = `${st} · Attempt ${r.attempts || 1}${r.updated_ms ? ` · ${ago(r.updated_ms)}` : ""}`;
+      return `<div class="run-item${isFoc ? " focused" : ""}" data-focus="${esc(r.run_dir)}" title="${esc(tip)}">
+        <input type="checkbox" data-run="${esc(r.run_dir)}" ${S.deselected.has(r.run_dir) ? "" : "checked"} title="Toggle visibility">
         <span class="swatch" style="background:${runColor(r.run_dir)}"></span>
         <span class="run-meta">
-          <span class="run-top"><span class="run-id" title="${esc(r.id)}">${esc(r.id || r.run_dir)}</span><span class="badge b-${st}">${st}</span></span>
-          <span class="run-sub">${!S.project && r.project ? `<span>${esc(r.project)}</span>` : ""}<span>Attempt ${r.attempts || 1}</span><span>${ago(r.updated_ms)}</span></span>
+          <span class="run-top"><span class="run-id">${esc(r.id || r.run_dir)}</span><span class="st-ico st-${st}" title="${esc(tip)}">${ICO[st]}</span></span>
+          ${(!S.project && r.project) || (r.attempts || 1) > 1 ? `<span class="run-sub">${!S.project && r.project ? `<span>${esc(r.project)}</span>` : ""}${(r.attempts || 1) > 1 ? `<span>#${r.attempts}</span>` : ""}</span>` : ""}
         </span>
       </div>`;
-    }).join("") : `<div class="muted" style="padding:14px 8px">No matching runs.</div>`;
+    }).join("") : `<div class="muted" style="padding:14px 8px">No runs</div>`;
   }
 
   function renderFocusHeader(r) {
     const st = ["running","finished","preempted","crashed"].includes(r.status) ? r.status : "running";
     const title = r.project ? `${r.project} / ${r.id || r.run_dir}` : (r.id || r.run_dir);
     const tags = (r.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
+    const tip = `${st} · Attempt ${r.attempts || 1}${r.updated_ms ? ` · ${ago(r.updated_ms)}` : ""}`;
     return `<div class="focus-bar">
-      <button class="btn" type="button" data-unfocus="1">← All runs</button>
+      <button class="ico-btn" type="button" data-unfocus="1" title="All runs">${ICO.back}</button>
       <span class="focus-title"><span class="swatch" style="margin:0;background:${runColor(r.run_dir)}"></span>${esc(title)}</span>
       <span class="focus-meta">
-        <span class="badge b-${st}">${st}</span>
-        <span>Attempt ${r.attempts || 1}</span>
+        <span class="st-ico st-${st}" title="${esc(tip)}">${ICO[st]}</span>
+        <span title="Attempts">#${r.attempts || 1}</span>
         ${tags}
-        ${r.updated_ms ? `<span>Updated ${ago(r.updated_ms)}</span>` : ""}
+        ${r.updated_ms ? `<span>${ago(r.updated_ms)}</span>` : ""}
       </span>
     </div>`;
   }
@@ -332,7 +378,7 @@
     </table></div>` : `<div class="muted">${keys.length ? "All hyperparameters match across selected runs." : "No config hyperparameters logged."}</div>`);
     return `<section><div class="sec-head">
       <div class="sec-title" data-toggle="__config__">${isCol ? "▸" : "▾"} Config <span class="pill">${shown.length}/${keys.length}</span></div>
-      <label class="ctrl"><input type="checkbox" id="diffOnly" ${S.diffOnly ? "checked" : ""}> Diff only</label>
+      <button class="ico-btn ico-sm${S.diffOnly ? " active" : ""}" id="diffOnlyBtn" type="button" title="Show only differing keys">${ICO.diff}</button>
     </div>${body}</section>`;
   }
 
@@ -396,11 +442,11 @@
           <span class="chart-stat" data-stat="${esc(spec.id)}"></span>
         </span>
         <span class="chart-actions">
-          <button class="act-btn" data-act="png" data-pid="${esc(spec.id)}" type="button" title="Download PNG">PNG</button>
-          <button class="act-btn" data-act="tsv" data-pid="${esc(spec.id)}" type="button" title="Download TSV">TSV</button>
-          <button class="act-btn" data-act="wide" data-pid="${esc(spec.id)}" type="button" title="Toggle 2x width / double-click to reset size">${wide ? "1×" : "2×"}</button>
-          <button class="act-btn" data-act="fs" data-pid="${esc(spec.id)}" type="button" title="Fullscreen">⛶</button>
-          ${spec.custom ? `<button class="act-btn" data-act="del" data-pid="${esc(spec.id)}" type="button" title="Remove pane">×</button>` : ""}
+          <button class="ico-btn ico-sm" data-act="png" data-pid="${esc(spec.id)}" type="button" title="Download PNG">${ICO.png}</button>
+          <button class="ico-btn ico-sm" data-act="tsv" data-pid="${esc(spec.id)}" type="button" title="Download TSV">${ICO.tsv}</button>
+          <button class="ico-btn ico-sm${wide ? " active" : ""}" data-act="wide" data-pid="${esc(spec.id)}" type="button" title="Toggle wide (2×)">${ICO.wide}</button>
+          <button class="ico-btn ico-sm" data-act="fs" data-pid="${esc(spec.id)}" type="button" title="Fullscreen">${ICO.fs}</button>
+          ${spec.custom ? `<button class="ico-btn ico-sm" data-act="del" data-pid="${esc(spec.id)}" type="button" title="Remove pane">${ICO.del}</button>` : ""}
         </span>
       </div>
       <div class="chart-box" data-pid="${esc(spec.id)}"><canvas data-pid="${esc(spec.id)}"></canvas></div>
@@ -670,21 +716,28 @@
     const src = S.source;
     if (!src) return;
     const isSsh = src.mode === "ssh";
-    const modeEl = $("srcMode");
-    modeEl.textContent = isSsh ? "SSH" : "Local";
-    modeEl.classList.toggle("ssh", isSsh);
+    $("srcIcon").innerHTML = isSsh ? ICO.ssh : ICO.folder;
     const target = isSsh
       ? (src.ssh ? (src.dir && !src.ssh.includes(":") ? `${src.ssh}:${src.dir}` : src.ssh) : src.dir || "")
       : (src.dir || "./runs");
     $("srcTarget").textContent = target;
-    $("srcToggle").title = src.last_error ? `Sync error: ${src.last_error}` : target;
-    const dot = $("srcDot"), st = $("srcStatus");
+    const stTxt = src.last_error
+      ? `Sync error: ${src.last_error}`
+      : !isSsh ? `Local: ${target}`
+      : src.syncing ? `SSH syncing (${target})`
+      : src.last_sync_ms ? `SSH synced ${ago(src.last_sync_ms)} (${target})`
+      : `SSH every ${src.sync_secs || 3}s (${target})`;
+    $("srcToggle").title = stTxt;
+    const dot = $("srcDot"), sub = $("srcSub"), st = $("srcStatus");
     dot.className = "src-dot" + (src.last_error ? " err" : (src.syncing ? " syncing" : ""));
-    st.className = src.last_error ? "src-err-txt" : "";
-    if (src.last_error) st.textContent = src.last_error;
-    else if (!isSsh) st.textContent = "local disk";
-    else if (src.syncing) st.textContent = src.last_sync_ms ? `syncing · ${ago(src.last_sync_ms)}` : "syncing...";
-    else st.textContent = src.last_sync_ms ? `synced ${ago(src.last_sync_ms)}` : `every ${src.sync_secs || 3}s`;
+    dot.title = stTxt;
+    if (src.last_error) {
+      sub.style.display = "flex"; st.className = "src-err-txt"; st.textContent = src.last_error;
+    } else if (isSsh && (src.syncing || src.last_sync_ms)) {
+      sub.style.display = "flex"; st.className = ""; st.textContent = src.syncing ? "syncing..." : ago(src.last_sync_ms);
+    } else {
+      sub.style.display = "none";
+    }
     if (!S.srcOpen) {
       $("srcSsh").value = src.ssh || "";
       $("srcDir").value = src.dir || "";
@@ -767,11 +820,11 @@
     S.ema = parseFloat(e.target.value) || 0; $("emaVal").textContent = S.ema.toFixed(2);
     clearTimeout(emaTimer); emaTimer = setTimeout(fetchSeries, 80);
   });
-  $("logY").addEventListener("change", (e) => { S.logY = e.target.checked; drawAllCharts(); });
+  $("logYBtn").addEventListener("click", () => { S.logY = !S.logY; $("logYBtn").classList.toggle("active", S.logY); drawAllCharts(); });
   $("xStep").addEventListener("click", () => { S.xMode = "step"; $("xStep").classList.add("active"); $("xTime").classList.remove("active"); drawAllCharts(); });
   $("xTime").addEventListener("click", () => { S.xMode = "time"; $("xTime").classList.add("active"); $("xStep").classList.remove("active"); drawAllCharts(); });
-  $("showPreempted").addEventListener("change", (e) => { S.showPreempted = e.target.checked; fetchSeries(); });
-  $("liveToggle").addEventListener("change", (e) => { S.live = e.target.checked; $("liveDot").classList.toggle("on", S.live); });
+  $("preemptBtn").addEventListener("click", () => { S.showPreempted = !S.showPreempted; $("preemptBtn").classList.toggle("active", S.showPreempted); fetchSeries(); });
+  $("liveBtn").addEventListener("click", () => { S.live = !S.live; $("liveBtn").classList.toggle("active", S.live); });
   $("refreshBtn").addEventListener("click", () => refresh(true));
 
   $("newPlotBtn").addEventListener("click", () => {
@@ -811,6 +864,7 @@
   });
 
   $("content").addEventListener("click", (e) => {
+    if (e.target.closest("#diffOnlyBtn")) { S.diffOnly = !S.diffOnly; renderMain(); return; }
     if (e.target.closest("[data-unfocus]")) { S.focusedRunDir = null; rerender(); return; }
     const act = e.target.closest("[data-act]");
     if (act) {
@@ -822,7 +876,7 @@
         const card = act.closest(".chart-card");
         if (S.widePanes.has(pid)) S.widePanes.delete(pid); else S.widePanes.add(pid);
         if (card) { card.classList.toggle("wide", S.widePanes.has(pid)); card.style.width = ""; card.style.height = ""; }
-        act.textContent = S.widePanes.has(pid) ? "1×" : "2×";
+        act.classList.toggle("active", S.widePanes.has(pid));
       } else if (a === "del") {
         S.customPanes = S.customPanes.filter((p) => p.id !== pid);
         delete S.titles[pid]; saveLS("tinytrack.customPanes", S.customPanes); saveLS("tinytrack.titles", S.titles);
