@@ -1,39 +1,61 @@
-# Terminal CLI
+# CLI Reference (`tinytrack` / `tt`)
 
-`tinytrack` ships with a fast, zero-extra-crate terminal viewer (`src/bin/cli.rs`) for inspecting runs over SSH, inside `tmux`, or in CI — no browser required.
+`tinytrack` and its short alias `tt` unify the web UI viewer, terminal visualizations, and key generation under a single command.
 
-It reads `TINYTRACK_DIR` (fallback `./runs`) and automatically decrypts runs when `TINYTRACK_KEY_FILE` or `TINYTRACK_KEY` is set. Colors follow the editorial palette and respect `NO_COLOR` / `--no-color`.
-
-## Build / Run
+## Install
 
 ```bash
-cargo run --release --bin tinytrack -- ls --dir ./runs
+pip install .          # installs Python SDK + `tinytrack` & `tt` into PATH
+# or Rust-only:
+cargo install --path . # installs `tinytrack` & `tt` binaries
 ```
+
+Every subcommand reads `TINYTRACK_DIR` (fallback `./runs`) and automatically decrypts runs when `TINYTRACK_KEY_FILE` or `TINYTRACK_KEY` is set. Terminal output respects `NO_COLOR` / `--no-color`.
 
 ## Subcommands
 
-### `tinytrack ls`
+### `tt ui` (aliases: `serve`, `server`)
 
-List discovered runs with project, ID, status, attempt count, metric count, summary, and last-updated age.
+Launch the local web dashboard (or stream encrypted runs live from a remote cluster over SSH):
 
 ```bash
-tinytrack ls [--dir PATH] [--project PROJECT] [--json] [--no-color]
+tt ui --dir ./runs --port 8080
+tt ui --ssh user@cluster --dir /shared/runs --sync-secs 3
+tt ui --ssh "ssh -J bastion user@cluster" --dir /shared/runs
 ```
 
-### `tinytrack show`
+See [API Reference](api.md#viewer-server-cli--http-api) for all UI server flags and HTTP endpoints.
 
-Inspect a single run's metadata, config, attempts, and every logged metric with `min`, `last`, `max`, and an inline 16-character Unicode sparkline (`▁▂▃▄▅▆▇█`).
+### `tt keygen`
+
+Generate a fresh 32-byte XChaCha20-Poly1305 hex key with `0600` permissions (defaults to `~/.tinytrack.key`):
 
 ```bash
-tinytrack show <run_id_or_dir> [--dir PATH] [--json] [--no-color]
+tt keygen [--out PATH]
 ```
 
-### `tinytrack plot`
+### `tt ls`
 
-Render a high-resolution **Unicode Braille (`U+2800`–`U+28FF`)** multi-run line chart (2×4 sub-pixels per character cell) with Y/X axes, color-coded legend, latest values, EMA smoothing, and optional live `--watch` refresh.
+List discovered runs with project, ID, status, attempt count, metric count, summary, and last-updated age:
 
 ```bash
-tinytrack plot <metric> \
+tt ls [--dir PATH] [--project PROJECT] [--json] [--no-color]
+```
+
+### `tt show`
+
+Inspect a single run's metadata, config, attempts, and every logged metric with `min`, `last`, `max`, and an inline 16-character Unicode sparkline (`▁▂▃▄▅▆▇█`):
+
+```bash
+tt show <run_id_or_dir> [--dir PATH] [--json] [--no-color]
+```
+
+### `tt plot`
+
+Render a high-resolution **Unicode Braille (`U+2800`–`U+28FF`)** multi-run line chart (2×4 sub-pixels per cell) with Y/X axes, color-coded legend, latest values, EMA smoothing, and optional live `--watch` refresh:
+
+```bash
+tt plot <metric> \
   [--dir PATH] \
   [--runs run1,run2] \
   [--ema 0.0] \
@@ -47,25 +69,22 @@ tinytrack plot <metric> \
 Examples:
 
 ```bash
-# Watch live training loss across two runs with EMA smoothing
-tinytrack plot train/loss --runs exp-42,exp-43 --ema 0.85 --watch 2
-
-# Inspect discarded preemption tails
-tinytrack plot train/loss --runs exp-42 --show-preempted
+tt plot train/loss --runs exp-42,exp-43 --ema 0.85 --watch 2
+tt plot train/loss --runs exp-42 --show-preempted
 ```
 
-### `tinytrack diff`
+### `tt diff`
 
-Compare config keys (differing keys only by default; pass `--all` for every key) and latest metric values side by side across two or more runs.
+Compare config keys (differing keys only by default; pass `--all` for every key) and latest metric values side by side across two or more runs:
 
 ```bash
-tinytrack diff <run1> <run2> [run3 ...] [--dir PATH] [--all] [--json] [--no-color]
+tt diff <run1> <run2> [run3 ...] [--dir PATH] [--all] [--json] [--no-color]
 ```
 
-### `tinytrack export`
+### `tt export`
 
-Stream a run's stitched metric series to stdout as TSV (`step\twall_ms\tvalue`) or JSONL for downstream notebooks and scripts.
+Stream a run's stitched metric series to stdout as TSV (`step\twall_ms\tvalue`) or JSONL:
 
 ```bash
-tinytrack export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]
+tt export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]
 ```

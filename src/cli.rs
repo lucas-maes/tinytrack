@@ -1,10 +1,12 @@
+use crate::crypto::{hex_encode, MasterKey};
+use crate::reader::{Point, RunInfo, Store};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, process, thread};
-use tinytrack::crypto::MasterKey;
-use tinytrack::reader::{Point, RunInfo, Store};
+use std::{env, thread};
 
 const PALETTE: [(u8, u8, u8); 6] = [
     (37, 99, 235),  // #2563eb cobalt
@@ -257,13 +259,13 @@ fn default_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./runs"))
 }
 
-fn load_store(dir: &PathBuf) -> Store {
-    let key = MasterKey::from_env_or_file(None).unwrap_or_else(|e| die(&format!("key error: {e}")));
+fn load_store(dir: &PathBuf) -> Result<Store, String> {
+    let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
     let mut store = Store::new(dir.clone(), key);
-    if let Err(e) = store.refresh() {
-        die(&format!("failed to read {}: {e}", dir.display()));
-    }
     store
+        .refresh()
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    Ok(store)
 }
 
 fn resolve_run<'a>(runs: &'a [RunInfo], query: &str) -> Result<&'a RunInfo, String> {
@@ -297,7 +299,65 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn cmd_ls(args: &[String]) {
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    let mut out_path = env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".tinytrack.key"))
+        .unwrap_or_else(|| PathBuf::from(".tinytrack.key"));
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out_path = PathBuf::from(args.get(i).ok_or("--out requires a path")?);
+            }
+            "--force" => force = true,
+            other => return Err(format!("unknown flag for keygen: {other}")),
+        }
+        i += 1;
+    }
+
+    if out_path.exists() && !force {
+        return Err(format!(
+            "key file {} already exists (pass --force to overwrite)",
+            out_path.display()
+        ));
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+        }
+    }
+
+    let key = MasterKey::random();
+    let hex = format!("{}\n", hex_encode(&key.0));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&out_path)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    file.write_all(hex.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
+    }
+
+    println!("Wrote 32-byte key to {}", out_path.display());
+    println!("export TINYTRACK_KEY_FILE={}", out_path.display());
+    Ok(())
+}
+
+fn cmd_ls(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut project: Option<String> = None;
     let mut json = false;
@@ -307,32 +367,32 @@ fn cmd_ls(args: &[String]) {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
             }
             "--project" => {
                 i += 1;
-                project = Some(args.get(i).unwrap_or_else(|| die("--project requires a value")).clone());
+                project = Some(args.get(i).ok_or("--project requires a value")?.clone());
             }
             "--json" => json = true,
             "--no-color" => no_color = true,
-            other => die(&format!("unknown flag for ls: {other}")),
+            other => return Err(format!("unknown flag for ls: {other}")),
         }
         i += 1;
     }
 
-    let store = load_store(&dir);
+    let store = load_store(&dir)?;
     let mut runs = store.list_runs();
     if let Some(ref p) = project {
         runs.retain(|r| &r.project == p);
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&runs).unwrap());
-        return;
+        return Ok(());
     }
     let style = Style::new(no_color);
     if runs.is_empty() {
         println!("No runs found in {}", dir.display());
-        return;
+        return Ok(());
     }
 
     println!(
@@ -367,9 +427,10 @@ fn cmd_ls(args: &[String]) {
             fmt_age(r.updated_ms),
         );
     }
+    Ok(())
 }
 
-fn cmd_show(args: &[String]) {
+fn cmd_show(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut json = false;
     let mut no_color = false;
@@ -379,19 +440,19 @@ fn cmd_show(args: &[String]) {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
             }
             "--json" => json = true,
             "--no-color" => no_color = true,
             s if !s.starts_with('-') && target.is_none() => target = Some(s.to_string()),
-            other => die(&format!("unknown arg for show: {other}")),
+            other => return Err(format!("unknown arg for show: {other}")),
         }
         i += 1;
     }
-    let query = target.unwrap_or_else(|| die("usage: tinytrack show <run_id_or_dir> [--dir PATH] [--json]"));
-    let store = load_store(&dir);
+    let query = target.ok_or("usage: tinytrack show <run_id_or_dir> [--dir PATH] [--json]")?;
+    let store = load_store(&dir)?;
     let runs = store.list_runs();
-    let run = resolve_run(&runs, &query).unwrap_or_else(|e| die(&e));
+    let run = resolve_run(&runs, &query)?;
 
     let mut metric_rows = Vec::new();
     for m in &run.metrics {
@@ -418,7 +479,7 @@ fn cmd_show(args: &[String]) {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({ "run": run, "metric_stats": stats })).unwrap()
         );
-        return;
+        return Ok(());
     }
 
     let style = Style::new(no_color);
@@ -465,6 +526,7 @@ fn cmd_show(args: &[String]) {
             );
         }
     }
+    Ok(())
 }
 
 fn render_plot(
@@ -476,7 +538,7 @@ fn render_plot(
     height: usize,
     show_preempted: bool,
     style: Style,
-) {
+) -> Result<(), String> {
     let all_runs = store.list_runs();
     let selected: Vec<&RunInfo> = if run_filters.is_empty() {
         all_runs
@@ -485,15 +547,16 @@ fn render_plot(
             .take(6)
             .collect()
     } else {
-        run_filters
-            .iter()
-            .map(|q| resolve_run(&all_runs, q).unwrap_or_else(|e| die(&e)))
-            .collect()
+        let mut out = Vec::with_capacity(run_filters.len());
+        for q in run_filters {
+            out.push(resolve_run(&all_runs, q)?);
+        }
+        out
     };
 
     if selected.is_empty() {
         println!("No runs contain metric '{metric}'.");
-        return;
+        return Ok(());
     }
 
     let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
@@ -518,7 +581,7 @@ fn render_plot(
     }
     if !x_min.is_finite() || !y_min.is_finite() {
         println!("No finite points for '{metric}'.");
-        return;
+        return Ok(());
     }
     if (x_max - x_min).abs() < 1e-12 {
         x_max = x_min + 1.0;
@@ -594,9 +657,10 @@ fn render_plot(
         .collect::<Vec<_>>()
         .join("   ");
     println!("{legend_line}");
+    Ok(())
 }
 
-fn cmd_plot(args: &[String]) {
+fn cmd_plot(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut metric: Option<String> = None;
     let mut run_filters: Vec<String> = Vec::new();
@@ -611,11 +675,11 @@ fn cmd_plot(args: &[String]) {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
             }
             "--runs" => {
                 i += 1;
-                let v = args.get(i).unwrap_or_else(|| die("--runs requires a comma list"));
+                let v = args.get(i).ok_or("--runs requires a comma list")?;
                 run_filters = v
                     .split(',')
                     .map(str::trim)
@@ -625,44 +689,44 @@ fn cmd_plot(args: &[String]) {
             }
             "--ema" => {
                 i += 1;
-                ema = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --ema"));
+                ema = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --ema")?;
             }
             "--width" => {
                 i += 1;
-                width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --width"));
+                width = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --width")?;
             }
             "--height" => {
                 i += 1;
-                height = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --height"));
+                height = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --height")?;
             }
             "--watch" => {
                 i += 1;
-                watch = Some(args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --watch")));
+                watch = Some(args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --watch")?);
             }
             "--show-preempted" => show_preempted = true,
             "--no-color" => no_color = true,
             s if !s.starts_with('-') && metric.is_none() => metric = Some(s.to_string()),
-            other => die(&format!("unknown arg for plot: {other}")),
+            other => return Err(format!("unknown arg for plot: {other}")),
         }
         i += 1;
     }
 
-    let metric = metric.unwrap_or_else(|| die("usage: tinytrack plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--watch SECS]"));
+    let metric = metric.ok_or("usage: tinytrack plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--watch SECS]")?;
     let style = Style::new(no_color);
-    let mut store = load_store(&dir);
+    let mut store = load_store(&dir)?;
 
     match watch {
         Some(secs) if secs > 0.0 => loop {
             print!("\x1b[2J\x1b[H");
             let _ = store.refresh();
-            render_plot(&store, &metric, &run_filters, ema, width, height, show_preempted, style);
+            render_plot(&store, &metric, &run_filters, ema, width, height, show_preempted, style)?;
             thread::sleep(Duration::from_secs_f64(secs));
         },
         _ => render_plot(&store, &metric, &run_filters, ema, width, height, show_preempted, style),
     }
 }
 
-fn cmd_diff(args: &[String]) {
+fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut show_all = false;
     let mut json = false;
@@ -673,25 +737,25 @@ fn cmd_diff(args: &[String]) {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
             }
             "--all" => show_all = true,
             "--json" => json = true,
             "--no-color" => no_color = true,
             s if !s.starts_with('-') => targets.push(s.to_string()),
-            other => die(&format!("unknown arg for diff: {other}")),
+            other => return Err(format!("unknown arg for diff: {other}")),
         }
         i += 1;
     }
     if targets.len() < 2 {
-        die("usage: tinytrack diff <run1> <run2> [...] [--dir PATH] [--all] [--json]");
+        return Err("usage: tinytrack diff <run1> <run2> [...] [--dir PATH] [--all] [--json]".into());
     }
-    let store = load_store(&dir);
+    let store = load_store(&dir)?;
     let all_runs = store.list_runs();
-    let runs: Vec<&RunInfo> = targets
-        .iter()
-        .map(|q| resolve_run(&all_runs, q).unwrap_or_else(|e| die(&e)))
-        .collect();
+    let mut runs = Vec::with_capacity(targets.len());
+    for q in &targets {
+        runs.push(resolve_run(&all_runs, q)?);
+    }
 
     let mut flat_cfgs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut cfg_keys = BTreeSet::new();
@@ -743,7 +807,7 @@ fn cmd_diff(args: &[String]) {
             "metrics": metric_rows.iter().map(|(k, v)| (k, v)).collect::<BTreeMap<_, _>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
-        return;
+        return Ok(());
     }
 
     let style = Style::new(no_color);
@@ -777,9 +841,10 @@ fn cmd_diff(args: &[String]) {
             println!();
         }
     }
+    Ok(())
 }
 
-fn cmd_export(args: &[String]) {
+fn cmd_export(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut format = "tsv".to_string();
     let mut show_preempted = false;
@@ -789,24 +854,24 @@ fn cmd_export(args: &[String]) {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
             }
             "--format" => {
                 i += 1;
-                format = args.get(i).unwrap_or_else(|| die("--format requires tsv|jsonl")).clone();
+                format = args.get(i).ok_or("--format requires tsv|jsonl")?.clone();
             }
             "--show-preempted" => show_preempted = true,
             s if !s.starts_with('-') => pos.push(s.to_string()),
-            other => die(&format!("unknown arg for export: {other}")),
+            other => return Err(format!("unknown arg for export: {other}")),
         }
         i += 1;
     }
     if pos.len() != 2 {
-        die("usage: tinytrack export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]");
+        return Err("usage: tinytrack export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]".into());
     }
-    let store = load_store(&dir);
+    let store = load_store(&dir)?;
     let runs = store.list_runs();
-    let run = resolve_run(&runs, &pos[0]).unwrap_or_else(|e| die(&e));
+    let run = resolve_run(&runs, &pos[0])?;
     let map = store.query_series(std::slice::from_ref(&run.run_dir), &pos[1], 0, 0.0, show_preempted);
     let pts = map.get(&run.run_dir).map(Vec::as_slice).unwrap_or(&[]);
 
@@ -822,48 +887,57 @@ fn cmd_export(args: &[String]) {
                 println!("{}", serde_json::to_string(p).unwrap());
             }
         }
-        other => die(&format!("unsupported format '{other}' (expected tsv or jsonl)")),
+        other => return Err(format!("unsupported format '{other}' (expected tsv or jsonl)")),
     }
+    Ok(())
 }
 
 fn usage() {
     eprintln!(
-        "Usage: tinytrack <command> [options]\n\
+        "Usage: tinytrack <command> [options]   (short alias: tt)\n\
          \n\
          Commands:\n\
+           ui [--dir PATH] [--port 8080] [--host 127.0.0.1] [--ssh SPEC] [--sync-secs 3] [--dev-ui PATH]\n\
            ls [--dir PATH] [--project P] [--json]\n\
            show <run> [--dir PATH] [--json]\n\
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
            diff <run1> <run2> [...] [--dir PATH] [--all] [--json]\n\
            export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]\n\
+           keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
     );
 }
 
-fn die(msg: &str) -> ! {
-    eprintln!("error: {msg}");
-    process::exit(1);
-}
-
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some(cmd) = args.first().map(String::as_str) else {
+pub fn main_with_args(args: &[String]) -> i32 {
+    let Some(cmd) = args.get(1).map(String::as_str) else {
         usage();
-        process::exit(0);
+        return 0;
     };
-    let rest = &args[1..];
-    match cmd {
+    let rest = &args[2..];
+    let res: Result<(), String> = match cmd {
+        "ui" | "serve" | "server" => crate::server::run_args(rest).map_err(|e| e.to_string()),
+        "keygen" => cmd_keygen(rest),
         "ls" => cmd_ls(rest),
         "show" => cmd_show(rest),
         "plot" => cmd_plot(rest),
         "diff" => cmd_diff(rest),
         "export" => cmd_export(rest),
-        "-h" | "--help" | "help" => usage(),
+        "-h" | "--help" | "help" => {
+            usage();
+            Ok(())
+        }
         other => {
             eprintln!("error: unknown command '{other}'");
             usage();
-            process::exit(1);
+            return 1;
+        }
+    };
+    match res {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            1
         }
     }
 }

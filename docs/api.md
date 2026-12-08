@@ -45,12 +45,12 @@ with tinytrack.init(
 ## Viewer Server CLI & HTTP API
 
 ```bash
-# Local directory
-cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
+# Local directory (`tinytrack ui` and `tt ui` are identical; aliases: `serve`, `server`)
+tt ui --dir ./runs --port 8080
 
 # Live remote SSH viewing (syncs ciphertext via rsync over ControlMaster; keys stay local)
-cargo run --release --bin tinytrack-server -- --ssh user@cluster --dir /shared/runs --sync-secs 3
-cargo run --release --bin tinytrack-server -- --ssh "ssh -J bastion user@cluster" --dir /shared/runs
+tt ui --ssh user@cluster --dir /shared/runs --sync-secs 3
+tt ui --ssh "ssh -J bastion user@cluster" --dir /shared/runs
 
 # Optional: --dev-ui ui/index.html to reload UI without recompiling
 ```

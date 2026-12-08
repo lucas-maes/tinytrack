@@ -230,3 +230,10 @@ def init(
         local_rank=local_rank,
         world_size=world_size,
     )
+
+
+def _cli_main() -> None:
+    import sys
+    from tinytrack._native import run_cli
+
+    sys.exit(int(run_cli(list(sys.argv))))

@@ -15,6 +15,8 @@
 
 ### Quickstart
 
+Install (`pip install .` or `cargo install --path .`) to get both `tinytrack` and the short alias `tt`:
+
 ```python
 import tinytrack
 
@@ -24,30 +26,26 @@ with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 6
     run.summary({"best_val_loss": best_val})
 ```
 
-Launch the local viewer (single binary, zero JS build step):
+Launch the web UI (single binary, zero JS build step):
 
 ```bash
-# Local directory
-cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
-
-# Live remote cluster over SSH (nothing to install remotely; keys stay local)
-cargo run --release --bin tinytrack-server -- --ssh user@cluster --dir /shared/runs
-cargo run --release --bin tinytrack-server -- --ssh "ssh -J bastion user@cluster" --dir /shared/runs --sync-secs 3
+tt ui --dir ./runs --port 8080
+tt ui --ssh user@cluster --dir /shared/runs          # live remote cluster (keys stay local)
+tt ui --ssh "ssh -J bastion user@cluster" --dir /shared/runs --sync-secs 3
 ```
 
 Or inspect runs directly in the terminal (sparklines + live Braille plots):
 
 ```bash
-cargo run --release --bin tinytrack -- ls --dir ./runs
-cargo run --release --bin tinytrack -- plot train/loss --ema 0.85 --watch 2
-cargo run --release --bin tinytrack -- diff exp-42 exp-43
+tt ls --dir ./runs
+tt plot train/loss --ema 0.85 --watch 2
+tt diff exp-42 exp-43
 ```
 
-Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer and viewer):
+Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer, CLI, and UI):
 
 ```bash
-openssl rand -hex 32 > ~/.tinytrack.key && chmod 600 ~/.tinytrack.key
-export TINYTRACK_KEY_FILE=~/.tinytrack.key
+tt keygen && export TINYTRACK_KEY_FILE=~/.tinytrack.key
 ```
 
 ### Why tinytrack

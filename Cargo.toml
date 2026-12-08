@@ -10,12 +10,12 @@ name = "tinytrack"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "tinytrack-server"
-path = "src/bin/server.rs"
+name = "tinytrack"
+path = "src/bin/tinytrack.rs"
 
 [[bin]]
-name = "tinytrack"
-path = "src/bin/cli.rs"
+name = "tt"
+path = "src/bin/tt.rs"
 
 [features]
 default = []

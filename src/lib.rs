@@ -1,6 +1,8 @@
+pub mod cli;
 pub mod crypto;
 pub mod format;
 pub mod reader;
+pub mod server;
 pub mod writer;
 
 #[cfg(feature = "python")]
@@ -127,9 +129,15 @@ mod py {
         }
     }
 
+    #[pyfunction]
+    fn run_cli(py: Python<'_>, args: Vec<String>) -> i32 {
+        py.allow_threads(|| crate::cli::main_with_args(&args))
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<PyWriter>()?;
+        m.add_function(wrap_pyfunction!(run_cli, m)?)?;
         Ok(())
     }
 }

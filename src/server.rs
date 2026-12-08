@@ -1,3 +1,5 @@
+use crate::crypto::{hex_encode, MasterKey};
+use crate::reader::Store;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -7,11 +9,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, fs, io, process, thread};
-use tinytrack::crypto::{hex_encode, MasterKey};
-use tinytrack::reader::Store;
+use std::{env, fs, io, thread};
 
-const EMBEDDED_UI: &str = include_str!("../../ui/index.html");
+const EMBEDDED_UI: &str = include_str!("../ui/index.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
@@ -22,6 +22,7 @@ struct Config {
     dev_ui: Option<PathBuf>,
     ssh: Option<String>,
     sync_secs: u64,
+    help: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,7 +533,7 @@ fn write_http_response<W: Write>(writer: &mut W, resp: HttpResponse) -> io::Resu
     writer.flush()
 }
 
-fn parse_args() -> Config {
+fn parse_args(args: &[String]) -> io::Result<Config> {
     let default_dir = env::var("TINYTRACK_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -545,51 +546,72 @@ fn parse_args() -> Config {
         dev_ui: None,
         ssh: None,
         sync_secs: 3,
+        help: false,
     };
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--dir" => {
-                let v = args.next().unwrap_or_else(|| die("--dir requires a path"));
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--dir requires a path"))?;
                 cfg.dir = PathBuf::from(v);
             }
             "--host" => {
-                cfg.host = args.next().unwrap_or_else(|| die("--host requires an IP/host"));
+                i += 1;
+                cfg.host = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--host requires an IP/host"))?
+                    .clone();
             }
             "--port" => {
-                let v = args.next().unwrap_or_else(|| die("--port requires a number"));
-                cfg.port = v.parse().unwrap_or_else(|_| die("invalid --port value"));
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--port requires a number"))?;
+                cfg.port = v
+                    .parse()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --port value"))?;
             }
             "--dev-ui" => {
-                let v = args.next().unwrap_or_else(|| die("--dev-ui requires a path"));
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--dev-ui requires a path"))?;
                 cfg.dev_ui = Some(PathBuf::from(v));
             }
             "--ssh" => {
-                let v = args.next().unwrap_or_else(|| die("--ssh requires a host/spec"));
-                cfg.ssh = Some(v);
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--ssh requires a host/spec"))?;
+                cfg.ssh = Some(v.clone());
             }
             "--sync-secs" => {
-                let v = args.next().unwrap_or_else(|| die("--sync-secs requires a number"));
-                cfg.sync_secs = v.parse().unwrap_or_else(|_| die("invalid --sync-secs value"));
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--sync-secs requires a number"))?;
+                cfg.sync_secs = v
+                    .parse()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid --sync-secs value"))?;
             }
             "-h" | "--help" => {
-                eprintln!(
-                    "Usage: tinytrack-server [--dir <path>] [--host <ip>] [--port <u16>] [--dev-ui <path>] [--ssh <spec>] [--sync-secs <u64>]\n\
-                     \n\
-                     Encryption key is loaded ONLY from TINYTRACK_KEY_FILE or TINYTRACK_KEY."
-                );
-                process::exit(0);
+                cfg.help = true;
+                return Ok(cfg);
             }
-            other => die(&format!("unknown argument: {other}")),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown argument: {other}"),
+                ));
+            }
         }
+        i += 1;
     }
-    cfg
-}
-
-fn die(msg: &str) -> ! {
-    eprintln!("error: {msg}");
-    process::exit(1);
+    Ok(cfg)
 }
 
 fn pct_decode(s: &str) -> String {
@@ -812,23 +834,29 @@ fn handle_connection(mut stream: TcpStream, source: &Mutex<SourceManager>, dev_u
     let _ = write_http_response(&mut stream, resp);
 }
 
-fn main() {
-    let cfg = parse_args();
-    let key = MasterKey::from_env_or_file(None).unwrap_or_else(|e| {
-        die(&format!("failed to load encryption key from environment: {e}"));
-    });
-
-    let mut source = SourceManager::new(key.clone(), cfg.sync_secs);
-    let initial_ssh = cfg.ssh.clone().unwrap_or_default();
-    if let Err(e) = source.switch(initial_ssh, cfg.dir.display().to_string(), cfg.sync_secs) {
-        die(&format!("failed to initialize source: {e}"));
+pub fn run_args(args: &[String]) -> io::Result<()> {
+    let cfg = parse_args(args)?;
+    if cfg.help {
+        eprintln!(
+            "Usage: tinytrack ui [--dir <path>] [--host <ip>] [--port <u16>] [--dev-ui <path>] [--ssh <spec>] [--sync-secs <u64>]\n\
+             \n\
+             Encryption key is loaded ONLY from TINYTRACK_KEY_FILE or TINYTRACK_KEY."
+        );
+        return Ok(());
     }
 
+    let key = MasterKey::from_env_or_file(None)?;
+    let mut source = SourceManager::new(key.clone(), cfg.sync_secs);
+    let initial_ssh = cfg.ssh.clone().unwrap_or_default();
+    source
+        .switch(initial_ssh, cfg.dir.display().to_string(), cfg.sync_secs)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| die(&format!("failed to bind {addr}: {e}")));
+    let listener = TcpListener::bind(&addr)?;
 
     eprintln!(
-        "tinytrack-server listening on http://{addr} (mode={}, dir={}, encrypted={}{})",
+        "tinytrack ui listening on http://{addr} (mode={}, dir={}, encrypted={}{})",
         source.mode,
         source.dir,
         key.is_some(),
@@ -845,6 +873,7 @@ fn main() {
         let dev_ui = Arc::clone(&dev_ui);
         thread::spawn(move || handle_connection(stream, &source, dev_ui.as_deref()));
     }
+    Ok(())
 }
 
 #[cfg(test)]

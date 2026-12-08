@@ -9,6 +9,10 @@ requires-python = ">=3.9"
 description = "Minimalist, encrypted, cluster-native experiment tracker"
 readme = "README.md"
 
+[project.scripts]
+tinytrack = "tinytrack:_cli_main"
+tt = "tinytrack:_cli_main"
+
 [tool.maturin]
 python-source = "python"
 module-name = "tinytrack._native"
