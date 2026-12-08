@@ -120,7 +120,7 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn compute(cols: usize, rows: usize, ac_lines: usize) -> Self {
-        let body_h = rows.saturating_sub(4 + ac_lines).max(6);
+        let body_h = rows.saturating_sub(6 + ac_lines).max(4);
         if cols >= 180 {
             let sidebar_w = 32;
             Self { sidebar_w, grid_cols: 3, right_w: cols.saturating_sub(sidebar_w + 1), body_h }
@@ -784,7 +784,7 @@ impl TermGuard {
             return Err(io::Error::new(io::ErrorKind::Other, "failed to configure raw terminal"));
         }
         let mut stdout = io::stdout();
-        let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = write!(stdout, "\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H");
         let _ = stdout.flush();
         Ok(Self { saved_stty })
     }
@@ -802,41 +802,150 @@ impl Drop for TermGuard {
             let _ = Command::new("stty").arg(&self.saved_stty).stdin(Stdio::inherit()).status();
         }
         let mut stdout = io::stdout();
-        let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = write!(stdout, "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Key {
-    Up, Down, Left, Right, Enter, Esc, Tab, Backspace, CtrlC, Char(char),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
+    CtrlC,
+    Char(char),
+    Paste(String),
 }
 
-fn read_key() -> Option<Key> {
-    let mut buf = [0u8; 8];
-    let n = io::stdin().read(&mut buf).ok()?;
-    if n == 0 { return None; }
-    match buf[0] {
-        3 => Some(Key::CtrlC),
-        13 | 10 => Some(Key::Enter),
-        9 => Some(Key::Tab),
-        127 | 8 => Some(Key::Backspace),
-        27 => {
-            if n >= 3 && buf[1] == b'[' {
-                match buf[2] {
-                    b'A' => Some(Key::Up),
-                    b'B' => Some(Key::Down),
-                    b'C' => Some(Key::Right),
-                    b'D' => Some(Key::Left),
-                    _ => Some(Key::Esc),
+#[derive(Default)]
+pub(crate) struct InputParser {
+    in_paste: bool,
+    paste_buf: String,
+}
+
+impl InputParser {
+    pub(crate) fn parse_bytes(&mut self, bytes: &[u8]) -> Vec<Key> {
+        const PASTE_START: &[u8] = b"\x1b[200~";
+        const PASTE_END: &[u8] = b"\x1b[201~";
+        let mut keys = Vec::new();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if self.in_paste {
+                if let Some(rel) = bytes[i..].windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+                    self.paste_buf
+                        .push_str(&String::from_utf8_lossy(&bytes[i..i + rel]));
+                    self.in_paste = false;
+                    let cleaned = sanitize_paste(&std::mem::take(&mut self.paste_buf));
+                    if !cleaned.is_empty() {
+                        keys.push(Key::Paste(cleaned));
+                    }
+                    i += rel + PASTE_END.len();
+                } else {
+                    self.paste_buf
+                        .push_str(&String::from_utf8_lossy(&bytes[i..]));
+                    break;
                 }
-            } else {
-                Some(Key::Esc)
+                continue;
+            }
+
+            if bytes[i..].starts_with(PASTE_START) {
+                self.in_paste = true;
+                self.paste_buf.clear();
+                i += PASTE_START.len();
+                continue;
+            }
+
+            match bytes[i] {
+                3 => {
+                    keys.push(Key::CtrlC);
+                    i += 1;
+                }
+                13 | 10 => {
+                    keys.push(Key::Enter);
+                    i += 1;
+                }
+                9 => {
+                    keys.push(Key::Tab);
+                    i += 1;
+                }
+                127 | 8 => {
+                    keys.push(Key::Backspace);
+                    i += 1;
+                }
+                27 => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'[' {
+                        match bytes[i + 2] {
+                            b'A' => { keys.push(Key::Up); i += 3; }
+                            b'B' => { keys.push(Key::Down); i += 3; }
+                            b'C' => { keys.push(Key::Right); i += 3; }
+                            b'D' => { keys.push(Key::Left); i += 3; }
+                            _ => {
+                                // Skip unknown CSI sequence cleanly
+                                i += 2;
+                                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                                    i += 1;
+                                }
+                                if i < bytes.len() { i += 1; }
+                            }
+                        }
+                    } else {
+                        keys.push(Key::Esc);
+                        i += 1;
+                    }
+                }
+                b if b >= 32 => {
+                    let s = std::str::from_utf8(&bytes[i..]);
+                    match s {
+                        Ok(valid) => {
+                            if let Some(ch) = valid.chars().next() {
+                                keys.push(Key::Char(ch));
+                                i += ch.len_utf8();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                if let Ok(valid) = std::str::from_utf8(&bytes[i..i + valid_up_to]) {
+                                    for ch in valid.chars() {
+                                        keys.push(Key::Char(ch));
+                                    }
+                                }
+                                i += valid_up_to;
+                            } else {
+                                i += e.error_len().unwrap_or(1);
+                            }
+                        }
+                    }
+                }
+                _ => i += 1,
             }
         }
-        b if b >= 32 => std::str::from_utf8(&buf[..n]).ok().and_then(|s| s.chars().next()).map(Key::Char),
-        _ => None,
+        keys
     }
+}
+
+fn sanitize_paste(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn read_keys(parser: &mut InputParser) -> Vec<Key> {
+    let mut buf = [0u8; 4096];
+    let n = match io::stdin().read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return Vec::new(),
+    };
+    parser.parse_bytes(&buf[..n])
 }
 
 #[derive(Clone)]
@@ -888,6 +997,7 @@ struct App {
     cols: usize,
     rows: usize,
     needs_clear: bool,
+    last_frame: String,
 }
 
 impl App {
@@ -932,6 +1042,7 @@ impl App {
             cols,
             rows,
             needs_clear: true,
+            last_frame: String::new(),
         };
         app.trigger_refresh();
         app
@@ -1543,6 +1654,18 @@ impl App {
 
     fn handle_key(&mut self, key: Key) -> bool {
         if key == Key::CtrlC { return true; }
+        if let Key::Paste(text) = key {
+            if !text.is_empty() {
+                self.help_open = false;
+                if !self.cmd_mode {
+                    self.cmd_mode = true;
+                    self.cmd_buf.clear();
+                }
+                self.cmd_buf.push_str(&text);
+                self.ac_idx = 0;
+            }
+            return false;
+        }
         if self.help_open {
             if matches!(key, Key::Esc | Key::Enter | Key::Char('?') | Key::Char('q')) {
                 self.help_open = false;
@@ -1722,34 +1845,32 @@ impl App {
         let mut lines: Vec<String> = Vec::with_capacity(h);
 
         let emblem = self.accent("╲⣀");
-        let badge = if self.encrypted {
-            self.style.rgb(13, 148, 136, "● XChaCha20-Poly1305")
-        } else {
-            self.style.rgb(202, 138, 4, "○ plaintext")
-        };
         let src = if snap.mode == "ssh" {
-            format!("ssh {}", truncate(&snap.ssh, 26))
+            format!("ssh {}", truncate(&snap.ssh, 32))
         } else {
-            format!("local {}", truncate(&snap.dir, 26))
+            format!("local {}", truncate(&snap.dir, 32))
         };
-        let spin_part = if is_busy {
-            let sp = SPINNER[self.tick % SPINNER.len()];
-            let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing SSH" } else { "Refreshing" });
-            format!("  {}", self.accent(&format!("{sp} {lbl}")))
-        } else if let Some(ref url) = self.ui_url {
-            format!("  {}", self.style.rgb(13, 148, 136, url))
+        let enc_tag = if self.encrypted {
+            format!("  {}", self.muted("XChaCha20"))
         } else {
-            let pulse = if (self.tick / 6) % 2 == 0 { "●" } else { "◉" };
-            format!("  {}", self.style.rgb(13, 148, 136, &format!("{pulse} live")))
+            String::new()
         };
-        lines.push(format!(
-            " {emblem} {} {}  {}  {}  {}{spin_part}",
+        let left_hdr = format!(
+            " {emblem} {}  {}{enc_tag}",
             self.bold(&self.fg("tinytrack")),
-            self.muted("v0.1"),
-            badge,
             self.muted(&src),
-            self.muted(&format!("[{}]", self.theme.name)),
-        ));
+        );
+        let right_hdr = if is_busy {
+            let sp = SPINNER[self.tick % SPINNER.len()];
+            let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
+            self.accent(&format!("{sp} {lbl} "))
+        } else if let Some(ref url) = self.ui_url {
+            self.style.rgb(13, 148, 136, &format!("{url} "))
+        } else {
+            self.style.rgb(13, 148, 136, "● live ")
+        };
+        let hdr_gap = w.saturating_sub(visible_len(&left_hdr) + visible_len(&right_hdr));
+        lines.push(format!("{left_hdr}{}{right_hdr}", " ".repeat(hdr_gap.max(1))));
         lines.push(self.border(&"─".repeat(w)));
 
         let mut body = if self.help_open {
@@ -1778,50 +1899,71 @@ impl App {
             lines.push(format!("  {marker} {cmd_txt} {}", self.muted(&s.desc)));
         }
 
-        lines.push(self.border(&"─".repeat(w)));
-        let prompt_line = if self.cmd_mode {
-            format!("{} {}", self.accent("❯"), self.cmd_buf)
+        let box_inner = w.saturating_sub(2);
+        let box_border = |s: &str| if self.cmd_mode { self.accent(s) } else { self.border(s) };
+        lines.push(box_border(&format!("╭{}╮", "─".repeat(box_inner))));
+        let inner_prompt = if self.cmd_mode {
+            let max_in = box_inner.saturating_sub(4);
+            format!(" {} {}", self.accent("❯"), truncate(&self.cmd_buf, max_in))
         } else {
-            let left_hint = if let Some(ref e) = snap.last_error {
-                self.style.rgb(190, 24, 93, &truncate(e, 44))
-            } else {
-                self.muted("Type / for commands · ←↑↓→ navigate · Space select · Enter focus/zoom · ? help · q quit")
-            };
-            let toast_str = self.toast.as_ref().map(|(msg, is_err, _)| {
-                if *is_err { self.style.rgb(190, 24, 93, msg) } else { self.style.rgb(13, 148, 136, msg) }
-            });
-            if let Some(t) = toast_str {
-                let left = format!("{} {}", self.muted("❯"), left_hint);
-                let gap = w.saturating_sub(visible_len(&left) + visible_len(&t) + 1);
-                format!("{left}{}{t}", " ".repeat(gap.max(1)))
-            } else {
-                format!("{} {}", self.muted("❯"), left_hint)
-            }
+            format!(" {} {}", self.muted("❯"), self.muted("Type / for commands or paste a path / URL..."))
         };
-        lines.push(prompt_line);
+        lines.push(format!(
+            "{}{}{}",
+            box_border("│"),
+            pad_styled(&inner_prompt, box_inner),
+            box_border("│")
+        ));
+        lines.push(box_border(&format!("╰{}╯", "─".repeat(box_inner))));
+
+        let left_hint = if let Some(ref e) = snap.last_error {
+            format!("  {}", self.style.rgb(190, 24, 93, &truncate(e, 48)))
+        } else {
+            format!("  {}", self.muted("↑↓←→ navigate · Enter zoom · / commands · ? help · q quit"))
+        };
+        let right_hint = self.toast.as_ref().map(|(msg, is_err, _)| {
+            if *is_err {
+                self.style.rgb(190, 24, 93, &format!("{msg} "))
+            } else {
+                self.style.rgb(13, 148, 136, &format!("{msg} "))
+            }
+        });
+        if let Some(t) = right_hint {
+            let gap = w.saturating_sub(visible_len(&left_hint) + visible_len(&t));
+            lines.push(format!("{left_hint}{}{t}", " ".repeat(gap.max(1))));
+        } else {
+            lines.push(left_hint);
+        }
 
         let mut out = String::with_capacity(w * h * 2);
+        out.push_str("\x1b[?2026h\x1b[?25l");
         if self.needs_clear {
             out.push_str("\x1b[2J\x1b[H");
             self.needs_clear = false;
+            self.last_frame.clear();
         } else {
             out.push_str("\x1b[H");
         }
         for (idx, line) in lines.iter().enumerate() {
-            out.push_str("\x1b[2K");
             out.push_str(line);
+            out.push_str("\x1b[K");
             if idx + 1 < lines.len() { out.push_str("\r\n"); }
         }
         out.push_str("\x1b[J");
         if self.cmd_mode {
-            let col = (3 + self.cmd_buf.chars().count()).min(w);
-            out.push_str(&format!("\x1b[{h};{col}H\x1b[?25h"));
-        } else {
-            out.push_str("\x1b[?25l");
+            let row = h.saturating_sub(2).max(1);
+            let col = (5 + self.cmd_buf.chars().count()).min(w.saturating_sub(1));
+            out.push_str(&format!("\x1b[{row};{col}H\x1b[?25h"));
         }
+        out.push_str("\x1b[?2026l");
+
+        if out == self.last_frame {
+            return Ok(());
+        }
+        self.last_frame = out;
 
         let mut stdout = io::stdout();
-        stdout.write_all(out.as_bytes())?;
+        stdout.write_all(self.last_frame.as_bytes())?;
         stdout.flush()
     }
 
@@ -1829,21 +1971,10 @@ impl App {
         let mut out = Vec::new();
         let top_pad = body_h.saturating_sub(11) / 2;
         for _ in 0..top_pad { out.push(String::new()); }
-        let wave = self.tick % 36;
         for (li, row) in BITMAP_LOGO.iter().enumerate() {
             let pad = " ".repeat(w.saturating_sub(row.chars().count()) / 2);
             let styled = if li < 3 {
-                let mut s = String::new();
-                for (ci, ch) in row.chars().enumerate() {
-                    let mut buf = [0u8; 4];
-                    let cs = ch.encode_utf8(&mut buf);
-                    if (ci as isize - wave as isize).abs() <= 2 {
-                        s.push_str(&self.accent(cs));
-                    } else {
-                        s.push_str(&self.fg(cs));
-                    }
-                }
-                s
+                self.bold(&self.fg(row))
             } else if li == 3 {
                 self.border(row)
             } else {
@@ -1890,7 +2021,6 @@ impl App {
         let inner_h = height.saturating_sub(2);
         let list_h = ((inner_h * 3) / 5).max(3).min(inner_h.saturating_sub(3).max(1));
         let start = if self.run_cursor >= list_h { self.run_cursor + 1 - list_h } else { 0 };
-        let pulse = if (self.tick / 6) % 2 == 0 { "●" } else { "◉" };
 
         let mut body = Vec::with_capacity(inner_h);
         for (i, r) in self.runs.iter().enumerate().skip(start).take(list_h) {
@@ -1905,7 +2035,7 @@ impl App {
                 self.muted("·")
             };
             let st = match r.status.as_str() {
-                "running" => self.style.rgb(13, 148, 136, pulse),
+                "running" => self.style.rgb(13, 148, 136, "●"),
                 "preempted" => self.style.rgb(202, 138, 4, "◐"),
                 "crashed" => self.style.rgb(190, 24, 93, "✕"),
                 _ => self.muted("✓"),
@@ -2249,6 +2379,7 @@ pub fn run_tui(
 
     let _guard = TermGuard::enter()?;
     let mut app = App::new(source, key, cfg);
+    let mut parser = InputParser::default();
 
     loop {
         let (c, r) = term_size();
@@ -2256,11 +2387,19 @@ pub fn run_tui(
             app.cols = c;
             app.rows = r;
             app.needs_clear = true;
+            app.last_frame.clear();
         }
         app.poll_background();
         app.render()?;
-        if let Some(key) = read_key() {
-            if app.handle_key(key) { break; }
+        let mut quit = false;
+        for key in read_keys(&mut parser) {
+            if app.handle_key(key) {
+                quit = true;
+                break;
+            }
+        }
+        if quit {
+            break;
         }
         app.tick = app.tick.wrapping_add(1);
         app.spinner_hold = app.spinner_hold.saturating_sub(1);
@@ -2366,5 +2505,36 @@ mod tests {
             );
             assert_eq!(visible_len(&line), 32);
         }
+    }
+
+    #[test]
+    fn input_parser_bracketed_paste_and_multichar() {
+        let mut p = InputParser::default();
+        // Single-chunk bracketed paste with CRLF
+        let keys = p.parse_bytes(b"\x1b[200~/ssh user@gpu:/runs\r\n\x1b[201~");
+        assert_eq!(keys, vec![Key::Paste("/ssh user@gpu:/runs".into())]);
+
+        // Split bracketed paste across two reads
+        let k1 = p.parse_bytes(b"\x1b[200~https://wandb.ai/");
+        assert!(k1.is_empty());
+        let k2 = p.parse_bytes(b"alice/llm/runs/abc\x1b[201~\r");
+        assert_eq!(
+            k2,
+            vec![Key::Paste("https://wandb.ai/alice/llm/runs/abc".into()), Key::Enter]
+        );
+
+        // Unbracketed multi-char UTF-8 chunk + arrows
+        let k3 = p.parse_bytes(b"/dir\x1b[A\x1b[B");
+        assert_eq!(
+            k3,
+            vec![
+                Key::Char('/'),
+                Key::Char('d'),
+                Key::Char('i'),
+                Key::Char('r'),
+                Key::Up,
+                Key::Down,
+            ]
+        );
     }
 }
