@@ -3,7 +3,7 @@ use crate::crypto::{
     FLAG_ENCRYPTED, MAGIC,
 };
 use crate::format::{LifecycleState, Record, RunMeta};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -32,9 +32,9 @@ pub struct WriterConfig {
 enum Cmd {
     Scalars { step: u64, wall_ms: u64, values: Vec<(String, f64)> },
     MediaRef { step: u64, wall_ms: u64, name: String, mime: String, rel_path: String },
-    Flush(Sender<()>),
-    Finish(LifecycleState, Sender<()>),
-    Shutdown(Sender<()>),
+    Flush(SyncSender<()>),
+    Finish(LifecycleState, SyncSender<()>),
+    Shutdown(SyncSender<()>),
 }
 
 pub struct RunWriter {
@@ -42,7 +42,7 @@ pub struct RunWriter {
     run_dir_name: String,
     key: Option<MasterKey>,
     pid: u32,
-    tx: Sender<Cmd>,
+    tx: Mutex<SyncSender<Cmd>>,
     finished: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -80,7 +80,7 @@ impl RunWriter {
 
         let flush_ms = if cfg.flush_interval_ms == 0 { 2000 } else { cfg.flush_interval_ms };
         let flush_interval = Duration::from_millis(flush_ms);
-        let (tx, rx) = bounded::<Cmd>(CHANNEL_CAP);
+        let (tx, rx) = sync_channel::<Cmd>(CHANNEL_CAP);
         let handle = thread::Builder::new()
             .name(format!("tinytrack-{}", cfg.shard))
             .spawn(move || writer_loop(fw, rx, flush_interval))?;
@@ -90,7 +90,7 @@ impl RunWriter {
             run_dir_name,
             key: cfg.key,
             pid: std::process::id(),
-            tx,
+            tx: Mutex::new(tx),
             finished: AtomicBool::new(false),
             thread: Mutex::new(Some(handle)),
         })
@@ -104,7 +104,7 @@ impl RunWriter {
         if !self.is_owner() || values.is_empty() {
             return;
         }
-        let _ = self.tx.send(Cmd::Scalars { step, wall_ms: now_ms(), values });
+        self.send(Cmd::Scalars { step, wall_ms: now_ms(), values });
     }
 
     pub fn log_media(&self, step: u64, name: String, mime: String, data: Vec<u8>) -> io::Result<()> {
@@ -117,7 +117,7 @@ impl RunWriter {
         if !media_path.exists() {
             atomic_write(&media_path, &seal_blob(self.key.as_ref(), &data)?)?;
         }
-        let _ = self.tx.send(Cmd::MediaRef { step, wall_ms: now_ms(), name, mime, rel_path });
+        self.send(Cmd::MediaRef { step, wall_ms: now_ms(), name, mime, rel_path });
         Ok(())
     }
 
@@ -134,8 +134,8 @@ impl RunWriter {
         if !self.is_owner() || self.finished.load(Ordering::SeqCst) {
             return;
         }
-        let (ack_tx, ack_rx) = bounded(1);
-        if self.tx.send(Cmd::Flush(ack_tx)).is_ok() {
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if self.send(Cmd::Flush(ack_tx)) {
             let _ = ack_rx.recv();
         }
     }
@@ -144,8 +144,8 @@ impl RunWriter {
         if !self.is_owner() || self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (ack_tx, ack_rx) = bounded(1);
-        if self.tx.send(Cmd::Finish(state, ack_tx)).is_ok() {
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if self.send(Cmd::Finish(state, ack_tx)) {
             let _ = ack_rx.recv();
         }
         self.join_thread();
@@ -154,6 +154,10 @@ impl RunWriter {
     #[inline]
     fn is_owner(&self) -> bool {
         std::process::id() == self.pid
+    }
+
+    fn send(&self, cmd: Cmd) -> bool {
+        self.tx.lock().map(|tx| tx.send(cmd).is_ok()).unwrap_or(false)
     }
 
     fn join_thread(&self) {
@@ -171,8 +175,8 @@ impl Drop for RunWriter {
             return;
         }
         if !self.finished.swap(true, Ordering::SeqCst) {
-            let (ack_tx, ack_rx) = bounded(1);
-            if self.tx.send(Cmd::Shutdown(ack_tx)).is_ok() {
+            let (ack_tx, ack_rx) = sync_channel(1);
+            if self.send(Cmd::Shutdown(ack_tx)) {
                 let _ = ack_rx.recv();
             }
         }
@@ -443,6 +447,8 @@ mod tests {
 
     #[test]
     fn encrypted_and_plaintext_roundtrip() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RunWriter>();
         run_roundtrip(Some(MasterKey::random()), "enc");
         run_roundtrip(None, "plain");
     }

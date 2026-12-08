@@ -4,9 +4,9 @@
 
 ## Design Philosophy
 
-- **Single Cargo crate**: library + viewer server binary + optional `python` (`PyO3`) and `gpu` (`nvml-wrapper`) features.
+- **Single Cargo crate, 4 core crates**: library + viewer server binary built on only `blake3`, `chacha20poly1305` (including `OsRng`), `serde`, and `serde_json`, plus optional `python` (`PyO3`) and `gpu` (`nvml-wrapper`) features.
 - **Zero database on shared storage**: no SQLite or locks on NFS/Lustre/GPFS. Every logging process writes to its own exclusive append-only binary shard.
-- **Zero async runtime**: plain `std::thread`, `crossbeam-channel`, and synchronous `tiny_http` for ~3–5s compile times and easy debugging.
+- **Zero async runtime**: plain `std::thread`, `std::sync::mpsc`, and a synchronous `std::net::TcpListener` HTTP/1.1 server for fast compile times and easy debugging.
 - **Zero JS build pipeline**: a single self-contained `ui/index.html` embedded into the server binary via `include_str!` (with `--dev-ui` for live editing).
 
 ## Data Flow

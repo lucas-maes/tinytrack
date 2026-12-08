@@ -1,8 +1,7 @@
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use rand::RngCore;
 use std::{fs, io, path::Path};
 
 pub const MAGIC: [u8; 4] = *b"TRK1";
@@ -63,7 +62,7 @@ impl MasterKey {
 
     pub fn random() -> Self {
         let mut k = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut k);
+        OsRng.fill_bytes(&mut k);
         Self(k)
     }
 
@@ -82,7 +81,7 @@ impl MasterKey {
 
 pub fn random_salt() -> [u8; 24] {
     let mut salt = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut salt);
     salt
 }
 

@@ -1,17 +1,19 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io, process, thread};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use tinytrack::crypto::{hex_encode, MasterKey};
 use tinytrack::reader::Store;
 
 const EMBEDDED_UI: &str = include_str!("../../ui/index.html");
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 struct Config {
     dir: PathBuf,
@@ -403,6 +405,133 @@ fn sync_loop(
     }
 }
 
+struct HttpRequest {
+    method: String,
+    url: String,
+    body: String,
+}
+
+struct HttpResponse {
+    status: u16,
+    content_type: String,
+    cache_control: Option<&'static str>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8".to_string(),
+            cache_control: Some("no-store"),
+            body: body.into_bytes(),
+        }
+    }
+
+    fn text(status: u16, content_type: &str, body: String) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            cache_control: None,
+            body: body.into_bytes(),
+        }
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+fn read_http_request<R: Read>(reader: &mut R) -> io::Result<Option<HttpRequest>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
+        }
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 headers"))?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty request"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing method"))?
+        .to_string();
+    let url = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing url"))?
+        .to_string();
+
+    let mut content_len: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
+            }
+        }
+    }
+    if content_len > MAX_BODY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "body too large"));
+    }
+
+    let mut body_bytes = buf[header_end..].to_vec();
+    while body_bytes.len() < content_len {
+        let need = (content_len - body_bytes.len()).min(chunk.len());
+        let n = reader.read(&mut chunk[..need])?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&chunk[..n]);
+    }
+    body_bytes.truncate(content_len);
+    Ok(Some(HttpRequest {
+        method,
+        url,
+        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+    }))
+}
+
+fn write_http_response<W: Write>(writer: &mut W, resp: HttpResponse) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.status,
+        reason_phrase(resp.status),
+        resp.content_type,
+        resp.body.len(),
+    );
+    if let Some(cc) = resp.cache_control {
+        head.push_str(&format!("Cache-Control: {cc}\r\n"));
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(&resp.body)?;
+    writer.flush()
+}
+
 fn parse_args() -> Config {
     let default_dir = env::var("TINYTRACK_DIR")
         .ok()
@@ -461,25 +590,6 @@ fn parse_args() -> Config {
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}");
     process::exit(1);
-}
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid HTTP header")
-}
-
-fn send_json(req: Request, status: u16, body: String) {
-    let resp = Response::from_string(body)
-        .with_status_code(StatusCode(status))
-        .with_header(header("Content-Type", "application/json; charset=utf-8"))
-        .with_header(header("Cache-Control", "no-store"));
-    let _ = req.respond(resp);
-}
-
-fn send_text(req: Request, status: u16, content_type: &str, body: String) {
-    let resp = Response::from_string(body)
-        .with_status_code(StatusCode(status))
-        .with_header(header("Content-Type", content_type));
-    let _ = req.respond(resp);
 }
 
 fn pct_decode(s: &str) -> String {
@@ -561,75 +671,64 @@ fn guess_mime(store: &Store, run_dir: &str, rel_path: &str) -> String {
     .to_string()
 }
 
-fn handle_request(mut req: Request, source: &mut SourceManager, dev_ui: Option<&Path>) {
-    let url = req.url().to_string();
-    let (path, query) = match url.split_once('?') {
+fn handle_request(req: HttpRequest, source: &Mutex<SourceManager>, dev_ui: Option<&Path>) -> HttpResponse {
+    let (path, query) = match req.url.split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (url.as_str(), None),
+        None => (req.url.as_str(), None),
     };
 
     if path == "/api/source" {
-        if req.method() == &Method::Get {
-            send_json(req, 200, source.status_json().to_string());
-            return;
+        if req.method == "GET" {
+            let status = source.lock().unwrap().status_json();
+            return HttpResponse::json(200, status.to_string());
         }
-        if req.method() == &Method::Post {
-            let mut body = String::new();
-            if let Err(e) = req.as_reader().read_to_string(&mut body) {
-                send_json(req, 400, serde_json::json!({ "error": e.to_string() }).to_string());
-                return;
-            }
-            let payload: SourceSwitchReq = match serde_json::from_str(&body) {
+        if req.method == "POST" {
+            let payload: SourceSwitchReq = match serde_json::from_str(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
-                    send_json(req, 400, serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string());
-                    return;
+                    return HttpResponse::json(
+                        400,
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string(),
+                    );
                 }
             };
-            let secs = payload.sync_secs.unwrap_or(source.sync_secs);
-            match source.switch(payload.ssh, payload.dir, secs) {
-                Ok(status) => send_json(req, 200, status.to_string()),
-                Err(err) => send_json(req, 400, serde_json::json!({ "error": err }).to_string()),
-            }
-            return;
+            let mut mgr = source.lock().unwrap();
+            let secs = payload.sync_secs.unwrap_or(mgr.sync_secs);
+            return match mgr.switch(payload.ssh, payload.dir, secs) {
+                Ok(status) => HttpResponse::json(200, status.to_string()),
+                Err(err) => HttpResponse::json(400, serde_json::json!({ "error": err }).to_string()),
+            };
         }
-        send_text(req, 405, "text/plain; charset=utf-8", "Method Not Allowed".into());
-        return;
+        return HttpResponse::text(405, "text/plain; charset=utf-8", "Method Not Allowed".into());
     }
 
-    if req.method() != &Method::Get {
-        send_text(req, 405, "text/plain; charset=utf-8", "Method Not Allowed".into());
-        return;
+    if req.method != "GET" {
+        return HttpResponse::text(405, "text/plain; charset=utf-8", "Method Not Allowed".into());
     }
 
     match path {
-        "/" | "/index.html" => {
-            let html = match dev_ui {
-                Some(p) => match fs::read_to_string(p) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        send_text(req, 500, "text/plain; charset=utf-8", format!("dev-ui read error: {e}"));
-                        return;
-                    }
-                },
-                None => EMBEDDED_UI.to_string(),
-            };
-            send_text(req, 200, "text/html; charset=utf-8", html);
-        }
+        "/" | "/index.html" => match dev_ui {
+            Some(p) => match fs::read_to_string(p) {
+                Ok(s) => HttpResponse::text(200, "text/html; charset=utf-8", s),
+                Err(e) => HttpResponse::text(500, "text/plain; charset=utf-8", format!("dev-ui read error: {e}")),
+            },
+            None => HttpResponse::text(200, "text/html; charset=utf-8", EMBEDDED_UI.to_string()),
+        },
         "/api/runs" => {
-            let mut store = source.store.lock().unwrap();
+            let store_arc = Arc::clone(&source.lock().unwrap().store);
+            let mut store = store_arc.lock().unwrap();
             if let Err(e) = store.refresh() {
-                send_json(req, 500, serde_json::json!({ "error": e.to_string() }).to_string());
-                return;
+                return HttpResponse::json(500, serde_json::json!({ "error": e.to_string() }).to_string());
             }
             let runs = store.list_runs();
             match serde_json::to_string(&runs) {
-                Ok(body) => send_json(req, 200, body),
-                Err(e) => send_json(req, 500, serde_json::json!({ "error": e.to_string() }).to_string()),
+                Ok(body) => HttpResponse::json(200, body),
+                Err(e) => HttpResponse::json(500, serde_json::json!({ "error": e.to_string() }).to_string()),
             }
         }
         "/api/series" => {
-            let mut store = source.store.lock().unwrap();
+            let store_arc = Arc::clone(&source.lock().unwrap().store);
+            let mut store = store_arc.lock().unwrap();
             let _ = store.refresh();
             let params = query.map(parse_query).unwrap_or_default();
             let runs: Vec<String> = params
@@ -644,8 +743,10 @@ fn handle_request(mut req: Request, source: &mut SourceManager, dev_ui: Option<&
                 .unwrap_or_default();
             let metric = params.get("metric").map(String::as_str).unwrap_or("");
             if metric.is_empty() {
-                send_json(req, 400, serde_json::json!({ "error": "missing metric parameter" }).to_string());
-                return;
+                return HttpResponse::json(
+                    400,
+                    serde_json::json!({ "error": "missing metric parameter" }).to_string(),
+                );
             }
             let max_points: usize = params
                 .get("points")
@@ -662,28 +763,26 @@ fn handle_request(mut req: Request, source: &mut SourceManager, dev_ui: Option<&
 
             let series = store.query_series(&runs, metric, max_points, ema, show_preempted);
             match serde_json::to_string(&series) {
-                Ok(body) => send_json(req, 200, body),
-                Err(e) => send_json(req, 500, serde_json::json!({ "error": e.to_string() }).to_string()),
+                Ok(body) => HttpResponse::json(200, body),
+                Err(e) => HttpResponse::json(500, serde_json::json!({ "error": e.to_string() }).to_string()),
             }
         }
         _ if path.starts_with("/api/media/") => {
             let rest = &path["/api/media/".len()..];
             let Some((raw_run, raw_rel)) = rest.split_once('/') else {
-                send_json(req, 400, serde_json::json!({ "error": "invalid media path" }).to_string());
-                return;
+                return HttpResponse::json(400, serde_json::json!({ "error": "invalid media path" }).to_string());
             };
             let run_dir = pct_decode(raw_run);
             let rel_path = pct_decode(raw_rel);
-            let store = source.store.lock().unwrap();
+            let store_arc = Arc::clone(&source.lock().unwrap().store);
+            let store = store_arc.lock().unwrap();
             match store.read_media(&run_dir, &rel_path) {
-                Ok(bytes) => {
-                    let mime = guess_mime(&store, &run_dir, &rel_path);
-                    let resp = Response::from_data(bytes)
-                        .with_status_code(StatusCode(200))
-                        .with_header(header("Content-Type", &mime))
-                        .with_header(header("Cache-Control", "public, max-age=31536000, immutable"));
-                    let _ = req.respond(resp);
-                }
+                Ok(bytes) => HttpResponse {
+                    status: 200,
+                    content_type: guess_mime(&store, &run_dir, &rel_path),
+                    cache_control: Some("public, max-age=31536000, immutable"),
+                    body: bytes,
+                },
                 Err(e) => {
                     let status = match e.kind() {
                         io::ErrorKind::NotFound => 404,
@@ -691,12 +790,26 @@ fn handle_request(mut req: Request, source: &mut SourceManager, dev_ui: Option<&
                         io::ErrorKind::PermissionDenied => 403,
                         _ => 500,
                     };
-                    send_json(req, status, serde_json::json!({ "error": e.to_string() }).to_string());
+                    HttpResponse::json(status, serde_json::json!({ "error": e.to_string() }).to_string())
                 }
             }
         }
-        _ => send_text(req, 404, "text/plain; charset=utf-8", "Not Found".into()),
+        _ => HttpResponse::text(404, "text/plain; charset=utf-8", "Not Found".into()),
     }
+}
+
+fn handle_connection(mut stream: TcpStream, source: &Mutex<SourceManager>, dev_ui: Option<&Path>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let resp = match read_http_request(&mut stream) {
+        Ok(Some(req)) => handle_request(req, source, dev_ui),
+        Ok(None) => return,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            HttpResponse::json(413, serde_json::json!({ "error": e.to_string() }).to_string())
+        }
+        Err(e) => HttpResponse::json(400, serde_json::json!({ "error": e.to_string() }).to_string()),
+    };
+    let _ = write_http_response(&mut stream, resp);
 }
 
 fn main() {
@@ -712,7 +825,7 @@ fn main() {
     }
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
-    let server = Server::http(&addr).unwrap_or_else(|e| die(&format!("failed to bind {addr}: {e}")));
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| die(&format!("failed to bind {addr}: {e}")));
 
     eprintln!(
         "tinytrack-server listening on http://{addr} (mode={}, dir={}, encrypted={}{})",
@@ -725,8 +838,12 @@ fn main() {
             .unwrap_or_default()
     );
 
-    for req in server.incoming_requests() {
-        handle_request(req, &mut source, cfg.dev_ui.as_deref());
+    let source = Arc::new(Mutex::new(source));
+    let dev_ui = Arc::new(cfg.dev_ui);
+    for stream in listener.incoming().flatten() {
+        let source = Arc::clone(&source);
+        let dev_ui = Arc::clone(&dev_ui);
+        thread::spawn(move || handle_connection(stream, &source, dev_ui.as_deref()));
     }
 }
 
@@ -773,5 +890,15 @@ mod tests {
         assert!(parse_ssh_spec("alice@gpu-01", "").is_err());
         assert!(parse_ssh_spec("ssh -i 'unterminated", "/runs").is_err());
         assert!(parse_ssh_spec("ssh -J bastion alice@gpu-01 extra_cmd", "/runs").is_err());
+    }
+
+    #[test]
+    fn parse_http_post_request() {
+        let raw = b"POST /api/source HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{\"dir\":\"/tmp/runs\"}!";
+        let mut cursor = io::Cursor::new(&raw[..]);
+        let req = read_http_request(&mut cursor).unwrap().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "/api/source");
+        assert_eq!(req.body, "{\"dir\":\"/tmp/runs\"}!");
     }
 }

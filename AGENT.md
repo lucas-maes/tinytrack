@@ -8,9 +8,9 @@ It follows the **tinygrad philosophy**: radically minimalist, flat, fast, reliab
 
 ## 1. Non-Negotiable Principles
 
-1. **Minimalism first.** Every file, dependency, and abstraction must earn its keep. Target **< 2,000 LOC total** across Rust, Python, and UI.
+1. **Minimalism first.** Every file, dependency, and abstraction must earn its keep. Target **< 2,000 LOC total** across Rust, Python, and UI, with only **4 core Rust crates** (`blake3`, `chacha20poly1305`, `serde`, `serde_json`).
 2. **Flat over nested.** One Cargo crate (`lib` + `server` binary + optional `python` and `gpu` features). No multi-crate workspace sprawl, no trait hierarchies, no enterprise patterns.
-3. **Zero async/tokio bloat.** Use plain `std::thread`, `crossbeam-channel`, and a synchronous HTTP server (`tiny_http`). Fast compile times (~seconds), zero async runtime complexity.
+3. **Zero async/tokio bloat.** Use plain `std::thread`, `std::sync::mpsc`, `chacha20poly1305::aead::OsRng`, and a synchronous `std::net::TcpListener` HTTP/1.1 server. Fast compile times (~seconds), zero async runtime complexity.
 4. **Zero JS build step.** The web UI is a single hackable `ui/index.html` embedded into the server binary via `include_str!` (with `--dev-ui` to edit live without recompiling). No `node_modules`, no React/Vite/Webpack.
 5. **Works everywhere.** Must run identically on a laptop, single workstation, `torchrun`, OpenMPI, Ray, or SLURM. Never assume SLURM or NVIDIA GPUs are present.
 
