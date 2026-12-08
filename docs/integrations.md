@@ -1,0 +1,100 @@
+# Framework Integrations & Large-Scale Patterns
+
+`tinytrack` integrates cleanly with RL/post-training frameworks and large-scale pretraining loops with zero required third-party dependencies.
+
+Nested dictionaries passed to `run.log()` are flattened automatically (`{"actor": {"kl": 0.02}}` → `"actor/kl": 0.02`), and 0-D PyTorch/NumPy scalars are converted via `.item()`.
+
+---
+
+## TRL / HuggingFace `Trainer`
+
+Use `TinyTrackCallback` with `Trainer`, `SFTTrainer`, `DPOTrainer`, `GRPOTrainer`, or `PPOTrainer`:
+
+```python
+from trl import GRPOTrainer, GRPOConfig
+from tinytrack.integrations import TinyTrackCallback
+
+trainer = GRPOTrainer(
+    model=model,
+    args=GRPOConfig(output_dir="./out", report_to=[]),
+    train_dataset=dataset,
+    callbacks=[
+        TinyTrackCallback(
+            project="grpo-math",
+            id="grpo-7b-v1",
+            config={"beta": 0.04, "group_size": 8},
+        )
+    ],
+)
+trainer.train()
+```
+
+`TinyTrackCallback` hooks `on_train_begin`, `on_log`, and `on_train_end`, automatically handles distributed ranks (`mode="rank0"` by default), and flushes cleanly on exit.
+
+---
+
+## `verl` / Ray RL Loops
+
+Use `VerlLogger` for multi-worker Ray / `verl` post-training loops, and `run.log_text()` to archive sampled prompts, completions, and reasoning traces as encrypted UTF-8 blobs:
+
+```python
+import tinytrack
+from tinytrack.integrations import VerlLogger
+
+logger = VerlLogger(
+    project="verl-ppo",
+    id="ppo-run-12",
+    worker_id="trainer",          # Distinct shard per Ray actor (no lock contention)
+    config={"kl_coef": 0.02, "clip_ratio": 0.2},
+)
+
+for step in range(num_steps):
+    # Nested dicts flatten automatically (e.g. "actor/kl", "critic/loss", "reward/mean")
+    logger.log({"actor": {"kl": kl, "pg_loss": pg}, "reward": {"mean": r_mean}}, step=step)
+
+    if step % 100 == 0:
+        logger.run.log_text("samples/rollout", f"Prompt: {p}\nResponse: {resp}", step=step)
+
+logger.finish()
+```
+
+---
+
+## Custom PyTorch Loop
+
+```python
+import tinytrack
+
+with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 64}) as run:
+    for step, batch in enumerate(loader):
+        loss = train_step(batch)
+        run.log({"train/loss": loss, "train/lr": scheduler.get_last_lr()[0]}, step=step)
+    run.summary({"best_val_loss": best_val})
+```
+
+---
+
+## 1,000+ GPU Pretraining Patterns
+
+`tinytrack` writes one append-only file per shard (`events/<shard>_a<attempt>.bin`), making it safe on shared NFS, Lustre, and GPFS without locks:
+
+- **Default (`mode="rank0"`)** — Only global rank 0 writes scalar metrics; all other ranks receive a zero-overhead no-op `Run` object.
+  ```python
+  run = tinytrack.init(project="pretrain-70b", id="run-01", mode="rank0")
+  ```
+- **Per-node telemetry (`mode="per_node"`)** — `LOCAL_RANK == 0` on every node logs local system/GPU metrics into its own shard (`sys/<hostname>_a<attempt>.bin`) with zero cross-node contention.
+  ```python
+  run = tinytrack.init(project="pretrain-70b", id="run-01", mode="per_node")
+  ```
+- **Pipeline Parallelism (`enabled=...`)** — When the training loss lives on the **last** pipeline stage rather than global rank 0, pass an explicit `enabled` override:
+  ```python
+  is_last_pp_stage = (pp_rank == pp_world_size - 1) and (dp_rank == 0) and (tp_rank == 0)
+  run = tinytrack.init(
+      project="pretrain-70b",
+      id="run-01",
+      enabled=is_last_pp_stage,
+      worker_id="pp-last",
+  )
+  ```
+
+See [Distributed Training](distributed.md) for `torchrun`, SLURM, and OpenMPI environment variable details.

@@ -39,12 +39,32 @@ def _env_int(names: Sequence[str], default: int) -> int:
 
 
 def _to_float(value: Any) -> float:
+    if isinstance(value, bool):
+        return float(int(value))
     if isinstance(value, (int, float)):
         return float(value)
     item = getattr(value, "item", None)
     if callable(item):
         return float(item())
     return float(value)
+
+
+def _flatten_metrics(
+    metrics: Mapping[str, Any], prefix: str = ""
+) -> list[tuple[str, float]]:
+    pairs: list[tuple[str, float]] = []
+    for k, v in metrics.items():
+        if v is None or isinstance(v, (str, bytes, bytearray)):
+            continue
+        key = f"{prefix}/{k}" if prefix else str(k)
+        if isinstance(v, Mapping):
+            pairs.extend(_flatten_metrics(v, prefix=key))
+            continue
+        try:
+            pairs.append((key, _to_float(v)))
+        except (TypeError, ValueError):
+            continue
+    return pairs
 
 
 def _sanitize_shard(worker_id: str) -> str:
@@ -86,9 +106,14 @@ class Run:
     def log(self, metrics: Mapping[str, Any], step: int) -> None:
         if self._writer is None or self._finished:
             return
-        pairs = [(str(k), _to_float(v)) for k, v in metrics.items()]
+        pairs = _flatten_metrics(metrics)
         if pairs:
             self._writer.log_scalars(int(step), pairs)
+
+    def log_text(self, name: str, text: str, step: int) -> None:
+        if self._writer is None or self._finished:
+            return
+        self._writer.log_media(int(step), str(name), "text/plain", str(text).encode("utf-8"))
 
     def log_image(
         self,

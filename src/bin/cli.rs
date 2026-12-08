@@ -1,0 +1,899 @@
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, process, thread};
+use tinytrack::crypto::MasterKey;
+use tinytrack::reader::{Point, RunInfo, Store};
+
+const PALETTE: [(u8, u8, u8); 6] = [
+    (37, 99, 235),  // #2563eb cobalt
+    (217, 95, 54),  // #d95f36 terracotta
+    (13, 148, 136), // #0d9488 teal
+    (124, 58, 237), // #7c3aed violet
+    (202, 138, 4),  // #ca8a04 ochre
+    (190, 24, 93),  // #be185d crimson
+];
+
+#[derive(Clone, Copy)]
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn new(no_color_flag: bool) -> Self {
+        let env_no_color = env::var("NO_COLOR").map(|v| !v.is_empty()).unwrap_or(false);
+        Self {
+            color: !no_color_flag && !env_no_color,
+        }
+    }
+
+    fn rgb(&self, r: u8, g: u8, b: u8, text: &str) -> String {
+        if self.color {
+            format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn dim(&self, text: &str) -> String {
+        if self.color {
+            format!("\x1b[2m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn series(&self, idx: usize, text: &str) -> String {
+        let (r, g, b) = PALETTE[idx % PALETTE.len()];
+        self.rgb(r, g, b, text)
+    }
+
+    fn status(&self, s: &str) -> String {
+        match s {
+            "running" => self.rgb(13, 148, 136, s),
+            "preempted" => self.rgb(202, 138, 4, s),
+            "crashed" => self.rgb(190, 24, 93, s),
+            _ => s.to_string(),
+        }
+    }
+}
+
+struct BrailleCanvas {
+    cols: usize,
+    rows: usize,
+    cells: Vec<u8>,
+    colors: Vec<Option<u8>>,
+}
+
+impl BrailleCanvas {
+    fn new(cols: usize, rows: usize) -> Self {
+        let cols = cols.max(4);
+        let rows = rows.max(2);
+        let n = cols * rows;
+        Self {
+            cols,
+            rows,
+            cells: vec![0; n],
+            colors: vec![None; n],
+        }
+    }
+
+    fn px_width(&self) -> usize {
+        self.cols * 2
+    }
+
+    fn px_height(&self) -> usize {
+        self.rows * 4
+    }
+
+    fn set(&mut self, x: usize, y: usize, color_idx: u8) {
+        if x >= self.px_width() || y >= self.px_height() {
+            return;
+        }
+        let cx = x / 2;
+        let cy = y / 4;
+        let dx = x % 2;
+        let dy = y % 4;
+        let bit: u8 = match (dx, dy) {
+            (0, 0) => 0x01,
+            (0, 1) => 0x02,
+            (0, 2) => 0x04,
+            (0, 3) => 0x40,
+            (1, 0) => 0x08,
+            (1, 1) => 0x10,
+            (1, 2) => 0x20,
+            (1, 3) => 0x80,
+            _ => 0,
+        };
+        let idx = cy * self.cols + cx;
+        self.cells[idx] |= bit;
+        self.colors[idx] = Some(color_idx);
+    }
+
+    fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color_idx: u8) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let (mut x, mut y) = (x0, y0);
+        loop {
+            if x >= 0 && y >= 0 {
+                self.set(x as usize, y as usize, color_idx);
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    fn render_row(&self, row: usize, style: Style) -> String {
+        let mut out = String::with_capacity(self.cols * 4);
+        for col in 0..self.cols {
+            let idx = row * self.cols + col;
+            let bits = self.cells[idx];
+            let ch = char::from_u32(0x2800 + bits as u32).unwrap_or(' ');
+            if bits == 0 {
+                out.push(' ');
+            } else if let Some(ci) = self.colors[idx] {
+                let mut buf = [0u8; 4];
+                out.push_str(&style.series(ci as usize, ch.encode_utf8(&mut buf)));
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+}
+
+fn sparkline(values: &[f64], width: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() || width == 0 {
+        return "-".to_string();
+    }
+    let samples: Vec<f64> = if finite.len() <= width {
+        finite
+    } else {
+        (0..width)
+            .map(|i| {
+                let a = i * finite.len() / width;
+                let b = ((i + 1) * finite.len() / width).max(a + 1).min(finite.len());
+                let sum: f64 = finite[a..b].iter().sum();
+                sum / (b - a) as f64
+            })
+            .collect()
+    };
+    let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    samples
+        .into_iter()
+        .map(|v| {
+            let idx = if span <= 0.0 {
+                3
+            } else {
+                (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
+            };
+            BARS[idx]
+        })
+        .collect()
+}
+
+fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "nan".to_string();
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        "0".to_string()
+    } else if !(1e-3..1e5).contains(&a) {
+        format!("{v:.2e}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else if a >= 1.0 {
+        format!("{v:.3}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
+fn fmt_age(ms: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = now.saturating_sub(ms) / 1000;
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
+fn flatten_json(val: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten_json(v, &key, out);
+            }
+        }
+        other => {
+            if !prefix.is_empty() {
+                let s = match other {
+                    Value::String(s) => s.clone(),
+                    _ => other.to_string(),
+                };
+                out.insert(prefix.to_string(), s);
+            }
+        }
+    }
+}
+
+fn default_dir() -> PathBuf {
+    env::var("TINYTRACK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./runs"))
+}
+
+fn load_store(dir: &PathBuf) -> Store {
+    let key = MasterKey::from_env_or_file(None).unwrap_or_else(|e| die(&format!("key error: {e}")));
+    let mut store = Store::new(dir.clone(), key);
+    if let Err(e) = store.refresh() {
+        die(&format!("failed to read {}: {e}", dir.display()));
+    }
+    store
+}
+
+fn resolve_run<'a>(runs: &'a [RunInfo], query: &str) -> Result<&'a RunInfo, String> {
+    if let Some(r) = runs
+        .iter()
+        .find(|r| r.run_dir == query || r.id == query || format!("{}/{}", r.project, r.id) == query)
+    {
+        return Ok(r);
+    }
+    let matches: Vec<&RunInfo> = runs
+        .iter()
+        .filter(|r| r.id.starts_with(query) || r.run_dir.starts_with(query))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!("run not found: {query}")),
+        _ => Err(format!("ambiguous run '{query}' ({} matches)", matches.len())),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else if max > 1 {
+        let mut t: String = chars[..max - 1].iter().collect();
+        t.push('…');
+        t
+    } else {
+        "…".to_string()
+    }
+}
+
+fn cmd_ls(args: &[String]) {
+    let mut dir = default_dir();
+    let mut project: Option<String> = None;
+    let mut json = false;
+    let mut no_color = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+            }
+            "--project" => {
+                i += 1;
+                project = Some(args.get(i).unwrap_or_else(|| die("--project requires a value")).clone());
+            }
+            "--json" => json = true,
+            "--no-color" => no_color = true,
+            other => die(&format!("unknown flag for ls: {other}")),
+        }
+        i += 1;
+    }
+
+    let store = load_store(&dir);
+    let mut runs = store.list_runs();
+    if let Some(ref p) = project {
+        runs.retain(|r| &r.project == p);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&runs).unwrap());
+        return;
+    }
+    let style = Style::new(no_color);
+    if runs.is_empty() {
+        println!("No runs found in {}", dir.display());
+        return;
+    }
+
+    println!(
+        "{:<14} {:<20} {:<10} {:>3} {:>7} {:<24} {:>8}",
+        style.dim("PROJECT"),
+        style.dim("ID"),
+        style.dim("STATUS"),
+        style.dim("ATT"),
+        style.dim("METRICS"),
+        style.dim("SUMMARY"),
+        style.dim("UPDATED"),
+    );
+    println!("{}", style.dim(&"─".repeat(92)));
+    for r in &runs {
+        let mut flat_sum = BTreeMap::new();
+        flatten_json(&r.summary, "", &mut flat_sum);
+        let sum_str = flat_sum
+            .iter()
+            .take(2)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let status_padded = format!("{:<10}", r.status);
+        println!(
+            "{:<14} {:<20} {} {:>3} {:>7} {:<24} {:>8}",
+            truncate(&r.project, 14),
+            truncate(&r.id, 20),
+            style.status(&status_padded),
+            r.attempts,
+            r.metrics.len(),
+            truncate(&sum_str, 24),
+            fmt_age(r.updated_ms),
+        );
+    }
+}
+
+fn cmd_show(args: &[String]) {
+    let mut dir = default_dir();
+    let mut json = false;
+    let mut no_color = false;
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+            }
+            "--json" => json = true,
+            "--no-color" => no_color = true,
+            s if !s.starts_with('-') && target.is_none() => target = Some(s.to_string()),
+            other => die(&format!("unknown arg for show: {other}")),
+        }
+        i += 1;
+    }
+    let query = target.unwrap_or_else(|| die("usage: tinytrack show <run_id_or_dir> [--dir PATH] [--json]"));
+    let store = load_store(&dir);
+    let runs = store.list_runs();
+    let run = resolve_run(&runs, &query).unwrap_or_else(|e| die(&e));
+
+    let mut metric_rows = Vec::new();
+    for m in &run.metrics {
+        let map = store.query_series(std::slice::from_ref(&run.run_dir), m, 256, 0.0, false);
+        let pts = map.get(&run.run_dir).map(Vec::as_slice).unwrap_or(&[]);
+        let vals: Vec<f64> = pts.iter().map(|p| p.value).filter(|v| v.is_finite()).collect();
+        let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let last = vals.last().copied().unwrap_or(f64::NAN);
+        let spark = sparkline(&vals, 16);
+        metric_rows.push((m.clone(), min, last, max, spark, pts.len()));
+    }
+
+    if json {
+        let stats: Vec<Value> = metric_rows
+            .iter()
+            .map(|(m, min, last, max, spark, n)| {
+                serde_json::json!({
+                    "metric": m, "min": min, "last": last, "max": max, "points": n, "sparkline": spark
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "run": run, "metric_stats": stats })).unwrap()
+        );
+        return;
+    }
+
+    let style = Style::new(no_color);
+    let title = format!(" {}/{} ", run.project, run.id);
+    let bar = "─".repeat(64usize.saturating_sub(title.chars().count()));
+    println!("{}{}{}", style.dim("┌─"), title, style.dim(&format!("{bar}┐")));
+    println!(
+        "{} status={}  attempts={}  updated={}  dir={}",
+        style.dim("│"),
+        style.status(&run.status),
+        run.attempts,
+        fmt_age(run.updated_ms),
+        style.dim(&run.run_dir)
+    );
+    println!("{}", style.dim(&format!("└{}┘", "─".repeat(65))));
+
+    let mut cfg = BTreeMap::new();
+    flatten_json(&run.config, "", &mut cfg);
+    if !cfg.is_empty() {
+        println!("\n{}", style.dim("CONFIG"));
+        for (k, v) in &cfg {
+            println!("  {:<24} {}", k, v);
+        }
+    }
+
+    if !metric_rows.is_empty() {
+        println!(
+            "\n{:<24} {:>10} {:>10} {:>10}  {}",
+            style.dim("METRIC"),
+            style.dim("MIN"),
+            style.dim("LAST"),
+            style.dim("MAX"),
+            style.dim("TREND"),
+        );
+        println!("{}", style.dim(&"─".repeat(76)));
+        for (idx, (m, min, last, max, spark, _)) in metric_rows.iter().enumerate() {
+            println!(
+                "{:<24} {:>10} {:>10} {:>10}  {}",
+                truncate(m, 24),
+                fmt_num(*min),
+                fmt_num(*last),
+                fmt_num(*max),
+                style.series(idx, spark),
+            );
+        }
+    }
+}
+
+fn render_plot(
+    store: &Store,
+    metric: &str,
+    run_filters: &[String],
+    ema: f64,
+    width: usize,
+    height: usize,
+    show_preempted: bool,
+    style: Style,
+) {
+    let all_runs = store.list_runs();
+    let selected: Vec<&RunInfo> = if run_filters.is_empty() {
+        all_runs
+            .iter()
+            .filter(|r| r.metrics.iter().any(|m| m == metric))
+            .take(6)
+            .collect()
+    } else {
+        run_filters
+            .iter()
+            .map(|q| resolve_run(&all_runs, q).unwrap_or_else(|e| die(&e)))
+            .collect()
+    };
+
+    if selected.is_empty() {
+        println!("No runs contain metric '{metric}'.");
+        return;
+    }
+
+    let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
+    let series_map = store.query_series(&run_dirs, metric, width * 2, ema, show_preempted);
+
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+
+    for r in &selected {
+        if let Some(pts) = series_map.get(&r.run_dir) {
+            for p in pts {
+                if p.value.is_finite() {
+                    x_min = x_min.min(p.step as f64);
+                    x_max = x_max.max(p.step as f64);
+                    y_min = y_min.min(p.value);
+                    y_max = y_max.max(p.value);
+                }
+            }
+        }
+    }
+    if !x_min.is_finite() || !y_min.is_finite() {
+        println!("No finite points for '{metric}'.");
+        return;
+    }
+    if (x_max - x_min).abs() < 1e-12 {
+        x_max = x_min + 1.0;
+    }
+    if (y_max - y_min).abs() < 1e-12 {
+        let pad = (y_min.abs() * 0.1).max(1.0);
+        y_min -= pad;
+        y_max += pad;
+    }
+
+    let mut canvas = BrailleCanvas::new(width, height);
+    let pw = (canvas.px_width() - 1) as f64;
+    let ph = (canvas.px_height() - 1) as f64;
+
+    let mut legend = Vec::new();
+    for (idx, r) in selected.iter().enumerate() {
+        let pts: Vec<&Point> = series_map
+            .get(&r.run_dir)
+            .map(|v| v.iter().filter(|p| p.value.is_finite()).collect())
+            .unwrap_or_default();
+        let mut prev: Option<(isize, isize)> = None;
+        for p in &pts {
+            let x = (((p.step as f64 - x_min) / (x_max - x_min)) * pw).round() as isize;
+            let y = (ph - ((p.value - y_min) / (y_max - y_min)) * ph).round() as isize;
+            if let Some((px, py)) = prev {
+                canvas.draw_line(px, py, x, y, idx as u8);
+            } else if x >= 0 && y >= 0 {
+                canvas.set(x as usize, y as usize, idx as u8);
+            }
+            prev = Some((x, y));
+        }
+        let last_str = pts.last().map(|p| fmt_num(p.value)).unwrap_or_else(|| "-".into());
+        legend.push((idx, r.id.clone(), last_str));
+    }
+
+    println!(
+        "{}  {}",
+        metric,
+        style.dim(&format!(
+            "ema={ema:.2}  runs={}{}",
+            selected.len(),
+            if show_preempted { "  +preempted" } else { "" }
+        ))
+    );
+    let mid_row = height / 2;
+    let y_mid = (y_min + y_max) * 0.5;
+    for row in 0..height {
+        let label = if row == 0 {
+            fmt_num(y_max)
+        } else if row == mid_row {
+            fmt_num(y_mid)
+        } else if row + 1 == height {
+            fmt_num(y_min)
+        } else {
+            String::new()
+        };
+        println!(
+            "{:>10} {}{}",
+            style.dim(&label),
+            style.dim("│"),
+            canvas.render_row(row, style)
+        );
+    }
+    println!("{:>10} {}{}", "", style.dim("└"), style.dim(&"─".repeat(width)));
+    let x_left = format!("{}", x_min as u64);
+    let x_right = format!("{}", x_max as u64);
+    let pad = width.saturating_sub(x_left.len() + x_right.len());
+    println!("{:>12}{}{}{}", "", style.dim(&x_left), " ".repeat(pad), style.dim(&x_right));
+
+    let legend_line = legend
+        .iter()
+        .map(|(idx, id, last)| format!("{} {} {}", style.series(*idx, "●"), id, style.dim(&format!("({last})"))))
+        .collect::<Vec<_>>()
+        .join("   ");
+    println!("{legend_line}");
+}
+
+fn cmd_plot(args: &[String]) {
+    let mut dir = default_dir();
+    let mut metric: Option<String> = None;
+    let mut run_filters: Vec<String> = Vec::new();
+    let mut ema: f64 = 0.0;
+    let mut width: usize = 72;
+    let mut height: usize = 18;
+    let mut show_preempted = false;
+    let mut watch: Option<f64> = None;
+    let mut no_color = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+            }
+            "--runs" => {
+                i += 1;
+                let v = args.get(i).unwrap_or_else(|| die("--runs requires a comma list"));
+                run_filters = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            "--ema" => {
+                i += 1;
+                ema = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --ema"));
+            }
+            "--width" => {
+                i += 1;
+                width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --width"));
+            }
+            "--height" => {
+                i += 1;
+                height = args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --height"));
+            }
+            "--watch" => {
+                i += 1;
+                watch = Some(args.get(i).and_then(|v| v.parse().ok()).unwrap_or_else(|| die("invalid --watch")));
+            }
+            "--show-preempted" => show_preempted = true,
+            "--no-color" => no_color = true,
+            s if !s.starts_with('-') && metric.is_none() => metric = Some(s.to_string()),
+            other => die(&format!("unknown arg for plot: {other}")),
+        }
+        i += 1;
+    }
+
+    let metric = metric.unwrap_or_else(|| die("usage: tinytrack plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--watch SECS]"));
+    let style = Style::new(no_color);
+    let mut store = load_store(&dir);
+
+    match watch {
+        Some(secs) if secs > 0.0 => loop {
+            print!("\x1b[2J\x1b[H");
+            let _ = store.refresh();
+            render_plot(&store, &metric, &run_filters, ema, width, height, show_preempted, style);
+            thread::sleep(Duration::from_secs_f64(secs));
+        },
+        _ => render_plot(&store, &metric, &run_filters, ema, width, height, show_preempted, style),
+    }
+}
+
+fn cmd_diff(args: &[String]) {
+    let mut dir = default_dir();
+    let mut show_all = false;
+    let mut json = false;
+    let mut no_color = false;
+    let mut targets: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+            }
+            "--all" => show_all = true,
+            "--json" => json = true,
+            "--no-color" => no_color = true,
+            s if !s.starts_with('-') => targets.push(s.to_string()),
+            other => die(&format!("unknown arg for diff: {other}")),
+        }
+        i += 1;
+    }
+    if targets.len() < 2 {
+        die("usage: tinytrack diff <run1> <run2> [...] [--dir PATH] [--all] [--json]");
+    }
+    let store = load_store(&dir);
+    let all_runs = store.list_runs();
+    let runs: Vec<&RunInfo> = targets
+        .iter()
+        .map(|q| resolve_run(&all_runs, q).unwrap_or_else(|e| die(&e)))
+        .collect();
+
+    let mut flat_cfgs: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut cfg_keys = BTreeSet::new();
+    let mut metric_keys = BTreeSet::new();
+    for r in &runs {
+        let mut m = BTreeMap::new();
+        flatten_json(&r.config, "", &mut m);
+        for k in m.keys() {
+            cfg_keys.insert(k.clone());
+        }
+        flat_cfgs.push(m);
+        for mk in &r.metrics {
+            metric_keys.insert(mk.clone());
+        }
+    }
+
+    let mut cfg_rows: Vec<(String, Vec<String>)> = Vec::new();
+    for k in cfg_keys {
+        let vals: Vec<String> = flat_cfgs
+            .iter()
+            .map(|m| m.get(&k).cloned().unwrap_or_else(|| "-".to_string()))
+            .collect();
+        let differs = vals.iter().any(|v| v != &vals[0]);
+        if show_all || differs {
+            cfg_rows.push((k, vals));
+        }
+    }
+
+    let run_dirs: Vec<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
+    let mut metric_rows: Vec<(String, Vec<String>)> = Vec::new();
+    for mk in metric_keys {
+        let map = store.query_series(&run_dirs, &mk, 0, 0.0, false);
+        let vals: Vec<String> = run_dirs
+            .iter()
+            .map(|rd| {
+                map.get(rd)
+                    .and_then(|pts| pts.last())
+                    .map(|p| fmt_num(p.value))
+                    .unwrap_or_else(|| "-".to_string())
+            })
+            .collect();
+        metric_rows.push((mk, vals));
+    }
+
+    if json {
+        let out = serde_json::json!({
+            "runs": runs.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            "config": cfg_rows.iter().map(|(k, v)| (k, v)).collect::<BTreeMap<_, _>>(),
+            "metrics": metric_rows.iter().map(|(k, v)| (k, v)).collect::<BTreeMap<_, _>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
+    }
+
+    let style = Style::new(no_color);
+    let col_w = 16;
+    print!("{:<24}", style.dim("KEY"));
+    for (idx, r) in runs.iter().enumerate() {
+        print!(" {:<col_w$}", style.series(idx, &truncate(&r.id, col_w)));
+    }
+    println!("\n{}", style.dim(&"─".repeat(24 + runs.len() * (col_w + 1))));
+
+    if cfg_rows.is_empty() {
+        println!("{}", style.dim("(all config keys identical; pass --all to view)"));
+    } else {
+        for (k, vals) in &cfg_rows {
+            print!("{:<24}", truncate(k, 24));
+            for v in vals {
+                print!(" {:<col_w$}", truncate(v, col_w));
+            }
+            println!();
+        }
+    }
+
+    if !metric_rows.is_empty() {
+        println!("\n{}", style.dim("LATEST METRICS"));
+        println!("{}", style.dim(&"─".repeat(24 + runs.len() * (col_w + 1))));
+        for (k, vals) in &metric_rows {
+            print!("{:<24}", truncate(k, 24));
+            for v in vals {
+                print!(" {:<col_w$}", truncate(v, col_w));
+            }
+            println!();
+        }
+    }
+}
+
+fn cmd_export(args: &[String]) {
+    let mut dir = default_dir();
+    let mut format = "tsv".to_string();
+    let mut show_preempted = false;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).unwrap_or_else(|| die("--dir requires a path")));
+            }
+            "--format" => {
+                i += 1;
+                format = args.get(i).unwrap_or_else(|| die("--format requires tsv|jsonl")).clone();
+            }
+            "--show-preempted" => show_preempted = true,
+            s if !s.starts_with('-') => pos.push(s.to_string()),
+            other => die(&format!("unknown arg for export: {other}")),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        die("usage: tinytrack export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]");
+    }
+    let store = load_store(&dir);
+    let runs = store.list_runs();
+    let run = resolve_run(&runs, &pos[0]).unwrap_or_else(|e| die(&e));
+    let map = store.query_series(std::slice::from_ref(&run.run_dir), &pos[1], 0, 0.0, show_preempted);
+    let pts = map.get(&run.run_dir).map(Vec::as_slice).unwrap_or(&[]);
+
+    match format.as_str() {
+        "tsv" => {
+            println!("step\twall_ms\tvalue");
+            for p in pts {
+                println!("{}\t{}\t{}", p.step, p.wall_ms, p.value);
+            }
+        }
+        "jsonl" => {
+            for p in pts {
+                println!("{}", serde_json::to_string(p).unwrap());
+            }
+        }
+        other => die(&format!("unsupported format '{other}' (expected tsv or jsonl)")),
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "Usage: tinytrack <command> [options]\n\
+         \n\
+         Commands:\n\
+           ls [--dir PATH] [--project P] [--json]\n\
+           show <run> [--dir PATH] [--json]\n\
+           plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
+           diff <run1> <run2> [...] [--dir PATH] [--all] [--json]\n\
+           export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]\n\
+         \n\
+         Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
+    );
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    process::exit(1);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        usage();
+        process::exit(0);
+    };
+    let rest = &args[1..];
+    match cmd {
+        "ls" => cmd_ls(rest),
+        "show" => cmd_show(rest),
+        "plot" => cmd_plot(rest),
+        "diff" => cmd_diff(rest),
+        "export" => cmd_export(rest),
+        "-h" | "--help" | "help" => usage(),
+        other => {
+            eprintln!("error: unknown command '{other}'");
+            usage();
+            process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn braille_dots_and_line() {
+        let mut c = BrailleCanvas::new(4, 2);
+        c.set(0, 0, 0);
+        assert_eq!(c.cells[0], 0x01);
+        c.set(1, 3, 0);
+        assert_eq!(c.cells[0], 0x81);
+        c.draw_line(2, 0, 7, 7, 1);
+        assert_ne!(c.cells[1], 0);
+        assert_ne!(c.cells[7], 0);
+        let row0 = c.render_row(0, Style { color: false });
+        assert_eq!(row0.chars().count(), 4);
+        assert_eq!(row0.chars().next().unwrap(), '\u{2881}');
+    }
+
+    #[test]
+    fn sparkline_basic() {
+        let asc: Vec<f64> = (0..8).map(|i| i as f64).collect();
+        assert_eq!(sparkline(&asc, 8), "▁▂▃▄▅▆▇█");
+        assert_eq!(sparkline(&[5.0, 5.0, 5.0], 3), "▄▄▄");
+        let many: Vec<f64> = (0..100).map(|i| i as f64).collect();
+        assert_eq!(sparkline(&many, 16).chars().count(), 16);
+        assert_eq!(sparkline(&[], 16), "-");
+    }
+}

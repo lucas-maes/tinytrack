@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 name = "tinytrack-server"
 path = "src/bin/server.rs"
 
+[[bin]]
+name = "tinytrack"
+path = "src/bin/cli.rs"
+
 [features]
 default = []
 python = ["dep:pyo3"]

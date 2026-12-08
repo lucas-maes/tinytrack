@@ -35,6 +35,14 @@ cargo run --release --bin tinytrack-server -- --ssh user@cluster --dir /shared/r
 cargo run --release --bin tinytrack-server -- --ssh "ssh -J bastion user@cluster" --dir /shared/runs --sync-secs 3
 ```
 
+Or inspect runs directly in the terminal (sparklines + live Braille plots):
+
+```bash
+cargo run --release --bin tinytrack -- ls --dir ./runs
+cargo run --release --bin tinytrack -- plot train/loss --ema 0.85 --watch 2
+cargo run --release --bin tinytrack -- diff exp-42 exp-43
+```
+
 Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer and viewer):
 
 ```bash
@@ -54,6 +62,8 @@ export TINYTRACK_KEY_FILE=~/.tinytrack.key
 ### Docs
 
 - [API Reference](docs/api.md) — Python SDK, environment variables, and HTTP server API
+- [Terminal CLI](docs/cli.md) — `ls`, `show` sparklines, live Braille `plot --watch`, `diff`, and `export`
+- [Integrations](docs/integrations.md) — TRL / HuggingFace `Trainer`, `verl` / Ray RL, and 1,000+ GPU pretraining
 - [Architecture](docs/architecture.md) — Threading model, stitching, LTTB downsampling, and UI
 - [Storage Format](docs/storage-format.md) — Binary framing, XChaCha20-Poly1305 crypto, and crash recovery
 - [Distributed Training](docs/distributed.md) — `torchrun`, SLURM, OpenMPI, and multi-rank modes
