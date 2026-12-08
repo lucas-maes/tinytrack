@@ -6,80 +6,98 @@
 <title>tinytrack</title>
 <style>
   :root {
-    --bg: #fafafa; --surface: #fff; --ink: #111827; --ink-2: #52525b; --ink-3: #a1a1aa;
-    --line: #e4e4e7; --line-soft: #f4f4f5; --accent: #18181b; --accent-soft: #f4f4f5;
-    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    --bg: #ffffff; --surface: #ffffff; --ink: #111827; --ink-2: #52525b; --ink-3: #a1a1aa;
+    --line: #e4e4e7; --line-soft: #e4e4e7; --accent: #18181b; --accent-soft: #ffffff;
+    --sans: 'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif;
+    --mono: 'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.45 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
   .app { display: grid; grid-template-columns: 270px 1fr; height: 100vh; overflow: hidden; }
   aside { background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
   .brand { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--line); }
   .brand-title { font-weight: 600; font-size: 14px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 7px; }
   .brand-dot { width: 8px; height: 8px; border-radius: 2px; background: var(--accent); }
-  .pill { font: 11px/1 var(--mono); color: var(--ink-2); background: var(--line-soft); padding: 3px 6px; border-radius: 4px; }
+  .pill { font: 11px/1 var(--mono); color: var(--ink-2); background: #fff; border: 1px solid var(--line); padding: 3px 6px; border-radius: 4px; }
   .filters { padding: 10px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
-  .filters input, .filters select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); font: 12px var(--sans); outline: none; }
+  .filters input, .filters select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--ink); font: 12px var(--sans); outline: none; }
   .filters input:focus, .filters select:focus { border-color: var(--accent); background: var(--surface); }
   .sel-bar { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-3); padding-top: 2px; }
   .link-btn { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
   .link-btn:hover { text-decoration: underline; }
   .run-list { overflow-y: auto; flex: 1; padding: 6px; }
-  .run-item { display: grid; grid-template-columns: 14px 10px 1fr; align-items: start; gap: 7px; padding: 7px 8px; border-radius: 6px; cursor: pointer; }
-  .run-item:hover { background: var(--bg); }
+  .run-item { display: grid; grid-template-columns: 14px 10px 1fr; align-items: start; gap: 7px; padding: 7px 8px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; }
+  .run-item:hover { background: #fff; border-color: var(--line); }
   .run-item input { margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
-  .swatch { width: 8px; height: 8px; border-radius: 50%; margin-top: 4px; flex-shrink: 0; display: inline-block; }
+  .swatch { width: 8px; height: 8px; border-radius: 3px; margin-top: 4px; flex-shrink: 0; display: inline-block; }
   .run-meta { min-width: 0; }
   .run-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .run-id { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .run-sub { display: flex; gap: 6px; margin-top: 2px; font: 11px var(--mono); color: var(--ink-3); flex-wrap: wrap; }
-  .badge { font: 10px/1 var(--mono); padding: 2px 5px; border-radius: 3px; border: 1px solid var(--line); color: var(--ink-2); background: var(--line-soft); }
-  .b-running { color: var(--ink); background: var(--surface); border-color: var(--ink); }
-  .b-finished { color: var(--ink-2); background: var(--line-soft); border-color: var(--line); }
-  .b-preempted { color: var(--ink-2); background: var(--surface); border-style: dashed; border-color: #a1a1aa; }
-  .b-crashed { color: #52525b; background: var(--line-soft); border-color: #a1a1aa; text-decoration: line-through; }
+  .badge { font: 10px/1 var(--mono); padding: 2px 5px; border-radius: 3px; border: 1px solid var(--line); color: var(--ink-2); background: #fff; }
+  .b-running { color: var(--ink); background: #fff; border-color: var(--ink); }
+  .b-finished { color: var(--ink-2); background: #fff; border-color: var(--line); }
+  .b-preempted { color: var(--ink-2); background: #fff; border-style: dashed; border-color: #a1a1aa; }
+  .b-crashed { color: #52525b; background: #fff; border-color: #a1a1aa; text-decoration: line-through; }
   main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 9px 18px; background: var(--surface); border-bottom: 1px solid var(--line); }
   .ctrl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
   .ctrl input[type=range] { width: 92px; accent-color: var(--accent); cursor: pointer; }
   .ctrl input[type=checkbox] { accent-color: var(--accent); cursor: pointer; margin: 0; }
   .mono { font-family: var(--mono); }
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
   .seg button { border: none; background: var(--surface); color: var(--ink-2); padding: 3px 8px; font: 11px var(--sans); cursor: pointer; }
   .seg button.active { background: var(--accent); color: #fff; }
   .spacer { flex: 1; }
-  .btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink); padding: 4px 9px; border-radius: 5px; font: 12px var(--sans); cursor: pointer; }
-  .btn:hover { border-color: #d1d5db; background: var(--bg); }
-  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+  .btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink); padding: 4px 9px; border-radius: 4px; font: 12px var(--sans); cursor: pointer; }
+  .btn:hover { border-color: var(--ink); background: #fff; }
+  .live-dot { width: 6px; height: 6px; border-radius: 3px; background: var(--ink-3); }
   .live-dot.on { background: var(--ink); box-shadow: 0 0 0 2px rgba(24,24,27,.14); }
   .content { flex: 1; overflow-y: auto; padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 22px; }
   .sec-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 7px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
   .sec-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-2); display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
   th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
   th { font: 500 11px var(--sans); color: var(--ink-2); background: var(--bg); border-bottom: 1px solid var(--line); }
-  tr.diff td { background: #f4f4f5; }
-  tr.diff td:first-child { color: var(--ink); font-weight: 600; }
+  tr.diff td { background: #fff; }
+  tr.diff td:first-child { color: var(--ink); font-weight: 600; border-left: 2px solid var(--ink); }
   tr:last-child td { border-bottom: none; }
-  .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
-  .chart-card { padding: 10px 12px 8px; }
-  .chart-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
-  .chart-name { font: 500 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chart-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; align-items: start; }
+  .chart-card { padding: 10px 12px 8px; display: flex; flex-direction: column; resize: both; overflow: hidden; min-width: 280px; min-height: 220px; }
+  .chart-card.wide { grid-column: span 2; }
+  .chart-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 6px; min-height: 20px; }
+  .chart-title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .chart-name { font: 500 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; border-bottom: 1px dashed transparent; }
+  .chart-name:hover { border-bottom-color: #d4d4d8; }
+  .rename-in { font: 500 12px var(--mono); color: var(--ink); background: var(--surface); border: 1px solid var(--ink); border-radius: 3px; padding: 1px 4px; width: 100%; min-width: 80px; outline: none; }
   .chart-stat { font: 11px var(--mono); color: var(--ink-3); flex-shrink: 0; }
-  .chart-box { width: 100%; height: 196px; }
+  .chart-actions { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; opacity: 0; transition: opacity .12s; }
+  .chart-card:hover .chart-actions, .chart-card:focus-within .chart-actions { opacity: 1; }
+  .act-btn { border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font: 10px/1 var(--mono); padding: 2px 5px; border-radius: 3px; cursor: pointer; }
+  .act-btn:hover { color: var(--ink); border-color: var(--ink); background: #fff; }
+  .chart-box { flex: 1; width: 100%; min-height: 172px; }
   .chart-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
-  .tooltip { position: fixed; pointer-events: none; z-index: 50; display: none; min-width: 150px; background: rgba(17,24,39,.94); color: #f9fafb; border-radius: 6px; padding: 7px 9px; font: 11px/1.45 var(--mono); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
-  .tt-head { color: #9ca3af; border-bottom: 1px solid rgba(255,255,255,.12); padding-bottom: 3px; margin-bottom: 4px; }
+  .custom-bar { display: none; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 18px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .custom-bar.open { display: flex; }
+  .custom-bar select, .custom-bar input { padding: 4px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink); font: 11.5px var(--mono); outline: none; max-width: 200px; }
+  .custom-bar select:focus, .custom-bar input:focus { border-color: var(--ink); }
+  .fs-backdrop { display: none; position: fixed; inset: 0; z-index: 60; background: rgba(255,255,255,.92); padding: 24px; align-items: center; justify-content: center; }
+  .fs-backdrop.open { display: flex; }
+  .fs-modal { width: 100%; height: 100%; max-width: 1280px; max-height: 820px; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 12px 36px rgba(0,0,0,.08); }
+  .fs-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .fs-box { flex: 1; min-height: 0; width: 100%; }
+  .fs-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  .tooltip { position: fixed; pointer-events: none; z-index: 50; display: none; min-width: 150px; background: #fff; color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 7px 9px; font: 11px/1.45 var(--mono); box-shadow: 0 6px 20px rgba(0,0,0,.08); }
+  .tt-head { color: var(--ink-2); border-bottom: 1px solid var(--line); padding-bottom: 3px; margin-bottom: 4px; }
   .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .tt-lbl { display: inline-flex; align-items: center; gap: 5px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .media-group { padding: 12px; margin-bottom: 12px; }
   .media-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
   .media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
-  .media-tile { border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--bg); }
-  .media-tile img { width: 100%; height: 150px; object-fit: contain; display: block; background: #111827; cursor: zoom-in; }
+  .media-tile { border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: #fff; }
+  .media-tile img { width: 100%; height: 150px; object-fit: contain; display: block; background: #fff; cursor: zoom-in; }
   .media-cap { padding: 5px 8px; display: flex; justify-content: space-between; gap: 6px; font: 11px var(--mono); color: var(--ink-2); background: var(--surface); border-top: 1px solid var(--line-soft); }
   .empty { margin: auto; max-width: 440px; text-align: center; padding: 36px 24px; }
   .empty h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
@@ -88,22 +106,23 @@
   .muted { color: var(--ink-3); font-size: 12px; }
   .source-wrap { border-bottom: 1px solid var(--line); background: var(--bg); }
   .source-bar { width: 100%; border: none; background: transparent; padding: 8px 12px; display: flex; flex-direction: column; gap: 3px; text-align: left; cursor: pointer; font: inherit; color: var(--ink); }
-  .source-bar:hover { background: var(--line-soft); }
+  .source-bar:hover { background: #fff; }
+  .source-bar:hover .src-target { text-decoration: underline; }
   .src-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .src-mode { font: 600 9.5px/1 var(--mono); padding: 2px 5px; border-radius: 3px; letter-spacing: 0.04em; background: var(--surface); color: var(--ink-2); border: 1px solid var(--line); flex-shrink: 0; }
   .src-mode.ssh { background: var(--ink); color: #fff; border-color: var(--ink); }
   .src-target { font: 11px var(--mono); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
   .src-sub { display: flex; align-items: center; gap: 5px; font: 10.5px var(--mono); color: var(--ink-3); }
-  .src-dot { width: 6px; height: 6px; border-radius: 50%; background: #52525b; flex-shrink: 0; }
+  .src-dot { width: 6px; height: 6px; border-radius: 3px; background: #52525b; flex-shrink: 0; }
   .src-dot.syncing { background: var(--ink); box-shadow: 0 0 0 2px rgba(24,24,27,.18); }
   .src-dot.err { background: #7f1d1d; }
   .src-err-txt { color: #7f1d1d; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .src-form { display: none; padding: 0 12px 10px; flex-direction: column; gap: 6px; }
   .src-form.open { display: flex; }
-  .src-form input { width: 100%; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--ink); font: 11.5px var(--mono); outline: none; }
+  .src-form input { width: 100%; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink); font: 11.5px var(--mono); outline: none; }
   .src-form input:focus { border-color: var(--accent); }
   .src-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .btn-primary { border: 1px solid var(--accent); background: var(--accent); color: #fff; padding: 4px 10px; border-radius: 5px; font: 500 11.5px var(--sans); cursor: pointer; }
+  .btn-primary { border: 1px solid var(--accent); background: var(--accent); color: #fff; padding: 4px 10px; border-radius: 4px; font: 500 11.5px var(--sans); cursor: pointer; }
   .btn-primary:hover { background: #27272a; }
   .btn-primary:disabled { opacity: .6; cursor: default; }
   @media (max-width: 780px) { .app { grid-template-columns: 1fr; } aside { max-height: 36vh; border-right: none; border-bottom: 1px solid var(--line); } }
@@ -150,28 +169,67 @@
       <label class="ctrl"><input id="logY" type="checkbox"> Log Y</label>
       <div class="ctrl">X <span class="seg"><button id="xStep" class="active" type="button">Step</button><button id="xTime" type="button">Rel Time</button></span></div>
       <label class="ctrl"><input id="showPreempted" type="checkbox"> Show preempted tails</label>
+      <button class="btn" id="newPlotBtn" type="button">+ Plot</button>
       <span class="spacer"></span>
       <label class="ctrl"><span class="live-dot on" id="liveDot"></span><input id="liveToggle" type="checkbox" checked> Live 2s</label>
       <button class="btn" id="refreshBtn" type="button">Refresh</button>
     </div>
+    <form class="custom-bar" id="customForm">
+      <label class="ctrl">Y <select id="cpY"></select></label>
+      <label class="ctrl">X <select id="cpX"></select></label>
+      <input id="cpTitle" type="text" placeholder="Optional title">
+      <button class="btn-primary" type="submit">Add</button>
+      <button class="btn" id="cpCancel" type="button">Cancel</button>
+    </form>
     <div class="content" id="content"></div>
   </main>
+</div>
+<div class="fs-backdrop" id="fsBackdrop">
+  <div class="fs-modal">
+    <div class="fs-head">
+      <span class="chart-name" id="fsTitle"></span>
+      <span style="display:inline-flex;gap:6px;align-items:center">
+        <button class="act-btn" id="fsPng" type="button">PNG</button>
+        <button class="act-btn" id="fsTsv" type="button">TSV</button>
+        <button class="act-btn" id="fsClose" type="button" title="Close (Esc)">×</button>
+      </span>
+    </div>
+    <div class="fs-box" id="fsBox"><canvas id="fsCanvas"></canvas></div>
+  </div>
 </div>
 <div class="tooltip" id="tooltip"></div>
 
 <script>
 (() => {
-  const PALETTE = ["#18181b","#475569","#78716c","#3b5978","#64748b","#57534e","#4b5563","#71717a","#334155","#52525b"];
+  const PALETTE = ["#2563eb","#d95f36","#0d9488","#7c3aed","#ca8a04","#be185d","#0369a1","#4d7c0f","#c2410c","#4f46e5"];
+  const loadLS = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } };
+  const saveLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
   const S = {
     runs: [], deselected: new Set(), search: "", project: "",
     ema: 0, logY: false, xMode: "step", showPreempted: false, live: true,
     diffOnly: false, collapsed: new Set(), mediaStepIdx: {}, mediaIndex: new Map(),
     series: new Map(), colorMap: new Map(), reqSeq: 0, charts: new Map(),
     source: null, srcOpen: false,
+    customPanes: loadLS("tinytrack.customPanes", []),
+    titles: loadLS("tinytrack.titles", {}),
+    widePanes: new Set(), fsPaneId: null, fsHoverX: null, fsMeta: null,
   };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
   const runColor = (d) => (S.colorMap.has(d) || S.colorMap.set(d, PALETTE[S.colorMap.size % PALETTE.length]), S.colorMap.get(d));
+  const allMetrics = () => [...new Set(S.runs.flatMap((r) => r.metrics || []))].sort();
+  const paneXMode = (spec) => spec.xMetric || (S.xMode === "step" ? "step" : "rel_time");
+  const defaultTitle = (spec) => spec.title || (spec.xMetric && spec.xMetric !== "step" && spec.xMetric !== "rel_time" ? `${spec.yMetric} vs ${spec.xMetric}` : spec.yMetric);
+  const paneTitle = (spec) => S.titles[spec.id] || defaultTitle(spec);
+  const slugify = (s) => String(s).replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_|_$/g, "") || "plot";
+  const ro = new ResizeObserver((entries) => {
+    for (const e of entries) {
+      const id = e.target.dataset.pid;
+      if (id && S.charts.has(id)) drawChart(id);
+      else if (e.target.id === "fsBox" && S.fsPaneId) drawFullscreen();
+    }
+  });
+  ro.observe($("fsBox"));
 
   function fmtNum(v) {
     if (!Number.isFinite(v)) return "—";
@@ -292,8 +350,29 @@
     return [...groups.entries()].sort((a, b) => ord(a[0]) - ord(b[0]) || a[0].localeCompare(b[0]));
   }
 
+  function chartCardHtml(spec) {
+    const title = paneTitle(spec), wide = S.widePanes.has(spec.id);
+    return `<div class="card chart-card${wide ? " wide" : ""}" data-card="${esc(spec.id)}">
+      <div class="chart-head">
+        <span class="chart-title-wrap">
+          <span class="chart-name" data-rename="${esc(spec.id)}" title="Click to rename">${esc(title)}</span>
+          <span class="chart-stat" data-stat="${esc(spec.id)}"></span>
+        </span>
+        <span class="chart-actions">
+          <button class="act-btn" data-act="png" data-pid="${esc(spec.id)}" type="button" title="Download PNG">PNG</button>
+          <button class="act-btn" data-act="tsv" data-pid="${esc(spec.id)}" type="button" title="Download TSV">TSV</button>
+          <button class="act-btn" data-act="wide" data-pid="${esc(spec.id)}" type="button" title="Toggle 2x width / double-click to reset size">${wide ? "1×" : "2×"}</button>
+          <button class="act-btn" data-act="fs" data-pid="${esc(spec.id)}" type="button" title="Fullscreen">⛶</button>
+          ${spec.custom ? `<button class="act-btn" data-act="del" data-pid="${esc(spec.id)}" type="button" title="Remove pane">×</button>` : ""}
+        </span>
+      </div>
+      <div class="chart-box" data-pid="${esc(spec.id)}"><canvas data-pid="${esc(spec.id)}"></canvas></div>
+    </div>`;
+  }
+
   function renderMain() {
     const el = $("content");
+    ro.disconnect(); ro.observe($("fsBox"));
     S.charts.clear();
     if (!S.runs.length) {
       el.innerHTML = `<div class="empty"><h2>No runs yet</h2><p>Start logging experiments to this directory and they will appear here automatically.</p>
@@ -305,21 +384,29 @@
       el.innerHTML = `<div class="empty"><h2>No runs selected</h2><p>Select one or more runs in the sidebar to inspect metrics and hyperparameters.</p></div>`;
       return;
     }
+    const specs = new Map();
+    let customHtml = "";
+    if (S.customPanes.length) {
+      const isCol = S.collapsed.has("g:__custom__");
+      S.customPanes.forEach((p) => specs.set(p.id, p));
+      customHtml = `<section><div class="sec-head"><div class="sec-title" data-toggle="g:__custom__">${isCol ? "▸" : "▾"} Custom <span class="pill">${S.customPanes.length}</span></div></div>
+        ${isCol ? "" : `<div class="chart-grid">${S.customPanes.map(chartCardHtml).join("")}</div>`}</section>`;
+    }
     const metricsHtml = groupMetrics(runs).map(([g, list]) => {
       const isCol = S.collapsed.has("g:" + g);
+      const panes = list.map((m) => { const sp = { id: "m:" + m, yMetric: m, xMetric: null, custom: false }; specs.set(sp.id, sp); return sp; });
       return `<section><div class="sec-head"><div class="sec-title" data-toggle="g:${esc(g)}">${isCol ? "▸" : "▾"} ${esc(g)} <span class="pill">${list.length}</span></div></div>
-        ${isCol ? "" : `<div class="chart-grid">${list.map((m) => `<div class="card chart-card">
-          <div class="chart-head"><span class="chart-name" title="${esc(m)}">${esc(m)}</span><span class="chart-stat" data-stat="${esc(m)}"></span></div>
-          <div class="chart-box"><canvas data-metric="${esc(m)}"></canvas></div>
-        </div>`).join("")}</div>`}</section>`;
+        ${isCol ? "" : `<div class="chart-grid">${panes.map(chartCardHtml).join("")}</div>`}</section>`;
     }).join("");
 
-    el.innerHTML = renderConfigSection(runs) + metricsHtml + renderMediaSection(runs);
-    el.querySelectorAll("canvas[data-metric]").forEach((cv) => {
-      const m = cv.dataset.metric;
-      S.charts.set(m, { canvas: cv, hoverX: null, meta: null });
-      cv.addEventListener("mousemove", (e) => onHover(m, e));
-      cv.addEventListener("mouseleave", () => onLeave(m));
+    el.innerHTML = renderConfigSection(runs) + customHtml + metricsHtml + renderMediaSection(runs);
+    el.querySelectorAll("canvas[data-pid]").forEach((cv) => {
+      const id = cv.dataset.pid, spec = specs.get(id);
+      if (!spec) return;
+      S.charts.set(id, { canvas: cv, spec, hoverX: null, meta: null });
+      ro.observe(cv.parentElement);
+      cv.addEventListener("mousemove", (e) => onHover(id, e, false));
+      cv.addEventListener("mouseleave", () => onLeave(id, false));
     });
     drawAllCharts();
   }
@@ -333,38 +420,47 @@
     return best;
   }
 
-  function drawChart(metric) {
-    const entry = S.charts.get(metric);
-    if (!entry) return;
-    const cv = entry.canvas, rect = cv.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const dpr = window.devicePixelRatio || 1, w = Math.round(rect.width), h = Math.round(rect.height);
-    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
-    const ctx = cv.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-
-    const pad = { l: 50, r: 12, t: 10, b: 24 }, pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-    const data = S.series.get(metric) || {}, series = [];
+  function buildPaneSeries(spec) {
+    const xm = paneXMode(spec), yData = S.series.get(spec.yMetric) || {};
+    const xData = (xm !== "step" && xm !== "rel_time") ? (S.series.get(xm) || {}) : null;
+    const series = [];
     for (const r of selectedRuns()) {
-      const pts = data[r.run_dir];
-      if (!pts || !pts.length) continue;
-      const t0 = r.created_ms || pts[0].wall_ms || 0, mapped = [];
-      for (const p of pts) {
-        const x = S.xMode === "step" ? p.step : Math.max(0, (p.wall_ms - t0) / 1000);
+      const yPts = yData[r.run_dir];
+      if (!yPts || !yPts.length) continue;
+      const t0 = r.created_ms || yPts[0].wall_ms || 0, mapped = [];
+      let xMap = null;
+      if (xData) {
+        const xp = xData[r.run_dir];
+        if (!xp || !xp.length) continue;
+        xMap = new Map(xp.map((p) => [p.step, p.value]));
+      }
+      for (const p of yPts) {
+        const x = xm === "step" ? p.step : xm === "rel_time" ? Math.max(0, (p.wall_ms - t0) / 1000) : xMap.get(p.step);
         const y = S.logY ? (p.value > 0 ? Math.log10(p.value) : NaN) : p.value;
-        if (Number.isFinite(x) && Number.isFinite(y)) mapped.push({ x, y, raw: p.value });
+        if (Number.isFinite(x) && Number.isFinite(y)) mapped.push({ x, y, raw: p.value, step: p.step, wall_ms: p.wall_ms });
       }
       if (mapped.length) series.push({ run: r, color: runColor(r.run_dir), pts: mapped });
     }
-    const statEl = document.querySelector(`[data-stat="${CSS.escape(metric)}"]`);
-    if (statEl) statEl.textContent = series.length ? (series.length === 1 ? fmtNum(series[0].pts[series[0].pts.length - 1].raw) : `${series.length} runs`) : "";
-    if (!series.length) {
-      ctx.fillStyle = "#9ca3af"; ctx.font = "11px -apple-system, sans-serif"; ctx.textAlign = "center";
-      ctx.fillText(S.logY ? "No positive values for log scale" : "No data points", w / 2, h / 2);
-      entry.meta = null; return;
-    }
+    return { series, xm };
+  }
 
+  function renderPlot(ctx, w, h, spec, hoverX, exportMode = false) {
+    const { series, xm } = buildPaneSeries(spec);
+    if (exportMode) { ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h); } else ctx.clearRect(0, 0, w, h);
+    const pad = exportMode ? { l: 68, r: 18, t: 34, b: 56 } : { l: 62, r: 12, t: 10, b: 36 };
+    const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+    const uiFont = "'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif";
+    const axisFont = "'DejaVu Sans', sans-serif";
+    if (exportMode) {
+      ctx.fillStyle = "#111827"; ctx.font = `600 13px ${uiFont}`;
+      ctx.textAlign = "left"; ctx.textBaseline = "top";
+      ctx.fillText(paneTitle(spec), pad.l, 10);
+    }
+    if (!series.length) {
+      ctx.fillStyle = "#a1a1aa"; ctx.font = `11px ${uiFont}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(S.logY ? "No positive values for log scale" : (xm !== "step" && xm !== "rel_time" ? "No matching steps for X/Y" : "No data points"), w / 2, h / 2);
+      return { meta: null, series };
+    }
     let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
     for (const s of series) for (const p of s.pts) {
       if (p.x < xMin) xMin = p.x; if (p.x > xMax) xMax = p.x;
@@ -375,10 +471,9 @@
     else { const dy = (yMax - yMin) * 0.06; yMin -= dy; yMax += dy; }
     const toX = (x) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const toY = (y) => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
-    entry.meta = { pad, pw, xMin, xMax, series };
 
-    ctx.strokeStyle = "#f1f5f9"; ctx.lineWidth = 1;
-    ctx.fillStyle = "#6b7280"; ctx.font = '10px "SF Mono", ui-monospace, monospace';
+    ctx.strokeStyle = "#f4f4f5"; ctx.lineWidth = 1;
+    ctx.fillStyle = "#71717a"; ctx.font = `10px ${axisFont}`;
     ctx.textAlign = "right"; ctx.textBaseline = "middle";
     for (let i = 0; i <= 4; i++) {
       const yv = yMin + (i / 4) * (yMax - yMin), py = Math.round(toY(yv)) + 0.5;
@@ -389,9 +484,18 @@
     for (let i = 0; i <= 4; i++) {
       const xv = xMin + (i / 4) * (xMax - xMin), px = Math.round(toX(xv)) + 0.5;
       ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
-      ctx.fillText(S.xMode === "step" ? fmtNum(Math.round(xv)) : fmtDur(xv), px, pad.t + ph + 6);
+      ctx.fillText(xm === "rel_time" ? fmtDur(xv) : fmtNum(xm === "step" ? Math.round(xv) : xv), px, pad.t + ph + 5);
     }
-    ctx.strokeStyle = "#e5e7eb";
+    ctx.fillStyle = "#52525b"; ctx.font = `10px ${axisFont}`;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    const xLabel = xm === "step" ? "step" : xm === "rel_time" ? "rel time" : xm;
+    ctx.fillText(xLabel, pad.l + pw / 2, pad.t + ph + 20);
+    ctx.save();
+    ctx.translate(12, pad.t + ph / 2); ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(S.logY ? `${spec.yMetric} (log)` : spec.yMetric, 0, 0);
+    ctx.restore();
+    ctx.strokeStyle = "#e4e4e7";
     ctx.beginPath(); ctx.moveTo(pad.l, pad.t + ph + 0.5); ctx.lineTo(w - pad.r, pad.t + ph + 0.5); ctx.stroke();
 
     ctx.save(); ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
@@ -404,41 +508,112 @@
     }
     ctx.restore();
 
-    if (entry.hoverX != null) {
-      const hx = Math.round(toX(entry.hoverX)) + 0.5;
-      ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+    if (exportMode) {
+      let lx = pad.l;
+      ctx.font = `10px ${uiFont}`; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      for (const s of series) {
+        const lbl = s.run.id || s.run.run_dir, tw = ctx.measureText(lbl).width + 20;
+        if (lx + tw > w - pad.r) break;
+        ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(lx + 4, h - 12, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#3f3f46"; ctx.fillText(lbl, lx + 11, h - 12);
+        lx += tw;
+      }
+    } else if (hoverX != null) {
+      const hx = Math.round(toX(hoverX)) + 0.5;
+      ctx.strokeStyle = "#a1a1aa"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke(); ctx.setLineDash([]);
       for (const s of series) {
-        const pt = nearestPoint(s.pts, entry.hoverX);
+        const pt = nearestPoint(s.pts, hoverX);
         ctx.fillStyle = "#fff"; ctx.strokeStyle = s.color; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.arc(toX(pt.x), toY(pt.y), 3.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
     }
+    return { meta: { pad, pw, xMin, xMax, series, xm }, series };
   }
 
-  function onHover(metric, e) {
-    const entry = S.charts.get(metric);
-    if (!entry || !entry.meta) return;
-    const { pad, pw, xMin, xMax, series } = entry.meta, mx = e.clientX - entry.canvas.getBoundingClientRect().left;
-    if (mx < pad.l || mx > pad.l + pw) return onLeave(metric);
+  function drawChart(paneId) {
+    const entry = S.charts.get(paneId);
+    if (!entry) return;
+    const cv = entry.canvas, rect = cv.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = window.devicePixelRatio || 1, w = Math.round(rect.width), h = Math.round(rect.height);
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const { meta, series } = renderPlot(ctx, w, h, entry.spec, entry.hoverX, false);
+    entry.meta = meta;
+    const statEl = document.querySelector(`[data-stat="${CSS.escape(paneId)}"]`);
+    if (statEl) statEl.textContent = series.length ? (series.length === 1 ? fmtNum(series[0].pts[series[0].pts.length - 1].raw) : `${series.length} runs`) : "";
+  }
+
+  function drawFullscreen() {
+    const entry = S.fsPaneId && S.charts.get(S.fsPaneId);
+    if (!entry) return;
+    const cv = $("fsCanvas"), rect = cv.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = window.devicePixelRatio || 1, w = Math.round(rect.width), h = Math.round(rect.height);
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    S.fsMeta = renderPlot(ctx, w, h, entry.spec, S.fsHoverX, false).meta;
+  }
+
+  function onHover(paneId, e, isFs) {
+    const entry = S.charts.get(paneId), meta = isFs ? S.fsMeta : (entry && entry.meta);
+    if (!entry || !meta) return;
+    const cv = isFs ? $("fsCanvas") : entry.canvas;
+    const { pad, pw, xMin, xMax, series, xm } = meta, mx = e.clientX - cv.getBoundingClientRect().left;
+    if (mx < pad.l || mx > pad.l + pw) return onLeave(paneId, isFs);
     const xVal = xMin + ((mx - pad.l) / pw) * (xMax - xMin);
-    entry.hoverX = xVal; drawChart(metric);
+    if (isFs) { S.fsHoverX = xVal; drawFullscreen(); } else { entry.hoverX = xVal; drawChart(paneId); }
+    const hdr = xm === "step" ? `step ${Math.round(xVal)}` : xm === "rel_time" ? `t = ${fmtDur(xVal)}` : `${xm} = ${fmtNum(xVal)}`;
     const tt = $("tooltip");
-    tt.innerHTML = `<div class="tt-head">${S.xMode === "step" ? `step ${Math.round(xVal)}` : `t = ${fmtDur(xVal)}`}</div>` +
+    tt.innerHTML = `<div class="tt-head">${esc(hdr)}</div>` +
       series.map((s) => `<div class="tt-row"><span class="tt-lbl"><span class="swatch" style="margin:0;background:${s.color}"></span>${esc(s.run.id)}</span><span>${fmtNum(nearestPoint(s.pts, xVal).raw)}</span></div>`).join("");
     tt.style.display = "block";
     tt.style.left = Math.min(window.innerWidth - tt.offsetWidth - 10, e.clientX + 14) + "px";
     tt.style.top = Math.min(window.innerHeight - tt.offsetHeight - 10, e.clientY + 14) + "px";
   }
-  function onLeave(metric) {
-    const entry = S.charts.get(metric);
-    if (entry && entry.hoverX != null) { entry.hoverX = null; drawChart(metric); }
+  function onLeave(paneId, isFs) {
+    if (isFs) { if (S.fsHoverX != null) { S.fsHoverX = null; drawFullscreen(); } }
+    else { const entry = S.charts.get(paneId); if (entry && entry.hoverX != null) { entry.hoverX = null; drawChart(paneId); } }
     $("tooltip").style.display = "none";
   }
-  const drawAllCharts = () => S.charts.forEach((_, m) => drawChart(m));
+  const drawAllCharts = () => { S.charts.forEach((_, id) => drawChart(id)); if (S.fsPaneId) drawFullscreen(); };
+
+  function exportPng(paneId) {
+    const entry = S.charts.get(paneId); if (!entry) return;
+    const cv = document.createElement("canvas"), w = 720, h = 420, dpr = 2;
+    cv.width = w * dpr; cv.height = h * dpr;
+    const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderPlot(ctx, w, h, entry.spec, null, true);
+    const a = document.createElement("a"); a.download = `${slugify(paneTitle(entry.spec))}.png`; a.href = cv.toDataURL("image/png"); a.click();
+  }
+  function exportTsv(paneId) {
+    const entry = S.charts.get(paneId); if (!entry) return;
+    const { series } = buildPaneSeries(entry.spec);
+    const lines = ["run\tstep\twall_ms\tx\ty"];
+    for (const s of series) for (const p of s.pts) lines.push(`${s.run.id || s.run.run_dir}\t${p.step}\t${p.wall_ms}\t${p.x}\t${p.raw}`);
+    const url = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values" }));
+    const a = document.createElement("a"); a.download = `${slugify(paneTitle(entry.spec))}.tsv`; a.href = url; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function openFullscreen(paneId) {
+    const entry = S.charts.get(paneId); if (!entry) return;
+    S.fsPaneId = paneId; S.fsHoverX = null;
+    $("fsTitle").textContent = paneTitle(entry.spec);
+    $("fsBackdrop").classList.add("open");
+    requestAnimationFrame(drawFullscreen);
+  }
+  function closeFullscreen() { S.fsPaneId = null; S.fsHoverX = null; $("fsBackdrop").classList.remove("open"); $("tooltip").style.display = "none"; }
 
   async function fetchSeries() {
-    const runs = selectedRuns(), metrics = [...S.charts.keys()];
+    const runs = selectedRuns(), metricSet = new Set();
+    S.charts.forEach(({ spec }) => {
+      metricSet.add(spec.yMetric);
+      if (spec.xMetric && spec.xMetric !== "step" && spec.xMetric !== "rel_time") metricSet.add(spec.xMetric);
+    });
+    const metrics = [...metricSet];
     if (!runs.length || !metrics.length) return;
     const seq = ++S.reqSeq, runParam = runs.map((r) => r.run_dir).join(",");
     await Promise.all(metrics.map(async (m) => {
@@ -446,7 +621,9 @@
       try {
         const res = await fetch(`/api/series?${qs}`);
         if (!res.ok || seq !== S.reqSeq) return;
-        S.series.set(m, await res.json()); drawChart(m);
+        S.series.set(m, await res.json());
+        S.charts.forEach(({ spec }, id) => { if (spec.yMetric === m || spec.xMetric === m) drawChart(id); });
+        if (S.fsPaneId) drawFullscreen();
       } catch (_) {}
     }));
   }
@@ -550,7 +727,79 @@
   $("liveToggle").addEventListener("change", (e) => { S.live = e.target.checked; $("liveDot").classList.toggle("on", S.live); });
   $("refreshBtn").addEventListener("click", () => refresh(true));
 
+  $("newPlotBtn").addEventListener("click", () => {
+    const f = $("customForm"), open = !f.classList.contains("open");
+    if (open) {
+      const ms = allMetrics();
+      const opts = ms.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      $("cpY").innerHTML = opts || `<option value="">No metrics yet</option>`;
+      $("cpX").innerHTML = `<option value="step">step</option><option value="rel_time">rel_time</option>` + (opts ? `<optgroup label="Metrics">${opts}</optgroup>` : "");
+      $("cpTitle").value = "";
+    }
+    f.classList.toggle("open", open);
+  });
+  $("cpCancel").addEventListener("click", () => $("customForm").classList.remove("open"));
+  $("customForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const yMetric = $("cpY").value, xMetric = $("cpX").value || "step", title = $("cpTitle").value.trim();
+    if (!yMetric) return;
+    S.customPanes.unshift({ id: "c:" + Date.now().toString(36), yMetric, xMetric, title, custom: true });
+    saveLS("tinytrack.customPanes", S.customPanes);
+    $("customForm").classList.remove("open");
+    renderMain(); fetchSeries();
+  });
+
+  $("fsCanvas").addEventListener("mousemove", (e) => { if (S.fsPaneId) onHover(S.fsPaneId, e, true); });
+  $("fsCanvas").addEventListener("mouseleave", () => { if (S.fsPaneId) onLeave(S.fsPaneId, true); });
+  $("fsClose").addEventListener("click", closeFullscreen);
+  $("fsPng").addEventListener("click", () => { if (S.fsPaneId) exportPng(S.fsPaneId); });
+  $("fsTsv").addEventListener("click", () => { if (S.fsPaneId) exportTsv(S.fsPaneId); });
+  $("fsBackdrop").addEventListener("click", (e) => { if (e.target === $("fsBackdrop")) closeFullscreen(); });
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.fsPaneId) closeFullscreen(); });
+
   $("content").addEventListener("click", (e) => {
+    const act = e.target.closest("[data-act]");
+    if (act) {
+      const { act: a, pid } = act.dataset;
+      if (a === "png") exportPng(pid);
+      else if (a === "tsv") exportTsv(pid);
+      else if (a === "fs") openFullscreen(pid);
+      else if (a === "wide") {
+        const card = act.closest(".chart-card");
+        if (S.widePanes.has(pid)) S.widePanes.delete(pid); else S.widePanes.add(pid);
+        if (card) { card.classList.toggle("wide", S.widePanes.has(pid)); card.style.width = ""; card.style.height = ""; }
+        act.textContent = S.widePanes.has(pid) ? "1×" : "2×";
+      } else if (a === "del") {
+        S.customPanes = S.customPanes.filter((p) => p.id !== pid);
+        delete S.titles[pid]; saveLS("tinytrack.customPanes", S.customPanes); saveLS("tinytrack.titles", S.titles);
+        renderMain(); fetchSeries();
+      }
+      return;
+    }
+    const ren = e.target.closest("[data-rename]");
+    if (ren && !ren.querySelector("input")) {
+      const pid = ren.dataset.rename, entry = S.charts.get(pid);
+      if (!entry) return;
+      const cur = paneTitle(entry.spec), inp = document.createElement("input");
+      inp.className = "rename-in"; inp.value = cur;
+      ren.replaceWith(inp); inp.focus(); inp.select();
+      let done = false;
+      const finish = (save) => {
+        if (done) return; done = true;
+        if (save) {
+          const val = inp.value.trim();
+          if (!val || val === defaultTitle(entry.spec)) delete S.titles[pid]; else S.titles[pid] = val;
+          saveLS("tinytrack.titles", S.titles);
+        }
+        const sp = document.createElement("span");
+        sp.className = "chart-name"; sp.dataset.rename = pid; sp.title = "Click to rename";
+        sp.textContent = paneTitle(entry.spec);
+        inp.replaceWith(sp);
+      };
+      inp.addEventListener("keydown", (ke) => { if (ke.key === "Enter") finish(true); else if (ke.key === "Escape") finish(false); });
+      inp.addEventListener("blur", () => finish(true));
+      return;
+    }
     const open = e.target.closest("[data-open]");
     if (open) { window.open(open.dataset.open, "_blank", "noopener"); return; }
     const t = e.target.closest("[data-toggle]");
@@ -558,6 +807,10 @@
     const k = t.dataset.toggle;
     S.collapsed.has(k) ? S.collapsed.delete(k) : S.collapsed.add(k);
     renderMain(); fetchSeries();
+  });
+  $("content").addEventListener("dblclick", (e) => {
+    const card = e.target.closest(".chart-card");
+    if (card && (card.style.width || card.style.height)) { card.style.width = ""; card.style.height = ""; }
   });
   $("content").addEventListener("change", (e) => { if (e.target.id === "diffOnly") { S.diffOnly = e.target.checked; renderMain(); } });
   $("content").addEventListener("input", (e) => {
