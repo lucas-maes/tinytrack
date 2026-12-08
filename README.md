@@ -27,7 +27,12 @@ with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 6
 Launch the local viewer (single binary, zero JS build step):
 
 ```bash
+# Local directory
 cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
+
+# Live remote cluster over SSH (nothing to install remotely; keys stay local)
+cargo run --release --bin tinytrack-server -- --ssh user@cluster --dir /shared/runs
+cargo run --release --bin tinytrack-server -- --ssh "ssh -J bastion user@cluster" --dir /shared/runs --sync-secs 3
 ```
 
 Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer and viewer):
@@ -43,6 +48,7 @@ export TINYTRACK_KEY_FILE=~/.tinytrack.key
 - **Encrypted at rest.** Per-file XChaCha20-Poly1305 + keyed BLAKE3 folder hashing; torn writes from `SIGKILL` recover cleanly.
 - **No preemption sawtooths.** Resuming `id="exp-42"` appends a new attempt and stitches curves automatically (last-attempt-wins).
 - **Non-blocking & fork-safe.** `run.log()` returns in microseconds via a background Rust thread; forked `DataLoader` workers safely no-op.
+- **Live SSH viewing.** Stream encrypted runs from any remote cluster via `--ssh` (or switch live in the UI) — zero remote install, keys never leave your laptop.
 - **Hackable.** One Cargo crate, zero async/tokio, single embedded `ui/index.html` (`--dev-ui` for live reload).
 
 ### Docs

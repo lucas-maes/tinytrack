@@ -45,9 +45,22 @@ with tinytrack.init(
 ## Viewer Server CLI & HTTP API
 
 ```bash
+# Local directory
 cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
+
+# Live remote SSH viewing (syncs ciphertext via rsync over ControlMaster; keys stay local)
+cargo run --release --bin tinytrack-server -- --ssh user@cluster --dir /shared/runs --sync-secs 3
+cargo run --release --bin tinytrack-server -- --ssh "ssh -J bastion user@cluster" --dir /shared/runs
+
 # Optional: --dev-ui ui/index.html to reload UI without recompiling
 ```
+
+CLI flags:
+- `--dir <path>` — Local runs directory or remote path when `--ssh` is set (default: `TINYTRACK_DIR` or `./runs`).
+- `--host <addr>` / `--port <u16>` — Bind address and port (default: `127.0.0.1:8080`).
+- `--ssh <spec>` — Optional remote SSH spec (`user@host:/remote/path`, `user@host` with `--dir`, or a full ssh command such as `"ssh -J bastion -i ~/.ssh/id user@host"`). Nothing needs to be installed on the remote cluster; encrypted files are incrementally synced to a local cache and decrypted strictly on your local machine.
+- `--sync-secs <u64>` — Background SSH sync interval in seconds (default: `3`).
+- `--dev-ui <path>` — Serve an HTML file from disk on every request instead of the embedded UI.
 
 ### Endpoints
 
@@ -55,3 +68,5 @@ cargo run --release --bin tinytrack-server -- --dir ./runs --port 8080
 - `GET /api/runs` — Returns all discovered runs (`run_dir`, `project`, `id`, `config`, `tags`, `summary`, `metrics`, `status`, `attempts`, `updated_ms`).
 - `GET /api/series?runs=dir1,dir2&metric=train/loss&points=1000&ema=0.0&show_preempted=0` — Returns downsampled (LTTB) and optionally EMA-smoothed `{step, wall_ms, value}` arrays per run.
 - `GET /api/media/<run_dir>/<filename>` — Decrypts and streams a media blob.
+- `GET /api/source` — Returns the active data source and SSH sync status (`mode`, `ssh`, `dir`, `cache_dir`, `sync_secs`, `syncing`, `last_sync_ms`, `last_error`).
+- `POST /api/source` — Live-switches the viewer's data source from the browser UI. Accepts JSON `{ "ssh": "", "dir": "/path/to/runs", "sync_secs": 3 }` (empty `ssh` switches to local mode; non-empty `ssh` starts background rsync) and returns the updated source object.
