@@ -1,0 +1,12 @@
+{
+  "name": "catppuccin-latte",
+  "bg": "#eff1f5",
+  "fg": "#4c4f69",
+  "muted": "#6c6f85",
+  "border": "#ccd0da",
+  "accent": "#1e66f5",
+  "font": "Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif",
+  "plot_font": "DejaVu Sans, sans-serif",
+  "radius_px": 6,
+  "palette": ["#1e66f5", "#fe640b", "#179299", "#8839ef", "#df8e1d", "#d20f39"]
+}

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, thread};
 
-const PALETTE: [(u8, u8, u8); 6] = [
+pub(crate) const PALETTE: [(u8, u8, u8); 6] = [
     (37, 99, 235),  // #2563eb cobalt
     (217, 95, 54),  // #d95f36 terracotta
     (13, 148, 136), // #0d9488 teal
@@ -18,19 +18,19 @@ const PALETTE: [(u8, u8, u8); 6] = [
 ];
 
 #[derive(Clone, Copy)]
-struct Style {
-    color: bool,
+pub(crate) struct Style {
+    pub(crate) color: bool,
 }
 
 impl Style {
-    fn new(no_color_flag: bool) -> Self {
+    pub(crate) fn new(no_color_flag: bool) -> Self {
         let env_no_color = env::var("NO_COLOR").map(|v| !v.is_empty()).unwrap_or(false);
         Self {
             color: !no_color_flag && !env_no_color,
         }
     }
 
-    fn rgb(&self, r: u8, g: u8, b: u8, text: &str) -> String {
+    pub(crate) fn rgb(&self, r: u8, g: u8, b: u8, text: &str) -> String {
         if self.color {
             format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
         } else {
@@ -38,7 +38,7 @@ impl Style {
         }
     }
 
-    fn dim(&self, text: &str) -> String {
+    pub(crate) fn dim(&self, text: &str) -> String {
         if self.color {
             format!("\x1b[2m{text}\x1b[0m")
         } else {
@@ -46,12 +46,12 @@ impl Style {
         }
     }
 
-    fn series(&self, idx: usize, text: &str) -> String {
+    pub(crate) fn series(&self, idx: usize, text: &str) -> String {
         let (r, g, b) = PALETTE[idx % PALETTE.len()];
         self.rgb(r, g, b, text)
     }
 
-    fn status(&self, s: &str) -> String {
+    pub(crate) fn status(&self, s: &str) -> String {
         match s {
             "running" => self.rgb(13, 148, 136, s),
             "preempted" => self.rgb(202, 138, 4, s),
@@ -61,7 +61,7 @@ impl Style {
     }
 }
 
-struct BrailleCanvas {
+pub(crate) struct BrailleCanvas {
     cols: usize,
     rows: usize,
     cells: Vec<u8>,
@@ -69,7 +69,7 @@ struct BrailleCanvas {
 }
 
 impl BrailleCanvas {
-    fn new(cols: usize, rows: usize) -> Self {
+    pub(crate) fn new(cols: usize, rows: usize) -> Self {
         let cols = cols.max(4);
         let rows = rows.max(2);
         let n = cols * rows;
@@ -81,15 +81,15 @@ impl BrailleCanvas {
         }
     }
 
-    fn px_width(&self) -> usize {
+    pub(crate) fn px_width(&self) -> usize {
         self.cols * 2
     }
 
-    fn px_height(&self) -> usize {
+    pub(crate) fn px_height(&self) -> usize {
         self.rows * 4
     }
 
-    fn set(&mut self, x: usize, y: usize, color_idx: u8) {
+    pub(crate) fn set(&mut self, x: usize, y: usize, color_idx: u8) {
         if x >= self.px_width() || y >= self.px_height() {
             return;
         }
@@ -113,7 +113,7 @@ impl BrailleCanvas {
         self.colors[idx] = Some(color_idx);
     }
 
-    fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color_idx: u8) {
+    pub(crate) fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color_idx: u8) {
         let dx = (x1 - x0).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
         let dy = -(y1 - y0).abs();
@@ -139,7 +139,7 @@ impl BrailleCanvas {
         }
     }
 
-    fn render_row(&self, row: usize, style: Style) -> String {
+    pub(crate) fn render_row(&self, row: usize, style: Style) -> String {
         let mut out = String::with_capacity(self.cols * 4);
         for col in 0..self.cols {
             let idx = row * self.cols + col;
@@ -158,7 +158,7 @@ impl BrailleCanvas {
     }
 }
 
-fn sparkline(values: &[f64], width: usize) -> String {
+pub(crate) fn sparkline(values: &[f64], width: usize) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() || width == 0 {
@@ -192,7 +192,7 @@ fn sparkline(values: &[f64], width: usize) -> String {
         .collect()
 }
 
-fn fmt_num(v: f64) -> String {
+pub(crate) fn fmt_num(v: f64) -> String {
     if !v.is_finite() {
         return "nan".to_string();
     }
@@ -210,7 +210,7 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn fmt_age(ms: u64) -> String {
+pub(crate) fn fmt_age(ms: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -227,7 +227,7 @@ fn fmt_age(ms: u64) -> String {
     }
 }
 
-fn flatten_json(val: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
+pub(crate) fn flatten_json(val: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
@@ -251,7 +251,7 @@ fn flatten_json(val: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
     }
 }
 
-fn default_dir() -> PathBuf {
+pub(crate) fn default_dir() -> PathBuf {
     env::var("TINYTRACK_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -259,7 +259,7 @@ fn default_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./runs"))
 }
 
-fn load_store(dir: &PathBuf) -> Result<Store, String> {
+pub(crate) fn load_store(dir: &PathBuf) -> Result<Store, String> {
     let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
     let mut store = Store::new(dir.clone(), key);
     store
@@ -268,7 +268,7 @@ fn load_store(dir: &PathBuf) -> Result<Store, String> {
     Ok(store)
 }
 
-fn resolve_run<'a>(runs: &'a [RunInfo], query: &str) -> Result<&'a RunInfo, String> {
+pub(crate) fn resolve_run<'a>(runs: &'a [RunInfo], query: &str) -> Result<&'a RunInfo, String> {
     if let Some(r) = runs
         .iter()
         .find(|r| r.run_dir == query || r.id == query || format!("{}/{}", r.project, r.id) == query)
@@ -286,7 +286,7 @@ fn resolve_run<'a>(runs: &'a [RunInfo], query: &str) -> Result<&'a RunInfo, Stri
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max {
         s.to_string()
@@ -299,7 +299,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn cmd_keygen(args: &[String]) -> Result<(), String> {
+pub(crate) fn cmd_keygen(args: &[String]) -> Result<(), String> {
     let mut out_path = env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
@@ -892,17 +892,133 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pull(args: &[String]) -> Result<(), String> {
+    let provider = args
+        .first()
+        .map(String::as_str)
+        .ok_or("usage: tinytrack pull <wandb|swanlab> <entity/project[/run_id]|url> [--dir PATH]")?;
+    let mut dir = default_dir();
+    let mut spec: Option<String> = None;
+    let mut entity: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+            }
+            "--entity" => {
+                i += 1;
+                entity = Some(args.get(i).ok_or("--entity requires a value")?.clone());
+            }
+            "--project" => {
+                i += 1;
+                project = Some(args.get(i).ok_or("--project requires a value")?.clone());
+            }
+            "--run" => {
+                i += 1;
+                run_id = Some(args.get(i).ok_or("--run requires a value")?.clone());
+            }
+            s if !s.starts_with('-') && spec.is_none() => spec = Some(s.to_string()),
+            other => return Err(format!("unknown arg for pull: {other}")),
+        }
+        i += 1;
+    }
+
+    let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
+    if provider == "wandb" {
+        if let Some(ref s) = spec {
+            let p = std::path::Path::new(s);
+            if p.is_dir() {
+                let imported = crate::import::convert_wandb_dir(p, &dir, key).map_err(|e| e.to_string())?;
+                println!(
+                    "Converted {} local wandb run(s) from {} into {}",
+                    imported.len(),
+                    p.display(),
+                    dir.display()
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    let remote = if let Some(s) = spec {
+        crate::import::parse_remote_spec(&s)?
+    } else {
+        crate::import::RemoteRef {
+            entity: entity.ok_or("missing entity (pass <entity/project[/run]> or --entity)")?,
+            project: project.ok_or("missing project (pass <entity/project[/run]> or --project)")?,
+            run_id,
+        }
+    };
+
+    let imported = match provider {
+        "wandb" => crate::import::pull_wandb(&remote, &dir, key).map_err(|e| e.to_string())?,
+        "swanlab" => crate::import::pull_swanlab(&remote, &dir, key).map_err(|e| e.to_string())?,
+        other => return Err(format!("unknown provider '{other}' (expected wandb or swanlab)")),
+    };
+    println!(
+        "Pulled {} run(s) from {provider} ({}/{}) into {}",
+        imported.len(),
+        remote.entity,
+        remote.project,
+        dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_tui(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut ssh: Option<String> = None;
+    let mut sync_secs: u64 = 3;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+            }
+            "--ssh" => {
+                i += 1;
+                ssh = Some(args.get(i).ok_or("--ssh requires a host/spec")?.clone());
+            }
+            "--sync-secs" => {
+                i += 1;
+                sync_secs = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("invalid --sync-secs")?;
+            }
+            "--no-color" => env::set_var("NO_COLOR", "1"),
+            "-h" | "--help" => {
+                usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag for tui: {other}")),
+        }
+        i += 1;
+    }
+    let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
+    crate::tui::run_tui(dir, ssh, sync_secs, key).map_err(|e| e.to_string())
+}
+
 fn usage() {
     eprintln!(
-        "Usage: tinytrack <command> [options]   (short alias: tt)\n\
+        "Usage: tinytrack [command] [options]   (short alias: tt)\n\
+         \n\
+         Run with no command (or `tt --dir PATH` / `tt --ssh SPEC`) to open the interactive terminal UI.\n\
          \n\
          Commands:\n\
+           tui [--dir PATH] [--ssh SPEC] [--sync-secs 3] [--no-color]  Interactive TUI (default)\n\
            ui [--dir PATH] [--port 8080] [--host 127.0.0.1] [--ssh SPEC] [--sync-secs 3] [--dev-ui PATH]\n\
            ls [--dir PATH] [--project P] [--json]\n\
            show <run> [--dir PATH] [--json]\n\
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
            diff <run1> <run2> [...] [--dir PATH] [--all] [--json]\n\
            export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]\n\
+           pull|convert|import <wandb|swanlab> <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
            keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
@@ -910,24 +1026,23 @@ fn usage() {
 }
 
 pub fn main_with_args(args: &[String]) -> i32 {
-    let Some(cmd) = args.get(1).map(String::as_str) else {
-        usage();
-        return 0;
-    };
-    let rest = &args[2..];
-    let res: Result<(), String> = match cmd {
-        "ui" | "serve" | "server" => crate::server::run_args(rest).map_err(|e| e.to_string()),
-        "keygen" => cmd_keygen(rest),
-        "ls" => cmd_ls(rest),
-        "show" => cmd_show(rest),
-        "plot" => cmd_plot(rest),
-        "diff" => cmd_diff(rest),
-        "export" => cmd_export(rest),
-        "-h" | "--help" | "help" => {
+    let res: Result<(), String> = match args.get(1).map(String::as_str) {
+        None => cmd_tui(&[]),
+        Some("-h" | "--help" | "help") => {
             usage();
             Ok(())
         }
-        other => {
+        Some(flag) if flag.starts_with("--") => cmd_tui(&args[1..]),
+        Some("tui" | "repl" | "interactive") => cmd_tui(&args[2..]),
+        Some("ui" | "serve" | "server") => crate::server::run_args(&args[2..]).map_err(|e| e.to_string()),
+        Some("keygen") => cmd_keygen(&args[2..]),
+        Some("ls") => cmd_ls(&args[2..]),
+        Some("show") => cmd_show(&args[2..]),
+        Some("plot") => cmd_plot(&args[2..]),
+        Some("diff") => cmd_diff(&args[2..]),
+        Some("export") => cmd_export(&args[2..]),
+        Some("pull" | "convert" | "import") => cmd_pull(&args[2..]),
+        Some(other) => {
             eprintln!("error: unknown command '{other}'");
             usage();
             return 1;

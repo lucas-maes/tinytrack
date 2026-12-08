@@ -48,20 +48,43 @@ struct SourceSwitchReq {
     sync_secs: Option<u64>,
 }
 
-struct SourceManager {
-    store: Arc<Mutex<Store>>,
+#[derive(Deserialize)]
+struct ThemeSelectReq {
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceSnapshot {
+    pub mode: String,
+    pub ssh: String,
+    pub dir: String,
+    pub cache_dir: Option<PathBuf>,
+    pub sync_secs: u64,
+    pub syncing: bool,
+    pub last_sync_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+pub struct SourceManager {
+    pub store: Arc<Mutex<Store>>,
     key: Option<MasterKey>,
-    mode: String,
-    ssh: String,
-    dir: String,
-    cache_dir: Option<PathBuf>,
-    sync_secs: u64,
+    pub mode: String,
+    pub ssh: String,
+    pub dir: String,
+    pub cache_dir: Option<PathBuf>,
+    pub sync_secs: u64,
     sync_status: Arc<Mutex<SyncStatus>>,
     stop_flag: Option<Arc<AtomicBool>>,
 }
 
+impl Drop for SourceManager {
+    fn drop(&mut self) {
+        self.stop_sync();
+    }
+}
+
 impl SourceManager {
-    fn new(key: Option<MasterKey>, sync_secs: u64) -> Self {
+    pub fn new(key: Option<MasterKey>, sync_secs: u64) -> Self {
         Self {
             store: Arc::new(Mutex::new(Store::new(PathBuf::from("./runs"), key.clone()))),
             key,
@@ -75,7 +98,28 @@ impl SourceManager {
         }
     }
 
-    fn switch(&mut self, ssh: String, dir: String, sync_secs: u64) -> Result<serde_json::Value, String> {
+    pub fn new_local(dir: PathBuf, key: Option<MasterKey>, sync_secs: u64) -> Self {
+        let mut mgr = Self::new(key, sync_secs);
+        let _ = mgr.switch(String::new(), dir.display().to_string(), sync_secs);
+        mgr
+    }
+
+    pub fn new_ssh(
+        ssh: String,
+        dir: String,
+        key: Option<MasterKey>,
+        sync_secs: u64,
+    ) -> Result<Self, String> {
+        let mut mgr = Self::new(key, sync_secs);
+        mgr.switch(ssh, dir, sync_secs)?;
+        Ok(mgr)
+    }
+
+    pub fn store(&self) -> Arc<Mutex<Store>> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn switch(&mut self, ssh: String, dir: String, sync_secs: u64) -> Result<serde_json::Value, String> {
         let ssh_trimmed = ssh.trim().to_string();
         let dir_trimmed = dir.trim().to_string();
         let sync_secs = sync_secs.max(1);
@@ -128,20 +172,34 @@ impl SourceManager {
         Ok(self.status_json())
     }
 
-    fn stop_sync(&mut self) {
+    pub fn stop_sync(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
     }
 
-    fn status_json(&self) -> serde_json::Value {
+    pub fn status(&self) -> SourceSnapshot {
         let st = self.sync_status.lock().unwrap().clone();
+        SourceSnapshot {
+            mode: self.mode.clone(),
+            ssh: self.ssh.clone(),
+            dir: self.dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            sync_secs: self.sync_secs,
+            syncing: st.syncing,
+            last_sync_ms: st.last_sync_ms,
+            last_error: st.last_error,
+        }
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        let st = self.status();
         serde_json::json!({
-            "mode": self.mode,
-            "ssh": self.ssh,
-            "dir": self.dir,
-            "cache_dir": self.cache_dir.as_ref().map(|p| p.display().to_string()),
-            "sync_secs": self.sync_secs,
+            "mode": st.mode,
+            "ssh": st.ssh,
+            "dir": st.dir,
+            "cache_dir": st.cache_dir.as_ref().map(|p| p.display().to_string()),
+            "sync_secs": st.sync_secs,
             "syncing": st.syncing,
             "last_sync_ms": st.last_sync_ms,
             "last_error": st.last_error,
@@ -211,6 +269,7 @@ fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
                     in_word = true;
                 }
             },
+            Some(_) => unreachable!(),
         }
     }
     if quote.is_some() {
@@ -698,6 +757,48 @@ fn handle_request(req: HttpRequest, source: &Mutex<SourceManager>, dev_ui: Optio
         Some((p, q)) => (p, Some(q)),
         None => (req.url.as_str(), None),
     };
+
+    if path == "/api/themes" {
+        if req.method != "GET" {
+            return HttpResponse::text(405, "text/plain; charset=utf-8", "Method Not Allowed".into());
+        }
+        let cfg = crate::theme::load_config();
+        let themes = crate::theme::load_all_themes();
+        let body = serde_json::json!({
+            "active": cfg.theme,
+            "config": cfg,
+            "themes": themes,
+        })
+        .to_string();
+        return HttpResponse::json(200, body);
+    }
+
+    if path == "/api/theme" {
+        if req.method != "POST" {
+            return HttpResponse::text(405, "text/plain; charset=utf-8", "Method Not Allowed".into());
+        }
+        let payload: ThemeSelectReq = match serde_json::from_str(&req.body) {
+            Ok(p) => p,
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string(),
+                );
+            }
+        };
+        let theme = crate::theme::get_theme(&payload.name);
+        let mut cfg = crate::theme::load_config();
+        cfg.theme = theme.name.clone();
+        if let Err(e) = crate::theme::save_config(&cfg) {
+            return HttpResponse::json(500, serde_json::json!({ "error": e.to_string() }).to_string());
+        }
+        let body = serde_json::json!({
+            "active": theme.name,
+            "theme": theme,
+        })
+        .to_string();
+        return HttpResponse::json(200, body);
+    }
 
     if path == "/api/source" {
         if req.method == "GET" {

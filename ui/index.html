@@ -6,10 +6,10 @@
 <title>tinytrack</title>
 <style>
   :root {
-    --bg: #fcfefb; --surface: #fcfefb; --ink: #3e4952; --ink-2: #64707a; --ink-3: #8c969e;
-    --line: #e4e4e7; --line-soft: #e4e4e7; --accent: #3e4952; --accent-soft: #fcfefb;
-    --sans: 'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif;
-    --mono: 'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif;
+    --bg: #fcfefb; --surface: var(--bg); --fg: #3e4952; --ink: var(--fg); --muted: #64707a; --ink-2: var(--muted); --ink-3: var(--muted);
+    --border: #e4e4e7; --line: var(--border); --line-soft: var(--border); --accent: #2563eb; --accent-soft: var(--bg);
+    --font: 'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif;
+    --sans: var(--font); --mono: var(--font); --plot-font: 'DejaVu Sans', sans-serif; --radius: 6px;
   }
   * { box-sizing: border-box; font-weight: 400; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 400 14px/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
@@ -60,7 +60,7 @@
   .content { flex: 1; overflow-y: auto; padding: 20px 22px 44px; display: flex; flex-direction: column; gap: 24px; }
   .sec-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
   .sec-title { font-size: 15px; color: var(--ink); display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font: 400 13px var(--sans); }
   th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -89,7 +89,7 @@
   .custom-bar select:focus, .custom-bar input:focus { border-color: var(--ink); }
   .fs-backdrop { display: none; position: fixed; inset: 0; z-index: 60; background: rgba(252,254,251,.92); padding: 24px; align-items: center; justify-content: center; }
   .fs-backdrop.open { display: flex; }
-  .fs-modal { width: 100%; height: 100%; max-width: 1280px; max-height: 820px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 12px 36px rgba(62,73,82,.08); }
+  .fs-modal { width: 100%; height: 100%; max-width: 1280px; max-height: 820px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 12px 36px rgba(62,73,82,.08); }
   .fs-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
   .fs-box { flex: 1; min-height: 0; width: 100%; }
   .fs-box canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
@@ -140,6 +140,14 @@
   .st-ico { display: inline-flex; align-items: center; color: var(--ink-2); flex-shrink: 0; }
   .st-running { color: var(--ink); }
   .src-icon { display: inline-flex; align-items: center; color: var(--ink-2); flex-shrink: 0; }
+  .theme-wrap { position: relative; display: inline-flex; }
+  .theme-menu { display: none; position: absolute; top: calc(100% + 6px); right: 0; z-index: 55; min-width: 185px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+  .theme-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .theme-opt { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; border: 1px solid transparent; border-radius: 4px; background: var(--bg); color: var(--fg); padding: 6px 8px; font: 400 13px var(--font); cursor: pointer; text-align: left; }
+  .theme-opt:hover { border-color: var(--border); }
+  .theme-opt.active { border-color: var(--border); border-left: 2px solid var(--fg); }
+  .theme-dots { display: inline-flex; gap: 3px; align-items: center; }
+  .theme-dot { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
   @media (max-width: 780px) { .app { grid-template-columns: 1fr; } aside { max-height: 38vh; border-right: none; border-bottom: 1px solid var(--line); } }
 </style>
 </head>
@@ -147,7 +155,7 @@
 <div class="app">
   <aside>
     <div class="brand">
-      <span class="brand-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 5 C6.5 14, 11 17.5, 19 18.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><circle cx="19.5" cy="18.5" r="2" fill="#2563eb"/></svg>tinytrack</span>
+      <span class="brand-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 5 C6.5 14, 11 17.5, 19 18.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><circle cx="19.5" cy="18.5" r="2" fill="var(--accent)"/></svg>tinytrack</span>
       <span class="pill" id="runCount">0</span>
     </div>
     <div class="source-wrap">
@@ -200,6 +208,10 @@
       <button class="ico-btn" id="preemptBtn" type="button" title="Show preempted tails"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h6.5a3.5 3.5 0 1 1 0 7H7"/><path d="M5.5 4.5 3 7l2.5 2.5"/></svg></button>
       <button class="ico-btn" id="newPlotBtn" type="button" title="New custom plot"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M2.5 2.5v11M5 10l2.5-3 2 1.5 2.5-3.5"/><path d="M12 2.5v4M10 4.5h4"/></svg></button>
       <span class="spacer"></span>
+      <span class="theme-wrap">
+        <button class="ico-btn" id="themeBtn" type="button" title="Switch theme"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2a6 6 0 1 0 0 12h1.2a1.3 1.3 0 0 0 1.3-1.3c0-.4-.2-.7-.4-1-.2-.2-.3-.5-.3-.8A1.2 1.2 0 0 1 11 9.7h1.2A1.8 1.8 0 0 0 14 7.9 5.9 5.9 0 0 0 8 2z"/><circle cx="5.2" cy="7.5" r=".7" fill="currentColor"/><circle cx="7.2" cy="5.2" r=".7" fill="currentColor"/><circle cx="10.2" cy="5.8" r=".7" fill="currentColor"/></svg></button>
+        <div class="theme-menu" id="themeMenu"></div>
+      </span>
       <button class="ico-btn active" id="liveBtn" type="button" title="Toggle live refresh (2s)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="1.5" fill="currentColor"/><path d="M5 11a4.2 4.2 0 0 1 0-6M11 5a4.2 4.2 0 0 1 0 6M3 13a7 7 0 0 1 0-10M13 3a7 7 0 0 1 0 10"/></svg></button>
       <button class="ico-btn" id="refreshBtn" type="button" title="Refresh now"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.6"/><path d="M13.5 2.5v2.5H11"/></svg></button>
     </div>
@@ -230,7 +242,12 @@
 
 <script>
 (() => {
-  const PALETTE = ["#2563eb","#d95f36","#0d9488","#7c3aed","#ca8a04","#be185d","#0369a1","#4d7c0f","#c2410c","#4f46e5"];
+  const DEFAULT_THEME = {
+    name: "paper", bg: "#fcfefb", fg: "#3e4952", muted: "#64707a", border: "#e4e4e7", accent: "#2563eb",
+    font: "'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif", plot_font: "'DejaVu Sans', sans-serif", radius_px: 6,
+    palette: ["#2563eb","#d95f36","#0d9488","#7c3aed","#ca8a04","#be185d","#0369a1","#4d7c0f","#c2410c","#4f46e5"],
+  };
+  let PALETTE = DEFAULT_THEME.palette.slice();
   const loadLS = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } };
   const saveLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
   const S = {
@@ -243,6 +260,7 @@
     titles: loadLS("tinytrack.titles", {}),
     widePanes: new Set(), fsPaneId: null, fsHoverX: null, fsMeta: null,
     focusedRunDir: null,
+    theme: DEFAULT_THEME, themes: [DEFAULT_THEME],
   };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -529,19 +547,19 @@
   }
 
   function renderPlot(ctx, w, h, spec, hoverX, exportMode = false) {
-    const { series, xm } = buildPaneSeries(spec);
-    if (exportMode) { ctx.fillStyle = "#fcfefb"; ctx.fillRect(0, 0, w, h); } else ctx.clearRect(0, 0, w, h);
+    const { series, xm } = buildPaneSeries(spec), th = S.theme || DEFAULT_THEME;
+    if (exportMode) { ctx.fillStyle = th.bg; ctx.fillRect(0, 0, w, h); } else ctx.clearRect(0, 0, w, h);
     const pad = exportMode ? { l: 70, r: 18, t: 36, b: 58 } : { l: 64, r: 12, t: 10, b: 38 };
     const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-    const uiFont = "'Ubuntu', -apple-system, BlinkMacSystemFont, sans-serif";
-    const axisFont = "'DejaVu Sans', sans-serif";
+    const uiFont = th.font || DEFAULT_THEME.font;
+    const axisFont = th.plot_font || DEFAULT_THEME.plot_font;
     if (exportMode) {
-      ctx.fillStyle = "#3e4952"; ctx.font = `400 14px ${uiFont}`;
+      ctx.fillStyle = th.fg; ctx.font = `400 14px ${uiFont}`;
       ctx.textAlign = "left"; ctx.textBaseline = "top";
       ctx.fillText(paneTitle(spec), pad.l, 10);
     }
     if (!series.length) {
-      ctx.fillStyle = "#8c969e"; ctx.font = `400 13px ${uiFont}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = th.muted; ctx.font = `400 13px ${uiFont}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillText(S.logY ? "No positive values for log scale" : (xm !== "step" && xm !== "rel_time" ? "No matching steps for X/Y" : "No data points"), w / 2, h / 2);
       return { meta: null, series };
     }
@@ -556,8 +574,8 @@
     const toX = (x) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const toY = (y) => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
 
-    ctx.strokeStyle = "#e4e4e7"; ctx.lineWidth = 1;
-    ctx.fillStyle = "#64707a"; ctx.font = `400 11px ${axisFont}`;
+    ctx.strokeStyle = th.border; ctx.lineWidth = 1;
+    ctx.fillStyle = th.muted; ctx.font = `400 11px ${axisFont}`;
     ctx.textAlign = "right"; ctx.textBaseline = "middle";
     for (let i = 0; i <= 4; i++) {
       const yv = yMin + (i / 4) * (yMax - yMin), py = Math.round(toY(yv)) + 0.5;
@@ -570,7 +588,7 @@
       ctx.beginPath(); ctx.moveTo(px, pad.t); ctx.lineTo(px, pad.t + ph); ctx.stroke();
       ctx.fillText(xm === "rel_time" ? fmtDur(xv) : fmtNum(xm === "step" ? Math.round(xv) : xv), px, pad.t + ph + 5);
     }
-    ctx.fillStyle = "#3e4952"; ctx.font = `400 11px ${axisFont}`;
+    ctx.fillStyle = th.fg; ctx.font = `400 11px ${axisFont}`;
     ctx.textAlign = "center"; ctx.textBaseline = "top";
     const xLabel = xm === "step" ? "Step" : xm === "rel_time" ? "Relative time" : xm;
     ctx.fillText(xLabel, pad.l + pw / 2, pad.t + ph + 21);
@@ -579,7 +597,7 @@
     ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(S.logY ? `${spec.yMetric} (log)` : spec.yMetric, 0, 0);
     ctx.restore();
-    ctx.strokeStyle = "#e4e4e7";
+    ctx.strokeStyle = th.border;
     ctx.beginPath(); ctx.moveTo(pad.l, pad.t + ph + 0.5); ctx.lineTo(w - pad.r, pad.t + ph + 0.5); ctx.stroke();
 
     ctx.save(); ctx.beginPath(); ctx.rect(pad.l, pad.t, pw, ph); ctx.clip();
@@ -599,16 +617,16 @@
         const lbl = s.run.id || s.run.run_dir, tw = ctx.measureText(lbl).width + 20;
         if (lx + tw > w - pad.r) break;
         ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(lx + 4, h - 12, 3.2, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = "#3e4952"; ctx.fillText(lbl, lx + 11, h - 12);
+        ctx.fillStyle = th.fg; ctx.fillText(lbl, lx + 11, h - 12);
         lx += tw;
       }
     } else if (hoverX != null) {
       const hx = Math.round(toX(hoverX)) + 0.5;
-      ctx.strokeStyle = "#8c969e"; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = th.muted; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke(); ctx.setLineDash([]);
       for (const s of series) {
         const pt = nearestPoint(s.pts, hoverX);
-        ctx.fillStyle = "#fcfefb"; ctx.strokeStyle = s.color; ctx.lineWidth = 2;
+        ctx.fillStyle = th.bg; ctx.strokeStyle = s.color; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.arc(toX(pt.x), toY(pt.y), 3.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
     }
@@ -931,9 +949,80 @@
     if (gridEl) gridEl.innerHTML = mediaTilesHtml(m, activeRuns(), entries, steps[idx]);
   });
 
+  function applyTheme(t) {
+    if (!t) return;
+    S.theme = t;
+    const r = document.documentElement.style;
+    if (t.bg) r.setProperty("--bg", t.bg);
+    if (t.fg) r.setProperty("--fg", t.fg);
+    if (t.muted) r.setProperty("--muted", t.muted);
+    if (t.border) r.setProperty("--border", t.border);
+    if (t.accent) r.setProperty("--accent", t.accent);
+    if (t.font) r.setProperty("--font", t.font);
+    if (t.plot_font) r.setProperty("--plot-font", t.plot_font);
+    if (Number.isFinite(t.radius_px)) r.setProperty("--radius", Math.min(7, Math.max(0, t.radius_px)) + "px");
+    if (Array.isArray(t.palette) && t.palette.length) {
+      PALETTE = t.palette.slice();
+      const keys = [...S.colorMap.keys()];
+      S.colorMap.clear();
+      keys.forEach((k) => runColor(k));
+    }
+    renderThemeMenu();
+    if (S.runs.length) { renderSidebar(); renderMain(); } else drawAllCharts();
+  }
+
+  function renderThemeMenu() {
+    const el = $("themeMenu"), cur = (S.theme && S.theme.name) || "paper";
+    el.innerHTML = S.themes.map((t) => {
+      const dots = (t.palette || []).slice(0, 4).map((c) => `<span class="theme-dot" style="background:${esc(c)}"></span>`).join("");
+      return `<button class="theme-opt${t.name === cur ? " active" : ""}" type="button" data-theme="${esc(t.name)}"><span>${esc(t.name)}</span><span class="theme-dots">${dots}</span></button>`;
+    }).join("");
+  }
+
+  async function loadThemes() {
+    try {
+      const res = await fetch("/api/themes");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.themes) && data.themes.length) S.themes = data.themes;
+      if (data.config) {
+        if (typeof data.config.ema === "number") {
+          S.ema = Math.min(0.99, Math.max(0, data.config.ema));
+          $("emaSlider").value = S.ema; $("emaVal").textContent = S.ema.toFixed(2);
+        }
+        if (typeof data.config.show_preempted === "boolean") {
+          S.showPreempted = data.config.show_preempted;
+          $("preemptBtn").classList.toggle("active", S.showPreempted);
+        }
+      }
+      const active = S.themes.find((t) => t.name === data.active) || S.themes[0] || DEFAULT_THEME;
+      applyTheme(active);
+    } catch (_) { renderThemeMenu(); }
+  }
+
+  $("themeBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    renderThemeMenu();
+    $("themeMenu").classList.toggle("open");
+  });
+  $("themeMenu").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-theme]");
+    if (!btn) return;
+    const name = btn.dataset.theme, found = S.themes.find((t) => t.name === name);
+    $("themeMenu").classList.remove("open");
+    if (found) applyTheme(found);
+    try {
+      const res = await fetch("/api/theme", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+      if (res.ok) { const d = await res.json(); if (d.theme) applyTheme(d.theme); }
+    } catch (_) {}
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".theme-wrap")) $("themeMenu").classList.remove("open");
+  });
+
   window.addEventListener("resize", drawAllCharts);
   setInterval(() => { if (S.live && !document.hidden) refresh(false); }, 2000);
-  refresh(true);
+  loadThemes().then(() => refresh(true));
 })();
 </script>
 </body>
