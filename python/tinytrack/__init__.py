@@ -9,9 +9,15 @@ import secrets
 import time
 from typing import Any, Mapping, Optional, Sequence
 
-from tinytrack._native import PyWriter
+try:
+    from tinytrack._native import PyWriter
+except ImportError as _err:
+    raise ImportError(
+        "tinytrack._native extension is not compiled; install with "
+        "`pip install .` or `maturin develop --release`"
+    ) from _err
 
-__all__ = ["Run", "init"]
+__all__ = ["Run", "TinyTrackCallback", "VerlLogger", "init"]
 
 _ACTIVE_RUNS: set["Run"] = set()
 
@@ -230,6 +236,14 @@ def init(
         local_rank=local_rank,
         world_size=world_size,
     )
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("TinyTrackCallback", "VerlLogger"):
+        from tinytrack import integrations
+
+        return getattr(integrations, name)
+    raise AttributeError(f"module 'tinytrack' has no attribute {name!r}")
 
 
 def _cli_main() -> None:

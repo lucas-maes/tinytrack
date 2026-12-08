@@ -8,13 +8,21 @@ version = "0.1.0"
 requires-python = ">=3.9"
 description = "Minimalist, encrypted, cluster-native experiment tracker"
 readme = "README.md"
+license = { text = "MIT" }
+keywords = ["experiment-tracking", "ml", "machine-learning", "training", "rl", "encrypted"]
+
+[project.urls]
+Homepage = "https://github.com/lucas-maes/tinytrack"
+Repository = "https://github.com/lucas-maes/tinytrack"
 
 [project.scripts]
 tinytrack = "tinytrack:_cli_main"
 tt = "tinytrack:_cli_main"
 
 [tool.maturin]
+bindings = "pyo3"
 python-source = "python"
 module-name = "tinytrack._native"
 features = ["python"]
 no-default-features = true
+include = ["ui/index.html", "LICENSE", "README.md"]
