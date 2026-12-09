@@ -455,6 +455,173 @@ pub fn themes_dir() -> PathBuf {
     config_dir().join("themes")
 }
 
+pub fn keybindings_path() -> PathBuf {
+    config_dir().join("keybindings.toml")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBindings {
+    pub ema: char,
+    pub xaxis: char,
+    pub yaxis: char,
+    pub rename: char,
+    pub export_tsv: char,
+    pub export_png: char,
+    pub copy_png: char,
+    pub zoom_out: char,
+    pub zoom_in: char,
+    pub zoom_reset: char,
+    pub select_all: char,
+    pub select_none: char,
+    pub search: char,
+    pub fold: char,
+    pub fold_all: char,
+    pub diff_only: char,
+    pub mouse: char,
+    pub refresh: char,
+    pub help: char,
+    pub quit: char,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            ema: 'e',
+            xaxis: 'x',
+            yaxis: 'y',
+            rename: 'n',
+            export_tsv: 't',
+            export_png: 'g',
+            copy_png: 'c',
+            zoom_out: '-',
+            zoom_in: '+',
+            zoom_reset: '0',
+            select_all: 'a',
+            select_none: 'c',
+            search: 'f',
+            fold: 'z',
+            fold_all: 'Z',
+            diff_only: 'd',
+            mouse: 'm',
+            refresh: 'r',
+            help: '?',
+            quit: 'q',
+        }
+    }
+}
+
+pub fn parse_keybindings_toml(raw: &str) -> KeyBindings {
+    let mut kb = KeyBindings::default();
+    for line in raw.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = unquote_toml_str(v);
+        let mut chars = val.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        match key {
+            "ema" => kb.ema = ch,
+            "xaxis" => kb.xaxis = ch,
+            "yaxis" => kb.yaxis = ch,
+            "rename" => kb.rename = ch,
+            "export_tsv" => kb.export_tsv = ch,
+            "export_png" => kb.export_png = ch,
+            "copy_png" => kb.copy_png = ch,
+            "zoom_out" => kb.zoom_out = ch,
+            "zoom_in" => kb.zoom_in = ch,
+            "zoom_reset" => kb.zoom_reset = ch,
+            "select_all" => kb.select_all = ch,
+            "select_none" => kb.select_none = ch,
+            "search" => kb.search = ch,
+            "fold" => kb.fold = ch,
+            "fold_all" => kb.fold_all = ch,
+            "diff_only" => kb.diff_only = ch,
+            "mouse" => kb.mouse = ch,
+            "refresh" => kb.refresh = ch,
+            "help" => kb.help = ch,
+            "quit" => kb.quit = ch,
+            _ => {}
+        }
+    }
+    kb
+}
+
+pub fn load_keybindings() -> KeyBindings {
+    let Ok(raw) = fs::read_to_string(keybindings_path()) else {
+        return KeyBindings::default();
+    };
+    parse_keybindings_toml(&raw)
+}
+
+pub fn format_keybindings_toml(kb: &KeyBindings) -> String {
+    format!(
+        "# tinytrack custom keybindings (~/.config/tinytrack/keybindings.toml)\n\
+         # Edit any single-character shortcut below, then run `/keys reload` in tinytrack.\n\
+         \n\
+         # Plot & fullscreen actions\n\
+         ema = \"{}\"\n\
+         xaxis = \"{}\"\n\
+         yaxis = \"{}\"\n\
+         rename = \"{}\"\n\
+         export_tsv = \"{}\"\n\
+         export_png = \"{}\"\n\
+         copy_png = \"{}\"\n\
+         zoom_out = \"{}\"\n\
+         zoom_in = \"{}\"\n\
+         zoom_reset = \"{}\"\n\
+         \n\
+         # Workspace & runs\n\
+         select_all = \"{}\"\n\
+         select_none = \"{}\"\n\
+         search = \"{}\"\n\
+         fold = \"{}\"\n\
+         fold_all = \"{}\"\n\
+         diff_only = \"{}\"\n\
+         \n\
+         # General\n\
+         mouse = \"{}\"\n\
+         refresh = \"{}\"\n\
+         help = \"{}\"\n\
+         quit = \"{}\"\n",
+        kb.ema,
+        kb.xaxis,
+        kb.yaxis,
+        kb.rename,
+        kb.export_tsv,
+        kb.export_png,
+        kb.copy_png,
+        kb.zoom_out,
+        kb.zoom_in,
+        kb.zoom_reset,
+        kb.select_all,
+        kb.select_none,
+        kb.search,
+        kb.fold,
+        kb.fold_all,
+        kb.diff_only,
+        kb.mouse,
+        kb.refresh,
+        kb.help,
+        kb.quit,
+    )
+}
+
+pub fn create_keybindings_template() -> io::Result<PathBuf> {
+    let path = keybindings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, format_keybindings_toml(&KeyBindings::default()))?;
+    Ok(path)
+}
+
 fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
@@ -882,5 +1049,32 @@ palette = [
         load_themes_from_dir(&dir, &mut list);
         assert!(list.iter().any(|x| x.name == "studio-dark"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keybindings_toml_roundtrip() {
+        let def = KeyBindings::default();
+        let tmpl = format_keybindings_toml(&def);
+        assert_eq!(parse_keybindings_toml(&tmpl), def);
+
+        let custom = r#"
+            # Custom shortcuts
+            [plot]
+            ema = "E"
+            zoom_out = "u"
+            zoom_in = "i"
+            copy_png = "y" # inline comment
+            unknown_key = "k"
+            invalid_multi = "ab"
+            quit = "Q"
+        "#;
+        let parsed = parse_keybindings_toml(custom);
+        assert_eq!(parsed.ema, 'E');
+        assert_eq!(parsed.zoom_out, 'u');
+        assert_eq!(parsed.zoom_in, 'i');
+        assert_eq!(parsed.copy_png, 'y');
+        assert_eq!(parsed.quit, 'Q');
+        assert_eq!(parsed.xaxis, def.xaxis);
+        assert_eq!(parsed.refresh, def.refresh);
     }
 }

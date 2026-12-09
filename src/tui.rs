@@ -12,9 +12,10 @@ use crate::server::{
     ssh_master_alive, ssh_remote_has_media, start_ssh_master_pty, SourceManager, SshPtyAuth,
 };
 use crate::theme::{
-    builtin_palettes, create_theme_template, get_theme, load_all_themes, load_config,
-    parse_hex_rgb, record_recent_entry, record_recent_source, resolve_palette, save_config,
-    themes_dir, LineStyle, RecentSource, Theme, UserConfig,
+    builtin_palettes, create_keybindings_template, create_theme_template, get_theme,
+    keybindings_path, load_all_themes, load_config, load_keybindings, parse_hex_rgb,
+    record_recent_entry, record_recent_source, resolve_palette, save_config, themes_dir,
+    KeyBindings, LineStyle, RecentSource, Theme, UserConfig,
 };
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -34,8 +35,10 @@ use ratatui::widgets::{
     Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -80,6 +83,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/palette", "Plot line palette: /palette [name|theme]"),
     ("/vim", "Toggle Vim keys (hjkl/G/Ctrl-d/u/:): /vim [on|off]"),
     ("/config", "Show persisted options & themes dir"),
+    ("/keys", "Customize keybindings: /keys [init|reload]"),
     ("/set", "Persist option: /set <key> <val>"),
     ("/ssh", "Sync remote dir: /ssh <spec>"),
     ("/dir", "Switch local dir: /dir <path>"),
@@ -542,6 +546,7 @@ pub(crate) enum SlashCmd {
     Palette(Option<String>),
     Vim(Option<bool>),
     Config,
+    Keys(Option<String>),
     Set { key: String, val: String },
     Ssh(String),
     Dir(String),
@@ -660,6 +665,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             _ => Err("usage: /vim [on|off]".into()),
         },
         "config" => Ok(SlashCmd::Config),
+        "keys" | "keybindings" => Ok(SlashCmd::Keys(if rest.is_empty() { None } else { Some(rest.into()) })),
         "set" => {
             let mut it = rest.splitn(2, char::is_whitespace);
             let key = it.next().unwrap_or("").trim();
@@ -1024,7 +1030,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette",
-                "/vim", "/config", "/set", "/rate", "/error", "/mouse", "/update", "/help",
+                "/vim", "/config", "/keys", "/set", "/rate", "/error", "/mouse", "/update", "/help",
                 "/quit",
             ]);
             v
@@ -1033,14 +1039,14 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/filter", "/table", "/show", "/plot", "/diff", "/media", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
             "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette", "/vim",
-            "/config", "/set", "/mouse", "/update", "/help", "/quit",
+            "/config", "/keys", "/set", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
-            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/set", "/dir",
+            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/keys", "/set", "/dir",
             "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/update",
         ],
     };
@@ -1702,7 +1708,8 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub(crate) fn kitty_transmit_rgba(
+pub(crate) fn kitty_transmit_rgba_id(
+    id: usize,
     rgba: &[u8],
     px_w: usize,
     px_h: usize,
@@ -1720,7 +1727,7 @@ pub(crate) fn kitty_transmit_rgba(
         let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap_or("");
         if first {
             out.push_str(&format!(
-                "\x1b_Ga=T,f=32,s={px_w},v={px_h},c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,i={id},f=32,s={px_w},v={px_h},c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
             ));
             first = false;
         } else {
@@ -1731,7 +1738,18 @@ pub(crate) fn kitty_transmit_rgba(
     out
 }
 
-pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String {
+#[cfg(test)]
+pub(crate) fn kitty_transmit_rgba(
+    rgba: &[u8],
+    px_w: usize,
+    px_h: usize,
+    cols: usize,
+    rows: usize,
+) -> String {
+    kitty_transmit_rgba_id(1, rgba, px_w, px_h, cols, rows)
+}
+
+pub(crate) fn kitty_transmit_png_id(id: usize, png: &[u8], cols: usize, rows: usize) -> String {
     let b64 = base64_encode(png);
     let bytes = b64.as_bytes();
     let mut out = String::with_capacity(b64.len() + 128);
@@ -1743,7 +1761,7 @@ pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String
         let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap_or("");
         if first {
             out.push_str(&format!(
-                "\x1b_Ga=T,f=100,c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,i={id},f=100,c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
             ));
             first = false;
         } else {
@@ -1752,6 +1770,89 @@ pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String
         offset = end;
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String {
+    kitty_transmit_png_id(1, png, cols, rows)
+}
+
+fn compute_kitty_frame_hash(
+    plots: &[KittyPlot],
+    media: Option<&(Rect, Vec<u8>)>,
+    thumbs: &[(Rect, Vec<u8>)],
+    theme: &ThemeColors,
+    term_size: (u16, u16),
+    ac_popup: Option<Rect>,
+    suppress_fullscreen: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    term_size.hash(&mut h);
+    theme.grid_rgb.hash(&mut h);
+    theme.axis_rgb.hash(&mut h);
+    theme.palette_rgb.hash(&mut h);
+    match theme.accent {
+        Color::Rgb(r, g, b) => (1u8, r, g, b).hash(&mut h),
+        _ => 0u8.hash(&mut h),
+    }
+    if let Some(ac) = ac_popup {
+        (ac.x, ac.y, ac.width, ac.height).hash(&mut h);
+    }
+    for kp in plots {
+        if suppress_fullscreen || kp.rect.width < 6 || kp.rect.height < 3 {
+            continue;
+        }
+        if ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
+            continue;
+        }
+        1u8.hash(&mut h);
+        (kp.rect.x, kp.rect.y, kp.rect.width, kp.rect.height).hash(&mut h);
+        kp.bg_rgb.hash(&mut h);
+        (
+            kp.bounds.0.to_bits(),
+            kp.bounds.1.to_bits(),
+            kp.bounds.2.to_bits(),
+            kp.bounds.3.to_bits(),
+        )
+            .hash(&mut h);
+        if let Some((a, b, c, d)) = kp.selection_norm {
+            (1u8, a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+        kp.series.len().hash(&mut h);
+        for (name, pts) in &kp.series {
+            name.hash(&mut h);
+            pts.len().hash(&mut h);
+            for &(x, y) in pts {
+                (x.to_bits(), y.to_bits()).hash(&mut h);
+            }
+        }
+    }
+    if let Some((rect, png)) = media {
+        if rect.width >= 6
+            && rect.height >= 3
+            && !ac_popup.map_or(false, |ac| rects_overlap(ac, *rect))
+        {
+            2u8.hash(&mut h);
+            (rect.x, rect.y, rect.width, rect.height).hash(&mut h);
+            png.len().hash(&mut h);
+            png.hash(&mut h);
+        }
+    }
+    for (rect, png) in thumbs {
+        if rect.width < 6 || rect.height < 3 {
+            continue;
+        }
+        if ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
+            continue;
+        }
+        3u8.hash(&mut h);
+        (rect.x, rect.y, rect.width, rect.height).hash(&mut h);
+        png.len().hash(&mut h);
+        png.hash(&mut h);
+    }
+    h.finish()
 }
 
 struct KittyPlot {
@@ -2042,10 +2143,19 @@ pub(crate) fn render_plot_svg(
     svg
 }
 
+static EVER_EMITTED_KITTY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_basic_terminal() -> bool {
+    let tp = env::var("TERM_PROGRAM").unwrap_or_default();
+    let term = env::var("TERM").unwrap_or_default();
+    tp == "Apple_Terminal" || term == "dumb"
+}
+
 struct TermGuard;
 
 impl TermGuard {
     fn enter() -> io::Result<Self> {
+        EVER_EMITTED_KITTY.store(false, Ordering::Relaxed);
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
@@ -2056,8 +2166,10 @@ impl TermGuard {
 impl Drop for TermGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
-        let _ = stdout.flush();
+        if EVER_EMITTED_KITTY.swap(false, Ordering::Relaxed) {
+            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+            let _ = stdout.flush();
+        }
         let _ = execute!(
             stdout,
             DisableMouseCapture,
@@ -2289,6 +2401,7 @@ struct App {
     key: Option<MasterKey>,
     encrypted: bool,
     config: UserConfig,
+    keys: KeyBindings,
     raw_theme: Theme,
     theme: ThemeColors,
     runs: Vec<RunInfo>,
@@ -2439,13 +2552,20 @@ impl App {
             .render
             .as_deref()
             .and_then(RenderMode::from_str_opt)
-            .unwrap_or(RenderMode::Kitty);
+            .unwrap_or_else(|| {
+                if is_basic_terminal() {
+                    RenderMode::Braille
+                } else {
+                    RenderMode::Kitty
+                }
+            });
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let mut app = Self {
             source,
             key,
             encrypted,
             config,
+            keys: load_keybindings(),
             raw_theme,
             theme,
             runs: Vec::new(),
@@ -4579,9 +4699,24 @@ impl App {
                     ),
                     String::new(),
                     format!("{:<18} {}", "themes_dir", themes_dir().display()),
+                    format!("{:<18} {}", "keybindings", keybindings_path().display()),
                 ];
                 self.mode = Mode::Info { title: "Persisted Configuration".into(), lines: rows };
             }
+            Ok(SlashCmd::Keys(sub)) => match sub.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("init") | Some("new") => match create_keybindings_template() {
+                    Ok(path) => {
+                        self.keys = load_keybindings();
+                        self.set_toast(format!("✓ Created {}", path.display()), false);
+                    }
+                    Err(e) => self.set_toast(format!("keys init failed: {e}"), true),
+                },
+                Some("reload") | None => {
+                    self.keys = load_keybindings();
+                    self.set_toast(format!("✓ Reloaded keybindings ({})", keybindings_path().display()), false);
+                }
+                Some(other) => self.set_toast(format!("usage: /keys [init|reload] (got '{other}')"), true),
+            },
             Ok(SlashCmd::Set { key, val }) => match key.as_str() {
                 "theme" => match self.apply_theme_by_name(&val) {
                     Ok(msg) => self.set_toast(msg, false),
@@ -5357,23 +5492,24 @@ impl App {
                 return false;
             }
         }
+        let kb = self.keys.clone();
         match key.code {
             KeyCode::Char('/') => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
             KeyCode::Char(':') if vim => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
-            KeyCode::Char('f') if matches!(self.mode, Mode::Workspace | Mode::ConfigTable { .. }) => {
+            KeyCode::Char(c) if c == kb.search && matches!(self.mode, Mode::Workspace | Mode::ConfigTable { .. }) => {
                 self.search_mode = true;
                 self.cmd_mode = false;
                 return false;
             }
-            KeyCode::Char('?') => { self.help_open = true; self.help_scroll = 0; return false; }
-            KeyCode::Char('q') if self.mode != Mode::Home => return true,
-            KeyCode::Char('r') if self.mode != Mode::Home => {
+            KeyCode::Char(c) if c == kb.help => { self.help_open = true; self.help_scroll = 0; return false; }
+            KeyCode::Char(c) if c == kb.quit && self.mode != Mode::Home => return true,
+            KeyCode::Char(c) if c == kb.refresh && self.mode != Mode::Home => {
                 self.spinner_hold = 4;
                 self.source.trigger_sync();
                 self.trigger_refresh();
                 return false;
             }
-            KeyCode::Char('m') if self.mode != Mode::Home => { self.toggle_mouse_capture(None); return false; }
+            KeyCode::Char(c) if c == kb.mouse && self.mode != Mode::Home => { self.toggle_mouse_capture(None); return false; }
             _ => {}
         }
 
@@ -5541,20 +5677,20 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
-                    KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
+                    KeyCode::Char(c) if c == kb.select_all => self.trigger_action(ActionBtn::SelectAll),
+                    KeyCode::Char(c) if c == kb.select_none => self.trigger_action(ActionBtn::SelectNone),
                     KeyCode::Esc => {
                         if self.focused_run.take().is_some() { self.set_toast("Unfocused run", false); }
                     }
-                    KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
-                    KeyCode::Char('e') => self.cycle_ema(),
-                    KeyCode::Char('-') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                    KeyCode::Char(c) if c == kb.diff_only && self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
+                    KeyCode::Char(c) if c == kb.ema => self.cycle_ema(),
+                    KeyCode::Char(c) if c == kb.zoom_out && self.focused_section.is_none() && !self.plots.is_empty() => {
                         self.trigger_action(ActionBtn::ZoomOut);
                     }
-                    KeyCode::Char('+') | KeyCode::Char('=') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                    KeyCode::Char(c) if (c == kb.zoom_in || c == '=') && self.focused_section.is_none() && !self.plots.is_empty() => {
                         self.zoom_pane_in_2x(self.plot_idx);
                     }
-                    KeyCode::Char('0') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                    KeyCode::Char(c) if c == kb.zoom_reset && self.focused_section.is_none() && !self.plots.is_empty() => {
                         self.zoom_pane_reset(self.plot_idx);
                     }
                     _ => {}
@@ -5708,18 +5844,18 @@ impl App {
                         self.plot_idx = (self.plot_idx + 1) % self.plots.len();
                         self.mode = Mode::Fullscreen(self.plot_idx);
                     }
-                    KeyCode::Char('e') => self.trigger_action(ActionBtn::Ema),
+                    KeyCode::Char(c) if c == kb.ema => self.trigger_action(ActionBtn::Ema),
                     KeyCode::Char('[') => self.ema = ((self.ema - 0.1).max(0.0) * 100.0).round() / 100.0,
                     KeyCode::Char(']') => self.ema = ((self.ema + 0.1).min(0.95) * 100.0).round() / 100.0,
-                    KeyCode::Char('x') => self.trigger_action(ActionBtn::XAxis),
-                    KeyCode::Char('y') => self.trigger_action(ActionBtn::YAxis),
-                    KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
-                    KeyCode::Char('t') => self.trigger_action(ActionBtn::Tsv),
-                    KeyCode::Char('g') => self.trigger_action(ActionBtn::PngSvg),
-                    KeyCode::Char('c') => self.trigger_action(ActionBtn::Copy),
-                    KeyCode::Char('-') => self.trigger_action(ActionBtn::ZoomOut),
-                    KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_pane_in_2x(self.plot_idx),
-                    KeyCode::Char('0') => self.zoom_pane_reset(self.plot_idx),
+                    KeyCode::Char(c) if c == kb.xaxis => self.trigger_action(ActionBtn::XAxis),
+                    KeyCode::Char(c) if c == kb.yaxis => self.trigger_action(ActionBtn::YAxis),
+                    KeyCode::Char(c) if c == kb.rename => self.trigger_action(ActionBtn::Rename),
+                    KeyCode::Char(c) if c == kb.export_tsv => self.trigger_action(ActionBtn::Tsv),
+                    KeyCode::Char(c) if c == kb.export_png => self.trigger_action(ActionBtn::PngSvg),
+                    KeyCode::Char(c) if c == kb.copy_png => self.trigger_action(ActionBtn::Copy),
+                    KeyCode::Char(c) if c == kb.zoom_out => self.trigger_action(ActionBtn::ZoomOut),
+                    KeyCode::Char(c) if c == kb.zoom_in || c == '=' => self.zoom_pane_in_2x(self.plot_idx),
+                    KeyCode::Char(c) if c == kb.zoom_reset => self.zoom_pane_reset(self.plot_idx),
                     KeyCode::Char('p') => self.show_preempted = !self.show_preempted,
                     _ => {}
                 }
@@ -6617,8 +6753,8 @@ impl App {
         let runs_border = if focused { self.focus_border_color() } else { self.theme.border };
         let runs_border_type = if focused { BorderType::Thick } else { BorderType::Rounded };
         let runs_bg = self.theme.surface_bg;
-        let all_lbl = "[a] all";
-        let none_lbl = "[c] none";
+        let all_lbl = format!("[{}] all", self.keys.select_all);
+        let none_lbl = format!("[{}] none", self.keys.select_none);
         let all_st = if self.is_flashing(ActionBtn::SelectAll) {
             Style::default().fg(self.theme.canvas_bg).bg(self.theme.accent).add_modifier(Modifier::BOLD)
         } else {
@@ -6634,9 +6770,9 @@ impl App {
             .title_bottom(
                 Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(all_lbl, all_st),
+                    Span::styled(all_lbl.clone(), all_st),
                     Span::raw(" "),
-                    Span::styled(none_lbl, none_st),
+                    Span::styled(none_lbl.clone(), none_st),
                     Span::raw(" "),
                 ])
                 .right_aligned(),
@@ -7527,16 +7663,16 @@ impl App {
         f.render_widget(outer, area);
 
         let mut btns: Vec<(ActionBtn, String, bool)> = vec![
-            (ActionBtn::Ema, format!(" [e] EMA {:.2} ", self.ema), self.ema > 0.0),
-            (ActionBtn::XAxis, format!(" [x] X:{} ", pane.x_axis.label()), pane.x_axis != XAxis::Step),
-            (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
-            (ActionBtn::Rename, " [n] Rename ".into(), false),
-            (ActionBtn::Tsv, " [t] TSV ".into(), false),
-            (ActionBtn::PngSvg, " [g] PNG ".into(), false),
-            (ActionBtn::Copy, " [c] Copy ".into(), false),
+            (ActionBtn::Ema, format!(" [{}] EMA {:.2} ", self.keys.ema, self.ema), self.ema > 0.0),
+            (ActionBtn::XAxis, format!(" [{}] X:{} ", self.keys.xaxis, pane.x_axis.label()), pane.x_axis != XAxis::Step),
+            (ActionBtn::YAxis, format!(" [{}] Y-axis ", self.keys.yaxis), false),
+            (ActionBtn::Rename, format!(" [{}] Rename ", self.keys.rename), false),
+            (ActionBtn::Tsv, format!(" [{}] TSV ", self.keys.export_tsv), false),
+            (ActionBtn::PngSvg, format!(" [{}] PNG ", self.keys.export_png), false),
+            (ActionBtn::Copy, format!(" [{}] Copy ", self.keys.copy_png), false),
         ];
         if pane.x_range.is_some() || pane.y_range.is_some() || !pane.zoom_stack.is_empty() {
-            btns.push((ActionBtn::ZoomOut, " [-] Zoom out ".into(), true));
+            btns.push((ActionBtn::ZoomOut, format!(" [{}] Zoom out ", self.keys.zoom_out), true));
         }
         btns.push((ActionBtn::Back, " [Esc] Back ".into(), false));
         let total_btn_w: u16 = btns
@@ -7746,9 +7882,9 @@ impl App {
         let btns: Vec<(ActionBtn, String, bool)> = vec![
             (ActionBtn::TableInspect, " [Enter] Inspect ".into(), false),
             (ActionBtn::TableToggle, " [Space] Toggle ".into(), false),
-            (ActionBtn::TableDiff, " [d] Diff only ".into(), diff_only),
-            (ActionBtn::SelectAll, " [a] all ".into(), false),
-            (ActionBtn::SelectNone, " [c] none ".into(), false),
+            (ActionBtn::TableDiff, format!(" [{}] Diff only ", self.keys.diff_only), diff_only),
+            (ActionBtn::SelectAll, format!(" [{}] all ", self.keys.select_all), false),
+            (ActionBtn::SelectNone, format!(" [{}] none ", self.keys.select_none), false),
             (ActionBtn::TablePlots, " [←] Back ".into(), false),
         ];
         let total_btn_w: u16 = btns
@@ -8878,6 +9014,7 @@ impl App {
                     ("/palette", "/palette [name|theme]", "Set standalone plot line palette (live preview)", "/palette viridis  /palette theme"),
                     ("/vim", "/vim [on|off]", "Toggle optional Vim keybindings (hjkl/G/Ctrl-d/u/:)", "/vim on"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
+                    ("/keys", "/keys [init|reload]", "Create or reload custom keybindings.toml", "/keys init"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
                     ("/rate", "/rate <secs|off>", "Set cluster auto-sync rate or pause (alias /sync)", "/rate 15  /rate off"),
                     ("/error", "/error", "Show full sync / connection error details", "/error"),
@@ -9327,15 +9464,22 @@ pub fn run_tui(
         app.begin_ssh_connect(spec, dir_str);
     }
     let mut last_term_size = crossterm::terminal::size().unwrap_or((120, 36));
+    let mut last_kitty_hash: Option<u64> = None;
+    let mut last_kitty_count: usize = 0;
+    let mut last_drag_kitty_emit: Option<Instant> = None;
     let mut needs_draw = true;
 
     loop {
         if let Ok(sz) = crossterm::terminal::size() {
             if sz != last_term_size {
                 last_term_size = sz;
-                let mut stdout = io::stdout();
-                let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
-                let _ = stdout.flush();
+                last_kitty_hash = None;
+                last_kitty_count = 0;
+                if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
+                    let mut stdout = io::stdout();
+                    let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                    let _ = stdout.flush();
+                }
                 let _ = terminal.autoresize();
                 let _ = terminal.clear();
                 app.last_cols = sz.0;
@@ -9358,66 +9502,116 @@ pub fn run_tui(
         }
         if needs_draw {
             terminal.draw(|f| app.draw(f))?;
-            if app.kitty_supported || app.render_mode == RenderMode::Kitty {
-                let mut kbuf = String::with_capacity(4096);
-                kbuf.push_str("\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\");
+            let kitty_enabled = app.render_mode == RenderMode::Kitty
+                || (app.render_mode == RenderMode::Auto && app.kitty_supported);
+            if kitty_enabled || last_kitty_count > 0 {
                 let suppress_fullscreen_kitty =
                     matches!(app.mode, Mode::Fullscreen(_)) && app.hits.ac_popup.is_some();
-                for kp in &app.kitty_plots {
-                    if suppress_fullscreen_kitty || kp.rect.width < 6 || kp.rect.height < 3 {
-                        continue;
+                let frame_hash = if kitty_enabled {
+                    compute_kitty_frame_hash(
+                        &app.kitty_plots,
+                        app.kitty_media.as_ref(),
+                        &app.kitty_media_thumbs,
+                        &app.theme,
+                        last_term_size,
+                        app.hits.ac_popup,
+                        suppress_fullscreen_kitty,
+                    )
+                } else {
+                    0
+                };
+                let drag_throttled = app.drag_zoom.is_some()
+                    && last_drag_kitty_emit
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(75));
+                if last_kitty_hash != Some(frame_hash) && !drag_throttled {
+                    if app.drag_zoom.is_some() {
+                        last_drag_kitty_emit = Some(Instant::now());
+                    } else {
+                        last_drag_kitty_emit = None;
                     }
-                    if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
-                        continue;
+                    let mut kbuf = String::with_capacity(4096);
+                    let mut img_id = 0usize;
+                    if kitty_enabled {
+                        for kp in &app.kitty_plots {
+                            if suppress_fullscreen_kitty || kp.rect.width < 6 || kp.rect.height < 3 {
+                                continue;
+                            }
+                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
+                                continue;
+                            }
+                            img_id += 1;
+                            let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme);
+                            kbuf.push_str(&format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1));
+                            kbuf.push_str(&kitty_transmit_rgba_id(
+                                img_id,
+                                &rgba,
+                                px_w,
+                                px_h,
+                                kp.rect.width as usize,
+                                kp.rect.height as usize,
+                            ));
+                        }
+                        if let Some((rect, ref png)) = app.kitty_media {
+                            if rect.width >= 6
+                                && rect.height >= 3
+                                && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
+                            {
+                                img_id += 1;
+                                kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
+                                kbuf.push_str(&kitty_transmit_png_id(
+                                    img_id,
+                                    png,
+                                    rect.width as usize,
+                                    rect.height as usize,
+                                ));
+                            }
+                        }
+                        for (rect, png) in &app.kitty_media_thumbs {
+                            if rect.width < 6 || rect.height < 3 {
+                                continue;
+                            }
+                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
+                                continue;
+                            }
+                            img_id += 1;
+                            kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
+                            kbuf.push_str(&kitty_transmit_png_id(
+                                img_id,
+                                png,
+                                rect.width as usize,
+                                rect.height as usize,
+                            ));
+                        }
                     }
-                    let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme);
-                    kbuf.push_str(&format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1));
-                    kbuf.push_str(&kitty_transmit_rgba(
-                        &rgba,
-                        px_w,
-                        px_h,
-                        kp.rect.width as usize,
-                        kp.rect.height as usize,
-                    ));
+                    let mut out = String::with_capacity(kbuf.len() + 128);
+                    if img_id == 0 {
+                        if last_kitty_count > 0 && EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
+                            out.push_str("\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?2026l");
+                        }
+                    } else {
+                        EVER_EMITTED_KITTY.store(true, Ordering::Relaxed);
+                        out.push_str("\x1b[?2026h");
+                        out.push_str(&kbuf);
+                        for stale_id in (img_id + 1)..=last_kitty_count {
+                            out.push_str(&format!("\x1b_Ga=d,d=i,i={stale_id},q=2\x1b\\"));
+                        }
+                        if app.cmd_mode {
+                            if let Some(ib) = app.hits.input_box {
+                                let cx = (ib.x + 4 + app.cmd_buf.chars().count() as u16)
+                                    .min(ib.x + ib.width.saturating_sub(2));
+                                out.push_str(&format!("\x1b[{};{}H", ib.y + 2, cx + 1));
+                            }
+                        }
+                        out.push_str("\x1b[?2026l");
+                    }
+                    if !out.is_empty() {
+                        let mut stdout = io::stdout();
+                        let _ = stdout.write_all(out.as_bytes());
+                        let _ = stdout.flush();
+                    }
+                    last_kitty_count = img_id;
+                    last_kitty_hash = Some(frame_hash);
                 }
-                if let Some((rect, ref png)) = app.kitty_media {
-                    if rect.width >= 6
-                        && rect.height >= 3
-                        && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
-                    {
-                        kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
-                        kbuf.push_str(&kitty_transmit_png(
-                            png,
-                            rect.width as usize,
-                            rect.height as usize,
-                        ));
-                    }
-                }
-                for (rect, png) in &app.kitty_media_thumbs {
-                    if rect.width < 6 || rect.height < 3 {
-                        continue;
-                    }
-                    if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
-                        continue;
-                    }
-                    kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
-                    kbuf.push_str(&kitty_transmit_png(
-                        png,
-                        rect.width as usize,
-                        rect.height as usize,
-                    ));
-                }
-                if app.cmd_mode {
-                    if let Some(ib) = app.hits.input_box {
-                        let cx = (ib.x + 4 + app.cmd_buf.chars().count() as u16)
-                            .min(ib.x + ib.width.saturating_sub(2));
-                        kbuf.push_str(&format!("\x1b[{};{}H", ib.y + 2, cx + 1));
-                    }
-                }
-                kbuf.push_str("\x1b[?2026l");
-                let mut stdout = io::stdout();
-                let _ = stdout.write_all(kbuf.as_bytes());
-                let _ = stdout.flush();
             }
             needs_draw = false;
         }
@@ -9431,15 +9625,41 @@ pub fn run_tui(
                     app.handle_paste(&text);
                     needs_draw = true;
                 }
-                Event::Mouse(m) => {
+                Event::Mouse(mut m) => {
+                    if matches!(m.kind, MouseEventKind::Drag(_)) {
+                        while event::poll(Duration::ZERO)? {
+                            match event::read()? {
+                                Event::Mouse(next) if matches!(next.kind, MouseEventKind::Drag(_)) => {
+                                    m = next;
+                                }
+                                Event::Mouse(next) => {
+                                    app.handle_mouse(m);
+                                    m = next;
+                                    break;
+                                }
+                                Event::Key(k) => {
+                                    app.handle_mouse(m);
+                                    if app.handle_key(k) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                     app.handle_mouse(m);
                     needs_draw = true;
                 }
                 Event::Resize(w, h) => {
                     last_term_size = (w, h);
-                    let mut stdout = io::stdout();
-                    let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
-                    let _ = stdout.flush();
+                    last_kitty_hash = None;
+                    last_kitty_count = 0;
+                    if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
+                        let mut stdout = io::stdout();
+                        let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                        let _ = stdout.flush();
+                    }
                     let _ = terminal.autoresize();
                     let _ = terminal.clear();
                     app.last_cols = w;
@@ -9558,7 +9778,44 @@ mod tests {
         assert_eq!(parse_slash_command("/images").unwrap(), SlashCmd::Media);
         assert_eq!(parse_slash_command("/videos").unwrap(), SlashCmd::Media);
         let kpng = kitty_transmit_png(b"\x89PNG\r\n\x1a\n", 40, 12);
-        assert!(kpng.contains("a=T,f=100,c=40,r=12,q=2,C=1"));
+        assert!(kpng.contains("a=T,i=1,f=100,c=40,r=12,q=2,C=1"));
+        let krgba = kitty_transmit_rgba_id(3, &[0u8; 16], 2, 2, 10, 4);
+        assert!(krgba.contains("a=T,i=3,f=32,s=2,v=2,c=10,r=4,q=2,C=1"));
+
+        let theme = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let kp1 = KittyPlot {
+            rect: Rect { x: 2, y: 2, width: 30, height: 10 },
+            series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
+            bounds: (0.0, 1.0, 0.0, 1.0),
+            bg_rgb: theme.surface_rgb,
+            selection_norm: None,
+        };
+        let kp2 = KittyPlot {
+            rect: kp1.rect,
+            series: kp1.series.clone(),
+            bounds: kp1.bounds,
+            bg_rgb: kp1.bg_rgb,
+            selection_norm: Some((0.1, 0.1, 0.5, 0.5)),
+        };
+        let h1 = compute_kitty_frame_hash(&[kp1], None, &[], &theme, (120, 36), None, false);
+        let h1_same = compute_kitty_frame_hash(
+            &[KittyPlot {
+                rect: Rect { x: 2, y: 2, width: 30, height: 10 },
+                series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
+                bounds: (0.0, 1.0, 0.0, 1.0),
+                bg_rgb: theme.surface_rgb,
+                selection_norm: None,
+            }],
+            None,
+            &[],
+            &theme,
+            (120, 36),
+            None,
+            false,
+        );
+        let h2 = compute_kitty_frame_hash(&[kp2], None, &[], &theme, (120, 36), None, false);
+        assert_eq!(h1, h1_same);
+        assert_ne!(h1, h2);
         assert!(!cmd_takes_args("/quit"));
     }
 
@@ -9694,7 +9951,7 @@ mod tests {
         assert_eq!(base64_encode(b"tinytrack"), "dGlueXRyYWNr");
         let rgba = vec![42u8; 40 * 40 * 4];
         let seq = kitty_transmit_rgba(&rgba, 40, 40, 4, 2);
-        assert!(seq.starts_with("\x1b_Ga=T,f=32,s=40,v=40,c=4,r=2,q=2,C=1,m=1;"));
+        assert!(seq.starts_with("\x1b_Ga=T,i=1,f=32,s=40,v=40,c=4,r=2,q=2,C=1,m=1;"));
         assert!(seq.contains("\x1b_Gm=0;"));
         assert!(seq.ends_with("\x1b\\"));
     }

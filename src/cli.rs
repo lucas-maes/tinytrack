@@ -2053,7 +2053,50 @@ fn cmd_config() -> Result<(), String> {
     println!("show_preempted {}", cfg.show_preempted);
     println!("vim_keys       {}", cfg.vim_keys);
     println!("themes_dir     {}", crate::theme::themes_dir().display());
+    println!("keybindings    {}", crate::theme::keybindings_path().display());
     Ok(())
+}
+
+fn cmd_keys(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("init") => {
+            let path = crate::theme::create_keybindings_template()
+                .map_err(|e| format!("failed to create keybindings.toml: {e}"))?;
+            println!("Created keybindings config: {}", path.display());
+            Ok(())
+        }
+        None => {
+            let path = crate::theme::keybindings_path();
+            let kb = crate::theme::load_keybindings();
+            println!(
+                "file           {} ({})",
+                path.display(),
+                if path.exists() { "loaded" } else { "defaults; run `tt keys init` to create" }
+            );
+            println!("ema            {}", kb.ema);
+            println!("xaxis          {}", kb.xaxis);
+            println!("yaxis          {}", kb.yaxis);
+            println!("rename         {}", kb.rename);
+            println!("export_tsv     {}", kb.export_tsv);
+            println!("export_png     {}", kb.export_png);
+            println!("copy_png       {}", kb.copy_png);
+            println!("zoom_out       {}", kb.zoom_out);
+            println!("zoom_in        {}", kb.zoom_in);
+            println!("zoom_reset     {}", kb.zoom_reset);
+            println!("select_all     {}", kb.select_all);
+            println!("select_none    {}", kb.select_none);
+            println!("search         {}", kb.search);
+            println!("fold           {}", kb.fold);
+            println!("fold_all       {}", kb.fold_all);
+            println!("diff_only      {}", kb.diff_only);
+            println!("mouse          {}", kb.mouse);
+            println!("refresh        {}", kb.refresh);
+            println!("help           {}", kb.help);
+            println!("quit           {}", kb.quit);
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown subcommand for keys: '{other}' (expected `tt keys [init]`)")),
+    }
 }
 
 pub fn parse_rate_secs(input: &str) -> Result<u64, String> {
@@ -2226,7 +2269,7 @@ fn usage() {
            wandb|swanlab|tensorboard|tb <spec|url|local_path> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
-           theme [name | new <name> [--json|--toml]] | palette [name] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
+           theme [name | new <name> [--json|--toml]] | palette [name] | keys [init] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
            update [--main] [--verbose] | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
@@ -2259,6 +2302,7 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("dir") => cmd_dir_shortcut(&args[2..]),
         Some("theme") => cmd_theme(&args[2..]),
         Some("palette") => cmd_palette(&args[2..]),
+        Some("keys" | "keybindings") => cmd_keys(&args[2..]),
         Some("vim") => cmd_vim(&args[2..]),
         Some("config") => cmd_config(),
         Some("set") => cmd_set(&args[2..]),
