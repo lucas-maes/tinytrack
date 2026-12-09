@@ -1,6 +1,6 @@
 use crate::cli::{
     check_newer_release, flatten_json, fmt_age, fmt_num, parse_rate_secs, resolve_run,
-    run_update_with_progress, sparkline, truncate, PALETTE,
+    run_update_with_progress, sparkline, truncate, TuiLaunchOpts, PALETTE,
 };
 use crate::crypto::MasterKey;
 use crate::import::{
@@ -1717,7 +1717,8 @@ pub(crate) fn kitty_transmit_rgba_id(
     cols: usize,
     rows: usize,
 ) -> String {
-    let b64 = base64_encode(rgba);
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(rgba, 1);
+    let b64 = base64_encode(&compressed);
     let bytes = b64.as_bytes();
     let mut out = String::with_capacity(b64.len() + 128);
     let mut offset = 0;
@@ -1728,7 +1729,7 @@ pub(crate) fn kitty_transmit_rgba_id(
         let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap_or("");
         if first {
             out.push_str(&format!(
-                "\x1b_Ga=T,i={id},f=32,s={px_w},v={px_h},c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,f=32,o=z,i={id},s={px_w},v={px_h},c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
             ));
             first = false;
         } else {
@@ -1893,25 +1894,7 @@ pub(crate) fn encode_rgba_png(rgba: &[u8], width: usize, height: usize) -> Vec<u
         raw.extend_from_slice(&rgba[start..start + row_bytes]);
     }
 
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(65535);
-        let bfinal = u8::from(offset + len == raw.len());
-        let len_u16 = len as u16;
-        zlib.push(bfinal);
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in &raw {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -2028,9 +2011,9 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
 fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
     let (px_w, px_h) = if kp.is_grid {
-        ((w * 6).clamp(120, 380), (h * 12).clamp(60, 200))
+        ((w * 10).clamp(200, 680), (h * 20).clamp(120, 380))
     } else {
-        ((w * 6).clamp(160, 640), (h * 12).clamp(80, 360))
+        ((w * 10).clamp(320, 1200), (h * 20).clamp(180, 680))
     };
     let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
@@ -2399,6 +2382,7 @@ struct ActiveRemotePull {
     sync_secs: Arc<AtomicU64>,
     force_now: Arc<AtomicBool>,
     syncing: Arc<AtomicBool>,
+    media_downloading: Arc<AtomicBool>,
     updated: Arc<AtomicBool>,
 }
 
@@ -2474,6 +2458,7 @@ struct App {
     media_prompt: Option<MediaPromptState>,
     active_remote_pull: Option<ActiveRemotePull>,
     active_session: Option<RecentSource>,
+    pending_launch: Option<TuiLaunchOpts>,
     ssh_auth: Option<SshAuthModal>,
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
@@ -2640,6 +2625,7 @@ impl App {
             media_prompt: None,
             active_remote_pull: None,
             active_session: None,
+            pending_launch: None,
             ssh_auth: None,
             available_update: None,
             update_check_rx: None,
@@ -2685,6 +2671,53 @@ impl App {
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
+    }
+
+    fn apply_pending_launch(&mut self) {
+        let Some(opts) = self.pending_launch.take() else {
+            return;
+        };
+        if let Some(ref expr) = opts.filter {
+            if apply_select_expr(&self.runs, &mut self.selected, expr).is_ok() {
+                self.active_filter = Some(expr.clone());
+                self.user_cleared_all = self.selected.is_empty();
+            }
+        }
+        if !opts.plots.is_empty() {
+            self.plots = opts
+                .plots
+                .iter()
+                .map(|(y, x)| {
+                    let mut p = PlotPane::new(
+                        y.clone(),
+                        x.as_deref().map(XAxis::parse).unwrap_or(XAxis::Step),
+                    );
+                    p.x_range = opts.xrange;
+                    p.y_range = opts.yrange;
+                    p
+                })
+                .collect();
+            self.plot_idx = 0;
+        } else if opts.xrange.is_some() || opts.yrange.is_some() {
+            for p in &mut self.plots {
+                if !p.is_media {
+                    if opts.xrange.is_some() {
+                        p.x_range = opts.xrange;
+                    }
+                    if opts.yrange.is_some() {
+                        p.y_range = opts.yrange;
+                    }
+                }
+            }
+        }
+        if let Some(zidx) = opts.zoom {
+            if !self.plots.is_empty() {
+                let idx = zidx.min(self.plots.len() - 1);
+                self.plot_idx = idx;
+                self.focus = Focus::Grid;
+                self.mode = Mode::Fullscreen(idx);
+            }
+        }
     }
 
     fn bump_data_rev(&mut self) {
@@ -2749,18 +2782,33 @@ impl App {
         let sync_secs = Arc::new(AtomicU64::new(self.source.sync_secs));
         let force_now = Arc::new(AtomicBool::new(false));
         let syncing = Arc::new(AtomicBool::new(false));
+        let media_downloading = Arc::new(AtomicBool::new(false));
         let updated = Arc::new(AtomicBool::new(false));
 
         let stop_bg = Arc::clone(&stop);
         let sync_bg = Arc::clone(&sync_secs);
         let force_bg = Arc::clone(&force_now);
         let syncing_bg = Arc::clone(&syncing);
+        let media_dl_bg = Arc::clone(&media_downloading);
         let updated_bg = Arc::clone(&updated);
         let remote_bg = remote.clone();
         let key = self.key.clone();
         let store = self.source.store();
 
         thread::spawn(move || {
+            // Phase 2 for W&B: immediately fetch media in background after fast scalar load
+            if provider == "wandb" && include_media && !stop_bg.load(Ordering::Relaxed) {
+                media_dl_bg.store(true, Ordering::Relaxed);
+                syncing_bg.store(true, Ordering::Relaxed);
+                if pull_wandb_with_opts(&remote_bg, &out_dir, key.clone(), true).is_ok() {
+                    if let Ok(mut s) = store.lock() {
+                        let _ = s.refresh();
+                    }
+                    updated_bg.store(true, Ordering::Release);
+                }
+                media_dl_bg.store(false, Ordering::Relaxed);
+                syncing_bg.store(false, Ordering::Relaxed);
+            }
             let mut last_pull = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
@@ -2797,6 +2845,7 @@ impl App {
             sync_secs,
             force_now,
             syncing,
+            media_downloading,
             updated,
         });
     }
@@ -2856,7 +2905,9 @@ impl App {
                         Ok(remote) => {
                             focus_single = remote.run_id.is_some();
                             let res = if provider == "wandb" {
-                                pull_wandb_with_opts(&remote, &out_dir, key, include_media)
+                                // Phase 1: fast scalars first so Workspace opens immediately;
+                                // media downloads in Phase 2 on background thread if include_media.
+                                pull_wandb_with_opts(&remote, &out_dir, key, false)
                             } else {
                                 pull_swanlab(&remote, &out_dir, key)
                             };
@@ -3158,6 +3209,9 @@ impl App {
                     if self.mode == Mode::Home && !self.explicit_home {
                         self.mode = Mode::Workspace;
                     }
+                    if self.pull_rx.is_none() && self.media_check_rx.is_none() {
+                        self.apply_pending_launch();
+                    }
                 }
                 self.refresh_rx = None;
                 dirty = true;
@@ -3247,6 +3301,7 @@ impl App {
                         self.sync_plots();
                         self.mode = Mode::Workspace;
                         self.focus = Focus::Sidebar;
+                        self.apply_pending_launch();
                         record_recent_entry(
                             &mut self.config,
                             Some(res.provider.to_string()),
@@ -6552,11 +6607,17 @@ impl App {
             ))
         } else if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
+            let media_dl = self
+                .active_remote_pull
+                .as_ref()
+                .map_or(false, |p| p.media_downloading.load(Ordering::Relaxed));
             let remote_syncing = self
                 .active_remote_pull
                 .as_ref()
                 .map_or(false, |p| p.syncing.load(Ordering::Relaxed));
-            let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing || remote_syncing {
+            let lbl = self.pulling_label.as_deref().unwrap_or(if media_dl {
+                "Downloading media..."
+            } else if snap.syncing || remote_syncing {
                 "Syncing"
             } else {
                 "Refreshing"
@@ -9476,21 +9537,18 @@ fn write_export(path: &str, fmt: &str, pts: &[Point]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn run_tui(
-    initial_dir: Option<PathBuf>,
-    initial_ssh: Option<String>,
-    sync_secs: u64,
-    key: Option<MasterKey>,
-) -> io::Result<()> {
+pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
     let cfg = load_config();
-    let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs };
-    let has_explicit_ssh = initial_ssh.as_deref().map_or(false, |s| !s.trim().is_empty());
-    let bare_home = initial_dir.is_none() && !has_explicit_ssh;
-    let fallback_dir = initial_dir.clone().unwrap_or_else(|| PathBuf::from("./runs"));
+    let effective_sync = if opts.sync_secs > 0 { opts.sync_secs } else { cfg.sync_secs };
+    let has_explicit_ssh = opts.ssh.as_deref().map_or(false, |s| !s.trim().is_empty());
+    let has_pull = opts.wandb.is_some() || opts.swanlab.is_some() || opts.tensorboard.is_some();
+    let bare_home = opts.dir.is_none() && !has_explicit_ssh && !has_pull;
+    let fallback_dir = opts.dir.clone().unwrap_or_else(|| PathBuf::from("./runs"));
     let mut deferred_ssh: Option<(String, String)> = None;
-    let source = match initial_ssh {
+    let source = match opts.ssh.clone() {
         Some(spec) if !spec.trim().is_empty() => {
-            let dir_str = initial_dir
+            let dir_str = opts
+                .dir
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default();
@@ -9508,10 +9566,47 @@ pub fn run_tui(
     let _guard = TermGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::new(source, key, cfg);
+    if let Some(ref theme_name) = opts.theme {
+        app.raw_theme = get_theme(theme_name);
+        app.theme = ThemeColors::from_theme_and_palette(
+            &app.raw_theme,
+            app.active_palette.as_deref(),
+            app.theme.no_color,
+        );
+    }
+    if let Some(ref pal_name) = opts.palette {
+        app.active_palette = if pal_name.eq_ignore_ascii_case("theme") {
+            None
+        } else {
+            Some(pal_name.clone())
+        };
+        app.theme = ThemeColors::from_theme_and_palette(
+            &app.raw_theme,
+            app.active_palette.as_deref(),
+            app.theme.no_color,
+        );
+    }
+    if let Some(ema) = opts.ema {
+        app.ema = ema.clamp(0.0, 0.99);
+    }
+    if opts.filter.is_some()
+        || !opts.plots.is_empty()
+        || opts.xrange.is_some()
+        || opts.yrange.is_some()
+        || opts.zoom.is_some()
+    {
+        app.pending_launch = Some(opts.clone());
+    }
     if bare_home {
         app.explicit_home = true;
         app.mode = Mode::Home;
         app.recent_cursor = 0;
+    } else if let Some(spec) = opts.wandb.clone() {
+        app.start_pull("wandb", spec);
+    } else if let Some(spec) = opts.swanlab.clone() {
+        app.start_pull("swanlab", spec);
+    } else if let Some(spec) = opts.tensorboard.clone() {
+        app.start_pull("tensorboard", spec);
     } else if has_explicit_ssh && deferred_ssh.is_none() {
         let snap = app.source.status();
         app.active_session = Some(RecentSource {
@@ -9519,7 +9614,7 @@ pub fn run_tui(
             dir: snap.dir,
             ssh: Some(snap.ssh),
         });
-    } else if let Some(ref d) = initial_dir {
+    } else if let Some(ref d) = opts.dir {
         app.active_session = Some(RecentSource {
             kind: None,
             dir: d.display().to_string(),
@@ -9847,7 +9942,7 @@ mod tests {
         let kpng = kitty_transmit_png(b"\x89PNG\r\n\x1a\n", 40, 12);
         assert!(kpng.contains("a=T,i=1,f=100,c=40,r=12,q=2,C=1"));
         let krgba = kitty_transmit_rgba_id(3, &[0u8; 16], 2, 2, 10, 4);
-        assert!(krgba.contains("a=T,i=3,f=32,s=2,v=2,c=10,r=4,q=2,C=1"));
+        assert!(krgba.contains("a=T,f=32,o=z,i=3,s=2,v=2,c=10,r=4,q=2,C=1"));
 
         let theme = ThemeColors::from_theme(&get_theme("midnight"), false);
         let kp1 = KittyPlot {
@@ -10022,9 +10117,23 @@ mod tests {
         assert_eq!(base64_encode(b"tinytrack"), "dGlueXRyYWNr");
         let rgba = vec![42u8; 40 * 40 * 4];
         let seq = kitty_transmit_rgba(&rgba, 40, 40, 4, 2);
-        assert!(seq.starts_with("\x1b_Ga=T,i=1,f=32,s=40,v=40,c=4,r=2,q=2,C=1,m=1;"));
-        assert!(seq.contains("\x1b_Gm=0;"));
+        assert!(seq.starts_with("\x1b_Ga=T,f=32,o=z,i=1,s=40,v=40,c=4,r=2,q=2,C=1,m=0;"));
+        assert!(seq.len() < 200);
         assert!(seq.ends_with("\x1b\\"));
+
+        // Verify multi-chunk transmission on incompressible payload
+        let mut noisy = vec![0u8; 8000];
+        let mut x: u32 = 0x1234_5678;
+        for b in &mut noisy {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 0xff) as u8;
+        }
+        let seq_multi = kitty_transmit_rgba(&noisy, 50, 40, 5, 2);
+        assert!(seq_multi.starts_with("\x1b_Ga=T,f=32,o=z,i=1,s=50,v=40,c=5,r=2,q=2,C=1,m=1;"));
+        assert!(seq_multi.contains("\x1b_Gm=0;"));
+        assert!(seq_multi.ends_with("\x1b\\"));
     }
 
     #[test]

@@ -34,6 +34,289 @@ pub fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
     base.join(hex)
 }
 
+/// Deterministic per-table cache directory under `~/.cache/tinytrack/views/<hash>/`
+/// (fallback: `$TMPDIR/tinytrack-views/<hash>/`) for `tt view`.
+pub fn view_cache_dir(label: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in label.trim().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let hex = format!("{h:016x}");
+    let base = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("views"))
+        .unwrap_or_else(|| env::temp_dir().join("tinytrack-views"));
+    base.join(hex)
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '"' if cur.trim().is_empty() => {
+                    cur.clear();
+                    in_quotes = true;
+                }
+                ',' => {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+fn parse_nonneg_int_step(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Ok(u) = t.parse::<u64>() {
+        return Some(u);
+    }
+    let f: f64 = t.parse().ok()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+/// Convert CSV, TSV, or JSONL table text into tinytrack run directories inside `out_dir`.
+/// Returns `(logged_y_metrics, optional_x_metric_name)`.
+/// When `x_col` is a non-negative integer column, it becomes the run `step` and `x_metric` is `None`.
+/// Otherwise row index is used as `step` and `x_col` is logged as a scalar metric returned in `Some(x_col)`.
+pub fn convert_table_to_runs(
+    input: &str,
+    default_run: &str,
+    x_col: Option<&str>,
+    y_cols: &[String],
+    group_col: Option<&str>,
+    out_dir: &Path,
+) -> io::Result<(Vec<String>, Option<String>)> {
+    let first_line = input
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "input table is empty"))?;
+
+    let mut rows: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut col_order: Vec<String> = Vec::new();
+    let mut push_col = |name: &str| {
+        if !col_order.iter().any(|c| c == name) {
+            col_order.push(name.to_string());
+        }
+    };
+
+    if first_line.starts_with('{') {
+        for line in input.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let val: Value = serde_json::from_str(t).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid JSONL row: {e}"))
+            })?;
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let mut row = BTreeMap::new();
+            for (k, v) in obj {
+                let s = match v {
+                    Value::Number(n) => n.to_string(),
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                push_col(k);
+                row.insert(k.clone(), s);
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+    } else {
+        let is_tsv = first_line.contains('\t');
+        let mut lines = input.lines().filter(|l| !l.trim().is_empty());
+        let header_line = lines.next().unwrap_or("");
+        let headers: Vec<String> = if is_tsv {
+            header_line.split('\t').map(|s| s.trim().to_string()).collect()
+        } else {
+            split_csv_line(header_line)
+        };
+        for h in &headers {
+            if !h.is_empty() {
+                push_col(h);
+            }
+        }
+        for line in lines {
+            let fields: Vec<String> = if is_tsv {
+                line.split('\t').map(|s| s.trim().to_string()).collect()
+            } else {
+                split_csv_line(line)
+            };
+            let mut row = BTreeMap::new();
+            for (h, f) in headers.iter().zip(fields.iter()) {
+                if !h.is_empty() && !f.is_empty() {
+                    row.insert(h.clone(), f.clone());
+                }
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no data rows found in input",
+        ));
+    }
+
+    let effective_x: Option<&str> = x_col.or_else(|| {
+        if col_order.iter().any(|c| c == "step") {
+            Some("step")
+        } else if col_order.iter().any(|c| c == "_step") {
+            Some("_step")
+        } else {
+            None
+        }
+    });
+
+    let x_is_int_step = match effective_x {
+        Some(xc) => {
+            let mut saw_any = false;
+            let mut all_int = true;
+            for r in &rows {
+                if let Some(v) = r.get(xc) {
+                    saw_any = true;
+                    if parse_nonneg_int_step(v).is_none() {
+                        all_int = false;
+                        break;
+                    }
+                }
+            }
+            saw_any && all_int
+        }
+        None => false,
+    };
+
+    let x_metric: Option<String> = match (x_col, x_is_int_step) {
+        (Some(xc), false) => Some(xc.to_string()),
+        _ => None,
+    };
+
+    let mut grouped: BTreeMap<String, Vec<&BTreeMap<String, String>>> = BTreeMap::new();
+    for r in &rows {
+        let g = group_col
+            .and_then(|gc| r.get(gc))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_run)
+            .to_string();
+        grouped.entry(g).or_default().push(r);
+    }
+
+    let _ = fs::remove_dir_all(out_dir);
+    fs::create_dir_all(out_dir)?;
+
+    let mut logged_y: Vec<String> = Vec::new();
+    for (group_name, group_rows) in grouped {
+        let mut steps: BTreeMap<u64, Vec<(String, f64)>> = BTreeMap::new();
+        for (idx, r) in group_rows.iter().enumerate() {
+            let step = if x_is_int_step {
+                effective_x
+                    .and_then(|xc| r.get(xc))
+                    .and_then(|v| parse_nonneg_int_step(v))
+                    .unwrap_or(idx as u64)
+            } else {
+                idx as u64
+            };
+            let entry = steps.entry(step).or_default();
+            for col in &col_order {
+                if group_col == Some(col.as_str()) {
+                    continue;
+                }
+                if x_is_int_step && effective_x == Some(col.as_str()) {
+                    continue;
+                }
+                let is_x_metric = x_metric.as_deref() == Some(col.as_str());
+                if !is_x_metric && !y_cols.is_empty() && !y_cols.iter().any(|y| y == col) {
+                    continue;
+                }
+                if let Some(raw_v) = r.get(col) {
+                    if let Ok(v) = raw_v.trim().parse::<f64>() {
+                        if v.is_finite() {
+                            entry.push((col.clone(), v));
+                            if !is_x_metric && !logged_y.iter().any(|m| m == col) {
+                                logged_y.push(col.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cfg = Map::new();
+        if let Some(gc) = group_col {
+            cfg.insert(gc.to_string(), Value::String(group_name.clone()));
+        }
+        let clean_id: String = group_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let run_id = if clean_id.is_empty() {
+            "view".to_string()
+        } else {
+            clean_id
+        };
+        write_imported_run(
+            out_dir,
+            "view".to_string(),
+            run_id,
+            Value::Object(cfg),
+            Vec::new(),
+            Value::Object(Map::new()),
+            LifecycleState::Finished,
+            steps,
+            Vec::new(),
+            None,
+        )?;
+    }
+
+    if logged_y.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no numeric metric columns found in input",
+        ));
+    }
+
+    Ok((logged_y, x_metric))
+}
+
 /// Parse `entity/project`, `entity/project/run_id`, or full W&B / SwanLab URLs.
 pub fn parse_remote_spec(spec: &str) -> Result<RemoteRef, String> {
     let mut s = spec.trim();
@@ -2110,5 +2393,63 @@ machine api.wandb.ai
             s.contains(".cache/tinytrack/imports/") || s.contains("tinytrack-imports/"),
             "unexpected cache path: {s}"
         );
+    }
+
+    #[test]
+    fn convert_table_csv_tsv_jsonl_with_groups() {
+        let base = env::temp_dir().join(format!("tinytrack-table-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. CSV with integer step + group column
+        let csv = "step,model,reward,kl\n0,grpo,0.1,0.02\n10,grpo,0.5,0.03\n0,ppo,0.2,0.01\n10,ppo,0.4,0.02\n";
+        let csv_out = base.join("csv");
+        let (y_metrics, x_metric) = convert_table_to_runs(
+            csv,
+            "results",
+            Some("step"),
+            &["reward".to_string(), "kl".to_string()],
+            Some("model"),
+            &csv_out,
+        )
+        .unwrap();
+        assert_eq!(y_metrics, vec!["reward", "kl"]);
+        assert_eq!(x_metric, None);
+        let mut store = crate::reader::Store::new(csv_out, None);
+        store.refresh().unwrap();
+        assert_eq!(store.list_runs().len(), 2);
+
+        // 2. TSV with float x column -> logged as scalar x_metric
+        let tsv = "lr\tloss\n0.001\t2.4\n0.003\t1.9\n";
+        let tsv_out = base.join("tsv");
+        let (y_metrics, x_metric) =
+            convert_table_to_runs(tsv, "sweep", Some("lr"), &[], None, &tsv_out).unwrap();
+        assert_eq!(y_metrics, vec!["loss"]);
+        assert_eq!(x_metric, Some("lr".to_string()));
+        let mut store = crate::reader::Store::new(tsv_out, None);
+        store.refresh().unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].metrics.contains(&"lr".to_string()));
+        assert!(runs[0].metrics.contains(&"loss".to_string()));
+
+        // 3. JSONL with group column
+        let jsonl = "{\"step\":1,\"exp\":\"a\",\"acc\":0.7}\n{\"step\":2,\"exp\":\"a\",\"acc\":0.8}\n{\"step\":1,\"exp\":\"b\",\"acc\":0.6}\n";
+        let jsonl_out = base.join("jsonl");
+        let (y_metrics, x_metric) = convert_table_to_runs(
+            jsonl,
+            "eval",
+            Some("step"),
+            &[],
+            Some("exp"),
+            &jsonl_out,
+        )
+        .unwrap();
+        assert_eq!(y_metrics, vec!["acc"]);
+        assert_eq!(x_metric, None);
+        let mut store = crate::reader::Store::new(jsonl_out, None);
+        store.refresh().unwrap();
+        assert_eq!(store.list_runs().len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

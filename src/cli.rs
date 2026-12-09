@@ -2212,42 +2212,291 @@ fn cmd_provider_shortcut(provider: &str, args: &[String]) -> Result<(), String> 
     cmd_pull(&fwd)
 }
 
-fn cmd_tui(args: &[String]) -> Result<(), String> {
-    let mut dir: Option<PathBuf> = env::var("TINYTRACK_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let mut ssh: Option<String> = None;
-    let mut sync_secs: u64 = 3;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TuiLaunchOpts {
+    pub dir: Option<PathBuf>,
+    pub ssh: Option<String>,
+    pub wandb: Option<String>,
+    pub swanlab: Option<String>,
+    pub tensorboard: Option<String>,
+    pub sync_secs: u64,
+    pub filter: Option<String>,
+    pub ema: Option<f64>,
+    pub plots: Vec<(String, Option<String>)>, // (y_metric, optional x_metric)
+    pub xrange: Option<(f64, f64)>,
+    pub yrange: Option<(f64, f64)>,
+    pub zoom: Option<usize>,
+    pub theme: Option<String>,
+    pub palette: Option<String>,
+}
+
+fn parse_range_pair(s: &str, flag: &str) -> Result<(f64, f64), String> {
+    let (a, b) = s
+        .split_once(':')
+        .or_else(|| s.split_once(','))
+        .ok_or_else(|| format!("{flag} expects min:max (got '{s}')"))?;
+    let lo: f64 = a
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {flag} lower bound '{a}'"))?;
+    let hi: f64 = b
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {flag} upper bound '{b}'"))?;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(format!("{flag} requires finite min < max (got '{s}')"));
+    }
+    Ok((lo, hi))
+}
+
+fn parse_plot_spec(s: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("--plot requires a metric name (y or y:x)".to_string());
+    }
+    if let Some((y, x)) = trimmed.split_once(':') {
+        let y = y.trim();
+        let x = x.trim();
+        if y.is_empty() {
+            return Err(format!("invalid --plot spec '{s}' (missing y metric)"));
+        }
+        let x_opt = if x.is_empty() { None } else { Some(x.to_string()) };
+        Ok((y.to_string(), x_opt))
+    } else {
+        Ok((trimmed.to_string(), None))
+    }
+}
+
+pub fn parse_tui_launch_opts(args: &[String]) -> Result<TuiLaunchOpts, String> {
+    let mut opts = TuiLaunchOpts {
+        dir: env::var("TINYTRACK_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| expand_tilde(&s)),
+        sync_secs: 3,
+        ..TuiLaunchOpts::default()
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = Some(PathBuf::from(args.get(i).ok_or("--dir requires a path")?));
+                opts.dir = Some(expand_tilde(args.get(i).ok_or("--dir requires a path")?));
             }
             "--ssh" => {
                 i += 1;
-                ssh = Some(args.get(i).ok_or("--ssh requires a host/spec")?.clone());
+                opts.ssh = Some(args.get(i).ok_or("--ssh requires a host/spec")?.clone());
+            }
+            "--wandb" => {
+                i += 1;
+                opts.wandb = Some(args.get(i).ok_or("--wandb requires entity/project or path")?.clone());
+            }
+            "--swanlab" => {
+                i += 1;
+                opts.swanlab = Some(args.get(i).ok_or("--swanlab requires entity/project")?.clone());
+            }
+            "--tensorboard" | "--tb" => {
+                i += 1;
+                opts.tensorboard = Some(args.get(i).ok_or("--tensorboard requires a logdir path")?.clone());
             }
             "--sync-secs" => {
                 i += 1;
-                sync_secs = args
+                opts.sync_secs = args
                     .get(i)
                     .and_then(|v| v.parse().ok())
                     .ok_or("invalid --sync-secs")?;
             }
-            "--no-color" => env::set_var("NO_COLOR", "1"),
-            "-h" | "--help" => {
-                usage();
-                return Ok(());
+            "--filter" => {
+                i += 1;
+                opts.filter = Some(args.get(i).ok_or("--filter requires an expression")?.clone());
             }
+            "--ema" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--ema requires a value in [0, 1)")?;
+                let v: f64 = raw.parse().map_err(|_| format!("invalid --ema '{raw}'"))?;
+                if !(0.0..1.0).contains(&v) {
+                    return Err("--ema must be in [0.0, 1.0)".to_string());
+                }
+                opts.ema = Some(v);
+            }
+            "--plot" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--plot requires y[:x]")?;
+                opts.plots.push(parse_plot_spec(raw)?);
+            }
+            "--xrange" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--xrange requires min:max")?;
+                opts.xrange = Some(parse_range_pair(raw, "--xrange")?);
+            }
+            "--yrange" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--yrange requires min:max")?;
+                opts.yrange = Some(parse_range_pair(raw, "--yrange")?);
+            }
+            "--zoom" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(idx) = next.parse::<usize>() {
+                        opts.zoom = Some(idx);
+                        i += 1;
+                    } else {
+                        opts.zoom = Some(0);
+                    }
+                } else {
+                    opts.zoom = Some(0);
+                }
+            }
+            "--theme" => {
+                i += 1;
+                opts.theme = Some(args.get(i).ok_or("--theme requires a name")?.clone());
+            }
+            "--palette" => {
+                i += 1;
+                opts.palette = Some(args.get(i).ok_or("--palette requires a name")?.clone());
+            }
+            "--no-color" => env::set_var("NO_COLOR", "1"),
             other => return Err(format!("unknown flag for tui: {other}")),
         }
         i += 1;
     }
+    Ok(opts)
+}
+
+fn cmd_tui(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return Ok(());
+    }
+    let opts = parse_tui_launch_opts(args)?;
     let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
-    crate::tui::run_tui(dir, ssh, sync_secs, key).map_err(|e| e.to_string())
+    crate::tui::run_tui(opts, key).map_err(|e| e.to_string())
+}
+
+fn cmd_view(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(
+            "usage: tinytrack view <file.csv|tsv|jsonl|-> [--x COL] [--y C1,C2] [--group COL] [--ema F] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME]".to_string(),
+        );
+    }
+    let mut source: Option<String> = None;
+    let mut x_col: Option<String> = None;
+    let mut y_cols: Vec<String> = Vec::new();
+    let mut group_col: Option<String> = None;
+    let mut opts = TuiLaunchOpts {
+        sync_secs: 0,
+        ..TuiLaunchOpts::default()
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--x" => {
+                i += 1;
+                x_col = Some(args.get(i).ok_or("--x requires a column name")?.clone());
+            }
+            "--y" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--y requires column name(s)")?;
+                for col in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    y_cols.push(col.to_string());
+                }
+            }
+            "--group" => {
+                i += 1;
+                group_col = Some(args.get(i).ok_or("--group requires a column name")?.clone());
+            }
+            "--ema" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--ema requires a value in [0, 1)")?;
+                let v: f64 = raw.parse().map_err(|_| format!("invalid --ema '{raw}'"))?;
+                if !(0.0..1.0).contains(&v) {
+                    return Err("--ema must be in [0.0, 1.0)".to_string());
+                }
+                opts.ema = Some(v);
+            }
+            "--xrange" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--xrange requires min:max")?;
+                opts.xrange = Some(parse_range_pair(raw, "--xrange")?);
+            }
+            "--yrange" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--yrange requires min:max")?;
+                opts.yrange = Some(parse_range_pair(raw, "--yrange")?);
+            }
+            "--zoom" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(idx) = next.parse::<usize>() {
+                        opts.zoom = Some(idx);
+                        i += 1;
+                    } else {
+                        opts.zoom = Some(0);
+                    }
+                } else {
+                    opts.zoom = Some(0);
+                }
+            }
+            "--theme" => {
+                i += 1;
+                opts.theme = Some(args.get(i).ok_or("--theme requires a name")?.clone());
+            }
+            "--palette" => {
+                i += 1;
+                opts.palette = Some(args.get(i).ok_or("--palette requires a name")?.clone());
+            }
+            "--no-color" => env::set_var("NO_COLOR", "1"),
+            "-" if source.is_none() => source = Some("-".to_string()),
+            s if !s.starts_with('-') && source.is_none() => source = Some(s.to_string()),
+            other => return Err(format!("unknown arg for view: {other}")),
+        }
+        i += 1;
+    }
+
+    let src = source.ok_or("usage: tinytrack view <file.csv|tsv|jsonl|-> [options]")?;
+    let (input, default_run, cache_key) = if src == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        let key = format!("stdin-{}", std::process::id());
+        (buf, "stdin".to_string(), key)
+    } else {
+        let p = expand_tilde(&src);
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("table")
+            .to_string();
+        (raw, stem, p.display().to_string())
+    };
+
+    let out_dir = crate::import::view_cache_dir(&cache_key);
+    let (y_metrics, x_metric) = crate::import::convert_table_to_runs(
+        &input,
+        &default_run,
+        x_col.as_deref(),
+        &y_cols,
+        group_col.as_deref(),
+        &out_dir,
+    )
+    .map_err(|e| e.to_string())?;
+
+    opts.dir = Some(out_dir);
+    if !y_cols.is_empty() || x_metric.is_some() {
+        opts.plots = y_metrics
+            .into_iter()
+            .map(|y| (y, x_metric.clone()))
+            .collect();
+    }
+    crate::tui::run_tui(opts, None).map_err(|e| e.to_string())
+}
+
+fn cmd_skill() -> Result<(), String> {
+    print!("{}", include_str!("../SKILL.md"));
+    Ok(())
 }
 
 fn usage() {
@@ -2257,7 +2506,9 @@ fn usage() {
          Run with no command (or `tt --dir PATH` / `tt --ssh SPEC`) to open the interactive terminal UI.\n\
          \n\
          Commands:\n\
-           tui [--dir PATH] [--ssh SPEC] [--sync-secs 3] [--no-color]  Interactive TUI (default)\n\
+           tui [--dir PATH] [--ssh SPEC] [--wandb SPEC] [--swanlab SPEC] [--tensorboard PATH] [--filter EXPR] [--ema F] [--plot Y[:X]] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME]\n\
+           view <file.csv|tsv|jsonl|-> [--x COL] [--y C1,C2] [--group COL] [--ema F] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME]\n\
+           skill                                                              Print agent skill instructions (SKILL.md)\n\
            ls|runs [--dir PATH] [--project P] [--json]\n\
            show <run> [--dir PATH] [--json]\n\
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
@@ -2285,6 +2536,8 @@ pub fn main_with_args(args: &[String]) -> i32 {
         }
         Some(flag) if flag.starts_with("--") => cmd_tui(&args[1..]),
         Some("tui" | "repl" | "interactive") => cmd_tui(&args[2..]),
+        Some("view") => cmd_view(&args[2..]),
+        Some("skill") => cmd_skill(),
         Some("keygen") => cmd_keygen(&args[2..]),
         Some("update") => cmd_update(&args[2..]),
         Some("ls" | "runs") => cmd_ls(&args[2..]),
@@ -2433,6 +2686,61 @@ mod tests {
         assert_eq!(parse_release_asset_url(json, "riscv64-unknown-linux-gnu"), None);
         let pre = r#"{"tag_name":"v0.2.0-rc1","draft":false,"prerelease":true,"assets":[{"name":"tinytrack-aarch64-apple-darwin.tar.gz","browser_download_url":"https://example.com/a.tar.gz"}]}"#;
         assert_eq!(parse_release_asset_url(pre, "aarch64-apple-darwin"), None);
+    }
+
+    #[test]
+    fn parse_tui_launch_opts_deep_links() {
+        let args: Vec<String> = [
+            "--dir",
+            "/tmp/runs",
+            "--filter",
+            "lr=3e-4",
+            "--ema",
+            "0.85",
+            "--plot",
+            "train/loss",
+            "--plot",
+            "eval/reward:train/tokens",
+            "--xrange",
+            "1000:50000",
+            "--yrange",
+            "0:2.5",
+            "--zoom",
+            "1",
+            "--theme",
+            "midnight",
+            "--palette",
+            "okabe-ito",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let opts = parse_tui_launch_opts(&args).unwrap();
+        assert_eq!(opts.dir, Some(PathBuf::from("/tmp/runs")));
+        assert_eq!(opts.filter.as_deref(), Some("lr=3e-4"));
+        assert_eq!(opts.ema, Some(0.85));
+        assert_eq!(
+            opts.plots,
+            vec![
+                ("train/loss".to_string(), None),
+                ("eval/reward".to_string(), Some("train/tokens".to_string())),
+            ]
+        );
+        assert_eq!(opts.xrange, Some((1000.0, 50000.0)));
+        assert_eq!(opts.yrange, Some((0.0, 2.5)));
+        assert_eq!(opts.zoom, Some(1));
+        assert_eq!(opts.theme.as_deref(), Some("midnight"));
+        assert_eq!(opts.palette.as_deref(), Some("okabe-ito"));
+
+        // Bare --zoom without index defaults to Some(0)
+        let bare: Vec<String> = ["--wandb", "alice/proj", "--zoom", "--theme", "nord"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts2 = parse_tui_launch_opts(&bare).unwrap();
+        assert_eq!(opts2.wandb.as_deref(), Some("alice/proj"));
+        assert_eq!(opts2.zoom, Some(0));
+        assert_eq!(opts2.theme.as_deref(), Some("nord"));
     }
 
     #[test]

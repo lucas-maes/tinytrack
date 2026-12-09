@@ -18,13 +18,24 @@ Every mode reads `TINYTRACK_DIR` (fallback `./runs`) and automatically decrypts 
 
 ## Interactive Terminal Harness (`tt`)
 
-Run `tt` (or `tt tui`) with no subcommand to open the interactive full-screen terminal harness:
+Run `tt` (or `tt tui`) with no subcommand to open the interactive full-screen terminal harness, or pass declarative deep-link flags to jump straight into a filtered, smoothed, zoomed view:
 
 ```bash
-tt                                                      # local ./runs
+tt                                                      # Home screen
 tt --dir ./runs
 tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
+
+# Declarative deep-link launch (great for scripts & coding agents):
+tt --dir ./runs \
+  --filter "lr=3e-4" \
+  --ema 0.85 \
+  --plot "train/loss" \
+  --plot "eval/reward:train/tokens" \
+  --xrange 1000:50000 --yrange 0:2.5 \
+  --zoom 0 --theme midnight --palette viridis
 ```
+
+Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--tensorboard <logdir>` as the source.
 
 ### Navigation
 
@@ -97,4 +108,6 @@ All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 - **`tt rate <secs|off>`** — Persist auto-sync interval (`10`, `30s`, `2m`, `1h`, or `off` for manual-only).
 - **`tt ssh <spec>` / `tt dir <path>`** — Launch the interactive TUI directly on a remote SSH cluster or local runs directory.
 - **`tt theme [name]` / `tt config` / `tt set <key> <val>`** — Inspect or persist themes and user options from the shell.
+- **`tt view <file.csv|tsv|jsonl|-> [--x COL] [--y C1,C2] [--group COL] [--ema ...] [--xrange min:max] [--yrange min:max] [--zoom [idx]] [--theme ...] [--palette ...]`** — Instantly visualize any CSV, TSV, JSONL file, or piped stdin (`-`) in the interactive `tt` terminal plotter (e.g. `python eval.py --jsonl | tt view - --x tokens --y acc`).
+- **`tt skill`** — Print the built-in `SKILL.md` agent guide for Claude Code, Codex, Antigravity, and Cursor.
 - **`tt update [--main]`** — Fetch and install the latest stable GitHub release (or `--main` for bleeding-edge `main`).
