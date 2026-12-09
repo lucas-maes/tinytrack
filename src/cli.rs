@@ -1381,6 +1381,182 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_tinytrack_checkout(dir: &std::path::Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    fs::read_to_string(dir.join("Cargo.toml"))
+        .map(|s| s.contains("name = \"tinytrack\""))
+        .unwrap_or(false)
+}
+
+/// Update `tinytrack` & `tt` from the local git checkout (if present) or GitHub.
+pub fn run_update() -> std::io::Result<String> {
+    let local_repo = env::current_dir()
+        .ok()
+        .filter(|d| is_tinytrack_checkout(d))
+        .or_else(|| {
+            option_env!("CARGO_MANIFEST_DIR")
+                .map(PathBuf::from)
+                .filter(|d| is_tinytrack_checkout(d))
+        });
+
+    if let Some(repo) = local_repo {
+        let pull = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["pull", "--ff-only"])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        if !pull.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("git pull --ff-only failed ({pull})"),
+            ));
+        }
+        let install = std::process::Command::new("cargo")
+            .args(["install", "--path"])
+            .arg(&repo)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        if !install.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("cargo install --path failed ({install})"),
+            ));
+        }
+        Ok(format!("Updated tinytrack from {}", repo.display()))
+    } else {
+        let install = std::process::Command::new("cargo")
+            .args([
+                "install",
+                "--git",
+                "https://github.com/lucas-maes/tinytrack",
+                "--force",
+            ])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        if !install.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("cargo install --git failed ({install})"),
+            ));
+        }
+        Ok("Updated tinytrack from https://github.com/lucas-maes/tinytrack".to_string())
+    }
+}
+
+fn cmd_theme(args: &[String]) -> Result<(), String> {
+    let themes = crate::theme::load_all_themes();
+    let mut cfg = crate::theme::load_config();
+    if let Some(name) = args.first() {
+        let found = themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| {
+                let avail = themes
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("unknown theme '{name}' (available: {avail})")
+            })?;
+        cfg.theme = found.name.clone();
+        crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+        println!("Active theme set to {}", found.name);
+        return Ok(());
+    }
+    for t in &themes {
+        let marker = if t.name.eq_ignore_ascii_case(&cfg.theme) { "*" } else { " " };
+        println!("{marker} {:<18} bg={}  fg={}  accent={}", t.name, t.bg, t.fg, t.accent);
+    }
+    Ok(())
+}
+
+fn cmd_config() -> Result<(), String> {
+    let cfg = crate::theme::load_config();
+    println!("theme          {}", cfg.theme);
+    println!("ema            {:.2}", cfg.ema);
+    println!("sync_secs      {}", cfg.sync_secs);
+    println!("show_preempted {}", cfg.show_preempted);
+    println!("themes_dir     {}", crate::theme::themes_dir().display());
+    Ok(())
+}
+
+fn cmd_set(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted> <value>".into());
+    }
+    let key = args[0].as_str();
+    let val = args[1].as_str();
+    let mut cfg = crate::theme::load_config();
+    match key {
+        "theme" => {
+            let themes = crate::theme::load_all_themes();
+            let found = themes
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(val))
+                .ok_or_else(|| format!("unknown theme '{val}'"))?;
+            cfg.theme = found.name.clone();
+        }
+        "ema" => {
+            let v: f64 = val.parse().map_err(|_| format!("invalid ema '{val}'"))?;
+            if !(0.0..1.0).contains(&v) {
+                return Err("ema must be in [0.0, 1.0)".into());
+            }
+            cfg.ema = v;
+        }
+        "sync_secs" => {
+            let v: u64 = val.parse().map_err(|_| format!("invalid sync_secs '{val}'"))?;
+            cfg.sync_secs = v.max(1);
+        }
+        "show_preempted" => {
+            cfg.show_preempted = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        other => {
+            return Err(format!(
+                "unknown config key '{other}' (expected theme, ema, sync_secs, or show_preempted)"
+            ));
+        }
+    }
+    crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+    println!("Set {key} = {val}");
+    Ok(())
+}
+
+fn cmd_ssh_shortcut(args: &[String]) -> Result<(), String> {
+    let spec = args
+        .first()
+        .ok_or("usage: tinytrack ssh <user@host:/remote/path | spec> [--dir PATH] [--sync-secs N]")?
+        .clone();
+    let mut fwd = vec!["--ssh".to_string(), spec];
+    fwd.extend_from_slice(&args[1..]);
+    cmd_tui(&fwd)
+}
+
+fn cmd_dir_shortcut(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or("usage: tinytrack dir <path> [--sync-secs N]")?;
+    let expanded = expand_tilde(path).display().to_string();
+    let mut fwd = vec!["--dir".to_string(), expanded];
+    fwd.extend_from_slice(&args[1..]);
+    cmd_tui(&fwd)
+}
+
+fn cmd_provider_shortcut(provider: &str, args: &[String]) -> Result<(), String> {
+    let mut fwd = Vec::with_capacity(args.len() + 1);
+    fwd.push(provider.to_string());
+    fwd.extend_from_slice(args);
+    cmd_pull(&fwd)
+}
+
 fn cmd_tui(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut ssh: Option<String> = None;
@@ -1425,7 +1601,7 @@ fn usage() {
          Commands:\n\
            tui [--dir PATH] [--ssh SPEC] [--sync-secs 3] [--no-color]  Interactive TUI (default)\n\
            ui [--dir PATH] [--port 8080] [--host 127.0.0.1] [--ssh SPEC] [--sync-secs 3] [--dev-ui PATH]\n\
-           ls [--dir PATH] [--project P] [--json]\n\
+           ls|runs [--dir PATH] [--project P] [--json]\n\
            show <run> [--dir PATH] [--json]\n\
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
            diff <run1> <run2> [...] [--dir PATH] [--all] [--json]\n\
@@ -1433,7 +1609,11 @@ fn usage() {
            query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]\n\
            export-plot <metric> --out <path.svg|png> [--runs r1,r2] [--ema 0.0] [--title ...] [--theme ...]\n\
            pull|convert|import <wandb|swanlab> <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
-           keygen [--out PATH] [--force]\n\
+           wandb|swanlab <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
+           ssh <spec> [--dir PATH] [--sync-secs 3]\n\
+           dir <path> [--sync-secs 3]\n\
+           theme [name] | config | set <key> <value>\n\
+           update | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
     );
@@ -1450,7 +1630,8 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("tui" | "repl" | "interactive") => cmd_tui(&args[2..]),
         Some("ui" | "serve" | "server") => crate::server::run_args(&args[2..]).map_err(|e| e.to_string()),
         Some("keygen") => cmd_keygen(&args[2..]),
-        Some("ls") => cmd_ls(&args[2..]),
+        Some("update") => run_update().map(|m| println!("{m}")).map_err(|e| e.to_string()),
+        Some("ls" | "runs") => cmd_ls(&args[2..]),
         Some("show") => cmd_show(&args[2..]),
         Some("plot") => cmd_plot(&args[2..]),
         Some("diff") => cmd_diff(&args[2..]),
@@ -1458,6 +1639,13 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("query") => cmd_query(&args[2..]),
         Some("export-plot") => cmd_export_plot(&args[2..]),
         Some("pull" | "convert" | "import") => cmd_pull(&args[2..]),
+        Some("wandb") => cmd_provider_shortcut("wandb", &args[2..]),
+        Some("swanlab") => cmd_provider_shortcut("swanlab", &args[2..]),
+        Some("ssh") => cmd_ssh_shortcut(&args[2..]),
+        Some("dir") => cmd_dir_shortcut(&args[2..]),
+        Some("theme") => cmd_theme(&args[2..]),
+        Some("config") => cmd_config(),
+        Some("set") => cmd_set(&args[2..]),
         Some(other) => {
             eprintln!("error: unknown command '{other}'");
             usage();

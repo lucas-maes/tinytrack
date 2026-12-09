@@ -1,4 +1,4 @@
-use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, sparkline, truncate, PALETTE};
+use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, run_update, sparkline, truncate, PALETTE};
 use crate::crypto::MasterKey;
 use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
@@ -68,6 +68,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/ui", "Start web UI: /ui [port]"),
     ("/refresh", "Refresh runs / SSH sync now"),
+    ("/update", "Update tinytrack to latest version"),
     ("/help", "Toggle keybindings & command help"),
     ("/quit", "Exit tinytrack"),
 ];
@@ -113,6 +114,20 @@ pub(crate) enum NavDir {
     Right,
     Up,
     Down,
+}
+
+pub(crate) fn clamp_scroll(cursor: usize, scroll: usize, total: usize, visible: usize) -> usize {
+    if visible == 0 || total <= visible {
+        return 0;
+    }
+    let max_scroll = total.saturating_sub(visible);
+    let mut s = scroll.min(max_scroll);
+    if cursor < s {
+        s = cursor;
+    } else if cursor >= s + visible {
+        s = cursor + 1 - visible;
+    }
+    s.min(max_scroll)
 }
 
 pub(crate) fn grid_move(
@@ -326,6 +341,7 @@ pub(crate) enum SlashCmd {
     ExportRun { run: String, metric: String, fmt: String },
     Ui(u16),
     Refresh,
+    Update,
     Help,
     Quit,
 }
@@ -444,6 +460,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             Ok(SlashCmd::Ui(port))
         }
         "refresh" => Ok(SlashCmd::Refresh),
+        "update" => Ok(SlashCmd::Update),
         "help" | "?" => Ok(SlashCmd::Help),
         "quit" | "exit" | "q" => Ok(SlashCmd::Quit),
         other => Err(format!("unknown command '/{other}' (try /help)")),
@@ -470,6 +487,37 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/export"
             | "/ui"
     )
+}
+
+pub(crate) fn ghost_completion_suffix(typed: &str, suggestion: &str) -> Option<String> {
+    if typed.is_empty() {
+        return None;
+    }
+    let target = if !suggestion.contains(' ') && cmd_takes_args(suggestion) {
+        format!("{suggestion} ")
+    } else {
+        suggestion.to_string()
+    };
+    if target.len() <= typed.len() {
+        return None;
+    }
+    let typed_lc = typed.to_ascii_lowercase();
+    if target.to_ascii_lowercase().starts_with(&typed_lc) && target.is_char_boundary(typed.len()) {
+        Some(target[typed.len()..].to_string())
+    } else {
+        None
+    }
+}
+
+fn split_match_prefix(suggestion: &str, typed: &str, max_w: usize) -> (String, String) {
+    let display = truncate(suggestion, max_w);
+    if !typed.is_empty() && display.to_ascii_lowercase().starts_with(&typed.to_ascii_lowercase()) {
+        let n = typed.len().min(display.len());
+        if display.is_char_boundary(n) {
+            return (display[..n].to_string(), display[n..].to_string());
+        }
+    }
+    (String::new(), display)
 }
 
 pub(crate) fn autocomplete(
@@ -1121,10 +1169,14 @@ struct App {
     selected: BTreeSet<String>,
     focused_run: Option<String>,
     run_cursor: usize,
+    run_scroll: usize,
+    runs_visible: usize,
     recent_cursor: usize,
     explicit_home: bool,
     plots: Vec<PlotPane>,
     plot_idx: usize,
+    plot_row_scroll: usize,
+    plot_visible_rows: usize,
     focus: Focus,
     mode: Mode,
     ema: f64,
@@ -1146,6 +1198,7 @@ struct App {
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
     pending_ssh: Option<(String, String)>,
+    pending_update: bool,
     last_refresh: Instant,
     hits: Hitboxes,
     last_cols: u16,
@@ -1211,10 +1264,14 @@ impl App {
             selected: BTreeSet::new(),
             focused_run: None,
             run_cursor: 0,
+            run_scroll: 0,
+            runs_visible: 10,
             recent_cursor: 0,
             explicit_home: false,
             plots: Vec::new(),
             plot_idx: 0,
+            plot_row_scroll: 0,
+            plot_visible_rows: 2,
             focus: Focus::Sidebar,
             mode: Mode::Home,
             ema,
@@ -1236,6 +1293,7 @@ impl App {
             pulling_label: None,
             pull_rx: None,
             pending_ssh: None,
+            pending_update: false,
             last_refresh: Instant::now(),
             hits: Hitboxes::default(),
             last_cols: 120,
@@ -1942,6 +2000,9 @@ impl App {
                 self.trigger_refresh();
                 self.set_toast("Refreshing...", false);
             }
+            Ok(SlashCmd::Update) => {
+                self.pending_update = true;
+            }
             Ok(SlashCmd::Help) => self.help_open = !self.help_open,
             Ok(SlashCmd::Quit) => return true,
             Err(e) => self.set_toast(e, true),
@@ -2077,25 +2138,54 @@ impl App {
                     self.recent_cursor = self.recent_cursor.saturating_sub(1);
                 } else if let Mode::Diff { scroll } = self.mode {
                     self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) };
-                } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y)) {
+                } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y))
+                    || (self.focus == Focus::Sidebar
+                        && !self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y)))
+                {
                     self.run_cursor = self.run_cursor.saturating_sub(1);
-                } else if self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y)) {
+                    self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                } else if self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y))
+                    || self.focus == Focus::Grid
+                {
                     let (_, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Up);
                     self.plot_idx = ni;
+                    let gc = spec.grid_cols.max(1);
+                    self.plot_row_scroll = clamp_scroll(
+                        self.plot_idx / gc,
+                        self.plot_row_scroll,
+                        self.plots.len().div_ceil(gc),
+                        self.plot_visible_rows,
+                    );
                 }
             }
             MouseEventKind::ScrollDown => {
                 if self.mode == Mode::Home {
-                    if !self.config.recent_sources.is_empty() {
-                        self.recent_cursor = (self.recent_cursor + 1).min(self.config.recent_sources.len() - 1);
+                    let len = self.home_items().len();
+                    if len > 0 {
+                        self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
                     }
                 } else if let Mode::Diff { scroll } = self.mode {
                     self.mode = Mode::Diff { scroll: scroll + 1 };
-                } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y)) {
-                    if !self.runs.is_empty() { self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1); }
-                } else if self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y)) {
+                } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y))
+                    || (self.focus == Focus::Sidebar
+                        && !self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y)))
+                {
+                    if !self.runs.is_empty() {
+                        self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1);
+                        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                    }
+                } else if self.hits.plot_grid.map_or(false, |r| rect_contains(r, x, y))
+                    || self.focus == Focus::Grid
+                {
                     let (_, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Down);
                     self.plot_idx = ni;
+                    let gc = spec.grid_cols.max(1);
+                    self.plot_row_scroll = clamp_scroll(
+                        self.plot_idx / gc,
+                        self.plot_row_scroll,
+                        self.plots.len().div_ceil(gc),
+                        self.plot_visible_rows,
+                    );
                 }
             }
             _ => {}
@@ -2159,7 +2249,7 @@ impl App {
                     self.ac_idx = 0;
                     return self.execute_slash(&cmd);
                 }
-                KeyCode::Tab => {
+                KeyCode::Tab | KeyCode::Right => {
                     let sugs = self.current_suggestions();
                     if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
                         self.cmd_buf = s.text.clone();
@@ -2233,9 +2323,35 @@ impl App {
                         self.explicit_home = true;
                         self.mode = Mode::Home;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => self.run_cursor = self.run_cursor.saturating_sub(1),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.run_cursor = self.run_cursor.saturating_sub(1);
+                        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                    }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !self.runs.is_empty() { self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1); }
+                        if !self.runs.is_empty() {
+                            self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1);
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        self.run_cursor = self.run_cursor.saturating_sub(self.runs_visible.max(1));
+                        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                    }
+                    KeyCode::PageDown => {
+                        if !self.runs.is_empty() {
+                            self.run_cursor = (self.run_cursor + self.runs_visible.max(1)).min(self.runs.len() - 1);
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
+                    }
+                    KeyCode::Home => {
+                        self.run_cursor = 0;
+                        self.run_scroll = 0;
+                    }
+                    KeyCode::End => {
+                        if !self.runs.is_empty() {
+                            self.run_cursor = self.runs.len() - 1;
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
                         let (nf, ni) = grid_move(Focus::Sidebar, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
@@ -2276,10 +2392,48 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => {
                         let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Up);
                         self.focus = nf; self.plot_idx = ni;
+                        let gc = spec.grid_cols.max(1);
+                        self.plot_row_scroll = clamp_scroll(
+                            self.plot_idx / gc,
+                            self.plot_row_scroll,
+                            self.plots.len().div_ceil(gc),
+                            self.plot_visible_rows,
+                        );
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Down);
                         self.focus = nf; self.plot_idx = ni;
+                        let gc = spec.grid_cols.max(1);
+                        self.plot_row_scroll = clamp_scroll(
+                            self.plot_idx / gc,
+                            self.plot_row_scroll,
+                            self.plots.len().div_ceil(gc),
+                            self.plot_visible_rows,
+                        );
+                    }
+                    KeyCode::PageUp => {
+                        let gc = spec.grid_cols.max(1);
+                        let step = gc * self.plot_visible_rows.max(1);
+                        self.plot_idx = self.plot_idx.saturating_sub(step);
+                        self.plot_row_scroll = clamp_scroll(
+                            self.plot_idx / gc,
+                            self.plot_row_scroll,
+                            self.plots.len().div_ceil(gc),
+                            self.plot_visible_rows,
+                        );
+                    }
+                    KeyCode::PageDown => {
+                        if !self.plots.is_empty() {
+                            let gc = spec.grid_cols.max(1);
+                            let step = gc * self.plot_visible_rows.max(1);
+                            self.plot_idx = (self.plot_idx + step).min(self.plots.len() - 1);
+                            self.plot_row_scroll = clamp_scroll(
+                                self.plot_idx / gc,
+                                self.plot_row_scroll,
+                                self.plots.len().div_ceil(gc),
+                                self.plot_visible_rows,
+                            );
+                        }
                     }
                     KeyCode::Enter if !self.plots.is_empty() => self.mode = Mode::Fullscreen(self.plot_idx),
                     KeyCode::Esc => self.focus = Focus::Sidebar,
@@ -2469,14 +2623,19 @@ impl App {
                     .map(|(i, s)| {
                         let sel = i == self.ac_idx;
                         let ptr = if sel { "▎ " } else { "  " };
-                        let cmd_st = if sel {
-                            Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                        let (matched, rest) = split_match_prefix(&s.text, &self.cmd_buf, 24);
+                        let pad = 24usize.saturating_sub(matched.chars().count() + rest.chars().count());
+                        let match_st = Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD);
+                        let rest_st = if sel {
+                            Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(self.theme.fg)
                         };
                         let item = ListItem::new(Line::from(vec![
                             Span::styled(ptr, Style::default().fg(self.theme.accent)),
-                            Span::styled(format!("{:<24}", truncate(&s.text, 24)), cmd_st),
+                            Span::styled(matched, match_st),
+                            Span::styled(rest, rest_st),
+                            Span::raw(" ".repeat(pad)),
                             Span::styled(s.desc.clone(), Style::default().fg(self.theme.muted)),
                         ]));
                         if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
@@ -2639,17 +2798,25 @@ impl App {
         } else {
             Style::default().fg(self.theme.muted)
         };
-        let title = if self.focused_run.is_some() {
-            format!("  Runs ({}) · focused  ", self.runs.len())
-        } else {
-            format!("  Runs ({})  ", self.runs.len())
-        };
-
         let parts = RLayout::default()
             .direction(Direction::Vertical)
             .spacing(1)
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(area);
+
+        let list_h = parts[0].height.saturating_sub(2) as usize;
+        self.runs_visible = list_h.max(1);
+        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), list_h);
+        let count_lbl = if self.runs.len() > list_h && list_h > 0 {
+            format!("{}/{}", (self.run_cursor + 1).min(self.runs.len()), self.runs.len())
+        } else {
+            format!("{}", self.runs.len())
+        };
+        let title = if self.focused_run.is_some() {
+            format!("  Runs ({count_lbl}) · focused  ")
+        } else {
+            format!("  Runs ({count_lbl})  ")
+        };
 
         let runs_border = if focused { self.theme.border_focus } else { self.theme.border };
         let runs_bg = self.theme.surface_bg;
@@ -2663,12 +2830,7 @@ impl App {
         let runs_inner = runs_block.inner(parts[0]);
         f.render_widget(runs_block, parts[0]);
 
-        let list_h = runs_inner.height as usize;
-        let offset = if self.run_cursor >= list_h && list_h > 0 {
-            self.run_cursor + 1 - list_h
-        } else {
-            0
-        };
+        let offset = self.run_scroll;
         self.hits.runs_list = Some(runs_inner);
         self.hits.runs_offset = offset;
 
@@ -2763,8 +2925,11 @@ impl App {
         }
         let gc = grid_cols.max(1);
         let visible_rows = if area.height >= 24 { 2 } else { 1 };
+        self.plot_visible_rows = visible_rows;
+        let total_rows = self.plots.len().div_ceil(gc);
         let focus_row = self.plot_idx / gc;
-        let start_row = if focus_row >= visible_rows { focus_row + 1 - visible_rows } else { 0 };
+        self.plot_row_scroll = clamp_scroll(focus_row, self.plot_row_scroll, total_rows, visible_rows);
+        let start_row = self.plot_row_scroll;
 
         let row_constraints = vec![Constraint::Ratio(1, visible_rows as u32); visible_rows];
         let row_rects = RLayout::default()
@@ -3298,10 +3463,19 @@ impl App {
             .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(self.theme.surface_bg));
         let line = if self.cmd_mode {
-            Line::from(vec![
+            let sugs = self.current_suggestions();
+            let ghost = sugs
+                .get(self.ac_idx)
+                .or_else(|| sugs.first())
+                .and_then(|s| ghost_completion_suffix(&self.cmd_buf, &s.text));
+            let mut spans = vec![
                 Span::styled("› ", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
                 Span::styled(self.cmd_buf.clone(), Style::default().fg(self.theme.fg)),
-            ])
+            ];
+            if let Some(suffix) = ghost {
+                spans.push(Span::styled(suffix, Style::default().fg(self.theme.muted)));
+            }
+            Line::from(spans)
         } else {
             Line::from(vec![
                 Span::styled("› ", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
@@ -3421,6 +3595,34 @@ pub fn run_tui(
             app.finish_ssh_switch(spec, dir, auth_res);
             needs_draw = true;
         }
+        if app.pending_update {
+            app.pending_update = false;
+            let mut stdout = io::stdout();
+            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+            let _ = stdout.flush();
+            let _ = execute!(
+                stdout,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
+            let _ = disable_raw_mode();
+            eprintln!("Updating tinytrack...");
+            let res = run_update();
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            );
+            let _ = terminal.clear();
+            match res {
+                Ok(_) => app.set_toast("✓ Updated! Restart tt to use the new binary.", false),
+                Err(e) => app.set_toast(format!("update failed: {e}"), true),
+            }
+            needs_draw = true;
+        }
         if app.poll_background() {
             needs_draw = true;
         }
@@ -3522,6 +3724,7 @@ mod tests {
         assert_eq!(parse_slash_command("/set ema 0.5").unwrap(), SlashCmd::Set { key: "ema".into(), val: "0.5".into() });
         assert_eq!(parse_slash_command("/wandb alice/llm/exp-1").unwrap(), SlashCmd::Wandb("alice/llm/exp-1".into()));
         assert_eq!(parse_slash_command("/swanlab https://swanlab.cn/@bob/v/runs/r1").unwrap(), SlashCmd::Swanlab("https://swanlab.cn/@bob/v/runs/r1".into()));
+        assert_eq!(parse_slash_command("/update").unwrap(), SlashCmd::Update);
         assert!(parse_slash_command("/nope").is_err());
     }
 
@@ -3540,6 +3743,7 @@ mod tests {
         assert!(autocomplete("/export png ", &runs, &metrics, &themes).iter().any(|s| s.text.contains("~/Desktop")));
         assert!(autocomplete("/ema ", &runs, &metrics, &themes).iter().any(|s| s.text == "/ema 0.6"));
         assert_eq!(autocomplete("/wa", &runs, &metrics, &themes)[0].text, "/wandb");
+        assert_eq!(autocomplete("/up", &runs, &metrics, &themes)[0].text, "/update");
         assert!(cmd_takes_args("/dir"));
         assert!(cmd_takes_args("/ssh"));
         assert!(cmd_takes_args("/wandb"));
@@ -3670,5 +3874,58 @@ mod tests {
             let tilde = expand_tilde_path("~/Desktop/loss.png");
             assert_eq!(tilde, PathBuf::from(home).join("Desktop/loss.png"));
         }
+    }
+
+    #[test]
+    fn ghost_completion_and_prefix_split() {
+        assert_eq!(ghost_completion_suffix("/th", "/theme"), Some("eme ".into()));
+        assert_eq!(ghost_completion_suffix("/ls", "/ls"), None);
+        assert_eq!(ghost_completion_suffix("/theme no", "/theme nord"), Some("rd".into()));
+        assert_eq!(ghost_completion_suffix("/plot tr", "/plot train/loss"), Some("ain/loss".into()));
+        assert_eq!(ghost_completion_suffix("/plot loss", "/plot train/loss"), None);
+        assert_eq!(split_match_prefix("/theme nord", "/theme no", 24), ("/theme no".into(), "rd".into()));
+
+        let dir = env::temp_dir().join(format!("tt-tui-ghost-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        app.cmd_mode = true;
+        app.cmd_buf = "/th".into();
+        app.ac_idx = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(app.cmd_mode);
+        assert_eq!(app.cmd_buf, "/theme ");
+    }
+
+    #[test]
+    fn scroll_clamping_for_runs_and_plot_grid() {
+        // 24 runs, 8 visible rows
+        let mut sc = 0;
+        sc = clamp_scroll(0, sc, 24, 8);
+        assert_eq!(sc, 0);
+        sc = clamp_scroll(7, sc, 24, 8);
+        assert_eq!(sc, 0);
+        sc = clamp_scroll(8, sc, 24, 8);
+        assert_eq!(sc, 1);
+        sc = clamp_scroll(20, sc, 24, 8);
+        assert_eq!(sc, 13);
+        // Moving back up within viewport keeps scroll stable
+        sc = clamp_scroll(15, sc, 24, 8);
+        assert_eq!(sc, 13);
+        // Moving above viewport scrolls up
+        sc = clamp_scroll(12, sc, 24, 8);
+        assert_eq!(sc, 12);
+
+        // 10 plots in 2-col grid = 5 rows, 2 visible rows
+        let mut ps = 0;
+        ps = clamp_scroll(0, ps, 5, 2);
+        assert_eq!(ps, 0);
+        ps = clamp_scroll(2, ps, 5, 2);
+        assert_eq!(ps, 1);
+        ps = clamp_scroll(4, ps, 5, 2);
+        assert_eq!(ps, 3);
+        ps = clamp_scroll(3, ps, 5, 2);
+        assert_eq!(ps, 3);
+        ps = clamp_scroll(1, ps, 5, 2);
+        assert_eq!(ps, 1);
     }
 }
