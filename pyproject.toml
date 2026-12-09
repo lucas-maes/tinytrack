@@ -25,4 +25,4 @@ python-source = "python"
 module-name = "tinytrack._native"
 features = ["python"]
 no-default-features = true
-include = ["ui/index.html", "LICENSE", "README.md"]
+include = ["LICENSE", "README.md"]

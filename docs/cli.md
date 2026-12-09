@@ -1,6 +1,6 @@
 # Terminal TUI & CLI (`tinytrack` / `tt`)
 
-`tinytrack` and its short alias `tt` unify the **interactive terminal harness**, the web UI viewer, scriptable CLI commands, and key generation under a single zero-extra-crate binary.
+`tinytrack` and its short alias `tt` unify the **interactive terminal harness**, scriptable CLI commands, agent query/export tools, and key generation under a single binary.
 
 ## Install
 
@@ -28,8 +28,8 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 
 - `↑` / `↓` or `j` / `k` — Navigate runs, metrics, or plot grid (mouse wheel & `PgUp`/`PgDn` scroll lists)
 - `←` / `→` or `h` / `l` — Move between Left Runs sidebar and Right Plot Grid (`←` from Runs returns to Home Recent Projects)
-- `Space` — Toggle run selection for multi-run comparison / plots (`a` selects all, `c` clears all, or click `[a] all` `[c] none`)
-- `Enter` — Focus a single run or zoom the focused plot card to fullscreen
+- `Space` / `Enter` — Toggle a run's selection for multi-run comparison / plots (`a` selects all, `c` clears all, or click `[a] all` `[c] none`)
+- `Enter` (on a plot card) — Zoom the focused plot card to fullscreen (with clickable action pills `[e] EMA` `[x] X-axis` `[y] Y-axis` `[n] Rename` `[t] TSV` `[g] PNG` `[c] Copy` `[Esc] Back`)
 - `p` / `d` — Jump to Plot or Config Diff view
 - `Esc` — Return to previous view or cancel command prompt
 - `/` — Focus the bottom slash-command prompt with **inline ghost-text autocomplete** (`Tab` or `→` accepts, live theme preview as you browse `/theme`)
@@ -56,10 +56,9 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 | `/config` | View persisted options and custom themes directory |
 | `/set <key> <val>` | Persist `theme`, `ema`, `sync_secs`, or `show_preempted` |
 | `/dir <path>` | Switch local runs directory |
-| `/export <tsv\|png\|svg\|jsonl> [path]` | Export focused plot to a file (supports `~/` expansion and auto-creates parent directories; hotkeys: `t` TSV, `g` PNG/SVG) |
-| `/ui [port]` | Launch the local web dashboard on a background thread |
+| `/export <tsv\|png\|svg\|jsonl> [path]` | Export focused plot to a file (supports `~/` expansion and auto-creates parent directories; hotkeys: `t` TSV, `g` PNG/SVG, `c` copy PNG to clipboard) |
 | `/refresh` | Trigger an immediate refresh / SSH sync |
-| `/update` | Self-update `tinytrack` / `tt` in place |
+| `/update` | Self-update `tinytrack` / `tt` to the latest stable GitHub release (`--main` for `main`) |
 | `/help` | Toggle keybindings and slash-command help overlay |
 | `/quit` (or `/exit`) | Exit cleanly (always restores terminal state) |
 
@@ -69,7 +68,6 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 
 All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 
-- **`tt ui`** (aliases `serve`, `server`) — Launch the web dashboard (`--dir`, `--port`, `--ssh`, `--sync-secs`, `--dev-ui`). Interactive SSH `ControlMaster` (`ControlPersist=12h`) handles password & Duo 2FA push clusters cleanly. See [API Reference](api.md#viewer-server-cli--http-api).
 - **`tt keygen [--out PATH]`** — Generate a 32-byte XChaCha20-Poly1305 hex key with `0600` permissions (defaults to `~/.tinytrack.key`).
 - **`tt ls` / `tt runs [--dir PATH] [--project P] [--json]`** — List runs with status, attempts, metrics, summary, and updated age.
 - **`tt show <run> [--dir PATH] [--json]`** — Show run metadata, config, attempts, and metrics with `min`/`last`/`max` + 16-char Unicode sparklines.
@@ -81,4 +79,4 @@ All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 - **`tt pull` / `tt convert` / `tt import` `<wandb|swanlab> <spec|url|local_wandb_dir> [--dir PATH]`** — Pull and convert remote W&B/SwanLab runs (or a local W&B run directory) into local `tinytrack` storage. Shorthand aliases `tt wandb <spec>` and `tt swanlab <spec>` also work directly.
 - **`tt ssh <spec>` / `tt dir <path>`** — Launch the interactive TUI directly on a remote SSH cluster or local runs directory.
 - **`tt theme [name]` / `tt config` / `tt set <key> <val>`** — Inspect or persist themes and user options from the shell.
-- **`tt update`** — Pull and rebuild the latest `tinytrack` / `tt` release.
+- **`tt update [--main]`** — Fetch and install the latest stable GitHub release (or `--main` for bleeding-edge `main`).

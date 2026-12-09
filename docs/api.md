@@ -61,33 +61,19 @@ store.export_tsv("train/loss", "out.tsv", ema=0.6)     # write tab-separated val
 | `SLURM_PROCID`, `SLURM_LOCALID`, `SLURM_NTASKS` | Optional SLURM fallbacks. |
 | `OMPI_COMM_WORLD_RANK`, `OMPI_COMM_WORLD_LOCAL_RANK`, `OMPI_COMM_WORLD_SIZE` | Optional OpenMPI fallbacks. |
 
-## Viewer Server CLI & HTTP API
+## Agent & Script CLI
+
+For shell scripts and AI agents, `tinytrack` exposes machine-readable JSON query and standalone SVG/PNG export commands (no HTTP server required):
 
 ```bash
-# Local directory (`tinytrack ui` and `tt ui` are identical; aliases: `serve`, `server`)
-tt ui --dir ./runs --port 8080
+# Query stitched, downsampled, EMA-smoothed series as JSON
+tt query train/loss --runs exp-42,exp-43 --ema 0.6 --points 500 --dir ./runs
 
-# Live remote SSH viewing (syncs ciphertext via rsync over ControlMaster; keys stay local)
-tt ui --ssh user@cluster --dir /shared/runs --sync-secs 3
-tt ui --ssh "ssh -J bastion user@cluster" --dir /shared/runs
+# Render a standalone themed SVG or PNG plot to disk
+tt export-plot train/loss --out ./plots/loss.png --ema 0.6 --title "Training Loss" --theme midnight --dir ./runs
 
-# Optional: --dev-ui ui/index.html to reload UI without recompiling
+# Stream raw TSV or JSONL for a single run
+tt export exp-42 train/loss --format tsv --dir ./runs
 ```
 
-CLI flags:
-- `--dir <path>` — Local runs directory or remote path when `--ssh` is set (default: `TINYTRACK_DIR` or `./runs`).
-- `--host <addr>` / `--port <u16>` — Bind address and port (default: `127.0.0.1:8080`).
-- `--ssh <spec>` — Optional remote SSH spec (`user@host:/remote/path`, `user@host` with `--dir`, or a full ssh command such as `"ssh -J bastion -i ~/.ssh/id user@host"`). Nothing needs to be installed on the remote cluster; interactive SSH `ControlMaster` (`ControlPersist=12h`) handles password & Duo 2FA push clusters once, and encrypted files are incrementally synced to a local cache and decrypted strictly on your local machine.
-- `--sync-secs <u64>` — Background SSH sync interval in seconds (default: `3`).
-- `--dev-ui <path>` — Serve an HTML file from disk on every request instead of the embedded UI.
-
-### Endpoints
-
-- `GET /` — Serves the embedded `ui/index.html`.
-- `GET /api/runs` — Returns all discovered runs (`run_dir`, `project`, `id`, `config`, `tags`, `summary`, `metrics`, `status`, `attempts`, `updated_ms`).
-- `GET /api/series?runs=dir1,dir2&metric=train/loss&points=1000&ema=0.0&show_preempted=0` — Returns downsampled (LTTB) and optionally EMA-smoothed `{step, wall_ms, value}` arrays per run.
-- `GET /api/export?runs=dir1,dir2&metric=train/loss&format=tsv|jsonl|svg&ema=0.0&title=...&show_preempted=0` — Exports stitched data or a rendered standalone SVG plot (`text/tab-separated-values`, `application/x-ndjson`, or `image/svg+xml`).
-- `GET /api/media/<run_dir>/<filename>` — Decrypts and streams a media blob.
-- `GET /api/themes` / `POST /api/theme` — Lists built-in & custom themes or switches/persists the active theme (`{ "name": "midnight" }`).
-- `GET /api/source` — Returns the active data source and SSH sync status (`mode`, `ssh`, `dir`, `cache_dir`, `sync_secs`, `syncing`, `last_sync_ms`, `last_error`).
-- `POST /api/source` — Live-switches the viewer's data source from the browser UI. Accepts JSON `{ "ssh": "", "dir": "/path/to/runs", "sync_secs": 3 }` (empty `ssh` switches to local mode; non-empty `ssh` starts background rsync) and returns the updated source object.
+See [Terminal TUI & CLI](cli.md) for the full interactive `tt` harness and all CLI subcommands.

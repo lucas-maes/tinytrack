@@ -1,6 +1,6 @@
 # Themes & User Options
 
-`tinytrack` supports customizable themes across both the Web UI and interactive Terminal TUI — no rebuild required.
+`tinytrack` supports customizable themes across the interactive Terminal TUI and standalone SVG/PNG plot exports — no rebuild required.
 
 ## Built-in Themes
 
@@ -17,15 +17,15 @@ Drop any `*.json` file into `~/.config/tinytrack/themes/` (or `./themes/` in you
 ```json
 {
   "name": "my-theme",
-  "bg": "#fcfefb",
-  "fg": "#3e4952",
-  "muted": "#64707a",
-  "border": "#e4e4e7",
-  "accent": "#2563eb",
+  "bg": "#121212",
+  "fg": "#f0f0f0",
+  "muted": "#767676",
+  "border": "#2f2f2f",
+  "accent": "#60a5fa",
   "font": "Ubuntu, -apple-system, BlinkMacSystemFont, sans-serif",
   "plot_font": "DejaVu Sans, sans-serif",
   "radius_px": 6,
-  "palette": ["#2563eb", "#d95f36", "#0d9488", "#7c3aed", "#ca8a04", "#be185d"]
+  "palette": ["#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6"]
 }
 ```
 
@@ -33,9 +33,9 @@ Any custom theme is discovered automatically on startup (a custom file with the 
 
 ## Switching Themes & Persisting Options
 
-- **Web UI**: click the palette icon in the top toolbar to preview and switch themes live (`POST /api/theme`).
 - **Terminal TUI (`tt`)**:
   - `/theme` — list all built-in and custom themes
-  - `/theme <name>` — switch live (`Tab` autocompletes theme names)
+  - `/theme <name>` — live-preview and switch (`Tab` / `→` accepts ghost autocomplete)
   - `/config` — view current persisted options and custom themes path
   - `/set <key> <val>` — persist `theme`, `ema`, `sync_secs`, or `show_preempted` to `~/.config/tinytrack/config.json`
+- **CLI**: `tt theme <name>`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`

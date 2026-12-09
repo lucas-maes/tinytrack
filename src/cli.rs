@@ -1381,75 +1381,144 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_tinytrack_checkout(dir: &std::path::Path) -> bool {
-    if !dir.join(".git").exists() {
-        return false;
+const GITHUB_REPO_URL: &str = "https://github.com/lucas-maes/tinytrack";
+const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/lucas-maes/tinytrack/releases/latest";
+
+fn parse_latest_release_tag(json_bytes: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(json_bytes).ok()?;
+    if val.get("draft").and_then(Value::as_bool) == Some(true) {
+        return None;
     }
-    fs::read_to_string(dir.join("Cargo.toml"))
-        .map(|s| s.contains("name = \"tinytrack\""))
-        .unwrap_or(false)
+    if val.get("prerelease").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    val.get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
-/// Update `tinytrack` & `tt` from the local git checkout (if present) or GitHub.
-pub fn run_update() -> std::io::Result<String> {
-    let local_repo = env::current_dir()
-        .ok()
-        .filter(|d| is_tinytrack_checkout(d))
-        .or_else(|| {
-            option_env!("CARGO_MANIFEST_DIR")
-                .map(PathBuf::from)
-                .filter(|d| is_tinytrack_checkout(d))
-        });
+fn fetch_latest_stable_tag() -> std::io::Result<Option<String>> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sSL",
+        "-w",
+        "\n%{http_code}",
+        "-K",
+        "-",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: tinytrack",
+        GITHUB_LATEST_RELEASE_API,
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
 
-    if let Some(repo) = local_repo {
-        let pull = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["pull", "--ff-only"])
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        if !pull.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("git pull --ff-only failed ({pull})"),
-            ));
+    let mut child = cmd.spawn().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("failed to launch curl: {e}"),
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Ok(tok) = env::var("GITHUB_TOKEN") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                let esc = trimmed
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace(['\r', '\n'], "");
+                let _ = writeln!(stdin, "header = \"Authorization: Bearer {esc}\"");
+            }
         }
-        let install = std::process::Command::new("cargo")
-            .args(["install", "--path"])
-            .arg(&repo)
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        if !install.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("cargo install --path failed ({install})"),
-            ));
-        }
-        Ok(format!("Updated tinytrack from {}", repo.display()))
-    } else {
-        let install = std::process::Command::new("cargo")
-            .args([
-                "install",
-                "--git",
-                "https://github.com/lucas-maes/tinytrack",
-                "--force",
-            ])
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status()?;
-        if !install.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("cargo install --git failed ({install})"),
-            ));
-        }
-        Ok("Updated tinytrack from https://github.com/lucas-maes/tinytrack".to_string())
     }
+
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            if err.is_empty() {
+                format!("curl failed ({})", out.status)
+            } else {
+                err
+            },
+        ));
+    }
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (body, code_str) = match raw.rsplit_once('\n') {
+        Some((b, c)) => (b, c.trim()),
+        None => ("", raw.trim()),
+    };
+    let status_code: u16 = code_str.parse().unwrap_or(0);
+    match status_code {
+        200 => Ok(parse_latest_release_tag(body.as_bytes())),
+        404 => Ok(None),
+        code => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("GitHub releases API returned HTTP {code}"),
+        )),
+    }
+}
+
+fn run_update_opts(use_main: bool) -> std::io::Result<String> {
+    let mut args: Vec<String> = vec!["install".into(), "--git".into(), GITHUB_REPO_URL.into()];
+    let label = if use_main {
+        println!("Updating tinytrack from main branch...");
+        args.extend(["--branch".into(), "main".into(), "--force".into()]);
+        "main".to_string()
+    } else {
+        match fetch_latest_stable_tag()? {
+            Some(tag) => {
+                println!("Updating tinytrack to latest stable release {tag}...");
+                args.extend(["--tag".into(), tag.clone(), "--force".into()]);
+                tag
+            }
+            None => {
+                println!("No stable GitHub release published yet; installing latest main...");
+                args.extend(["--branch".into(), "main".into(), "--force".into()]);
+                "main".to_string()
+            }
+        }
+    };
+
+    let install = std::process::Command::new("cargo")
+        .args(&args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()?;
+    if !install.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("cargo install failed ({install})"),
+        ));
+    }
+    Ok(format!("Updated tinytrack to {label}"))
+}
+
+/// Update `tinytrack` & `tt` to the latest stable GitHub release (fallback to `main` if none published).
+pub fn run_update() -> std::io::Result<String> {
+    run_update_opts(false)
+}
+
+fn cmd_update(args: &[String]) -> Result<(), String> {
+    let mut use_main = false;
+    for arg in args {
+        match arg.as_str() {
+            "--main" => use_main = true,
+            other => return Err(format!("unknown flag for update: {other} (supported: --main)")),
+        }
+    }
+    let msg = run_update_opts(use_main).map_err(|e| e.to_string())?;
+    println!("{msg}");
+    Ok(())
 }
 
 fn cmd_theme(args: &[String]) -> Result<(), String> {
@@ -1600,7 +1669,6 @@ fn usage() {
          \n\
          Commands:\n\
            tui [--dir PATH] [--ssh SPEC] [--sync-secs 3] [--no-color]  Interactive TUI (default)\n\
-           ui [--dir PATH] [--port 8080] [--host 127.0.0.1] [--ssh SPEC] [--sync-secs 3] [--dev-ui PATH]\n\
            ls|runs [--dir PATH] [--project P] [--json]\n\
            show <run> [--dir PATH] [--json]\n\
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
@@ -1613,7 +1681,7 @@ fn usage() {
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
            theme [name] | config | set <key> <value>\n\
-           update | keygen [--out PATH] [--force]\n\
+           update [--main] | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
     );
@@ -1628,9 +1696,8 @@ pub fn main_with_args(args: &[String]) -> i32 {
         }
         Some(flag) if flag.starts_with("--") => cmd_tui(&args[1..]),
         Some("tui" | "repl" | "interactive") => cmd_tui(&args[2..]),
-        Some("ui" | "serve" | "server") => crate::server::run_args(&args[2..]).map_err(|e| e.to_string()),
         Some("keygen") => cmd_keygen(&args[2..]),
-        Some("update") => run_update().map(|m| println!("{m}")).map_err(|e| e.to_string()),
+        Some("update") => cmd_update(&args[2..]),
         Some("ls" | "runs") => cmd_ls(&args[2..]),
         Some("show") => cmd_show(&args[2..]),
         Some("plot") => cmd_plot(&args[2..]),
@@ -1705,5 +1772,26 @@ mod tests {
         assert!(svg.contains("Loss &lt;A&amp;B&gt;"));
         assert!(svg.contains("<polyline "));
         assert!(svg.contains("run-a"));
+    }
+
+    #[test]
+    fn parse_latest_release_tag_handles_stable_and_prerelease() {
+        assert_eq!(
+            parse_latest_release_tag(
+                br#"{"tag_name":"v0.2.1","draft":false,"prerelease":false}"#
+            ),
+            Some("v0.2.1".to_string())
+        );
+        assert_eq!(
+            parse_latest_release_tag(
+                br#"{"tag_name":"v0.3.0-rc1","draft":false,"prerelease":true}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_latest_release_tag(br#"{"tag_name":"v0.3.0","draft":true,"prerelease":false}"#),
+            None
+        );
+        assert_eq!(parse_latest_release_tag(br#"{"message":"Not Found"}"#), None);
     }
 }

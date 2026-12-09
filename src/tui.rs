@@ -2,9 +2,7 @@ use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, run_update, sparkl
 use crate::crypto::MasterKey;
 use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
-use crate::server::{
-    run_args as run_server_args, ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth,
-};
+use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
     get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source, save_config,
     themes_dir, RecentSource, Theme, UserConfig,
@@ -70,7 +68,6 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/swanlab", "Pull SwanLab runs: /swanlab <spec|url>"),
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
-    ("/ui", "Start web UI: /ui [port]"),
     ("/refresh", "Refresh runs / SSH sync now"),
     ("/update", "Update tinytrack to latest version"),
     ("/help", "Toggle keybindings & command help"),
@@ -345,7 +342,6 @@ pub(crate) enum SlashCmd {
     ExportPlot { fmt: String, path: Option<String> },
     ExportRun { run: String, metric: String, fmt: String },
     Copy,
-    Ui(u16),
     Refresh,
     Update,
     Help,
@@ -465,14 +461,6 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             }
         }
         "copy" => Ok(SlashCmd::Copy),
-        "ui" => {
-            let port = if rest.is_empty() {
-                8080
-            } else {
-                rest.parse::<u16>().map_err(|_| "usage: /ui [port]".to_string())?
-            };
-            Ok(SlashCmd::Ui(port))
-        }
         "refresh" => Ok(SlashCmd::Refresh),
         "update" => Ok(SlashCmd::Update),
         "help" | "?" => Ok(SlashCmd::Help),
@@ -501,7 +489,6 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/wandb"
             | "/swanlab"
             | "/export"
-            | "/ui"
     )
 }
 
@@ -716,7 +703,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
                 v.push("/ls");
             }
             v.extend([
-                "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set", "/ui",
+                "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
                 "/update", "/help", "/quit",
             ]);
             v
@@ -724,13 +711,13 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/show", "/plot", "/diff", "/newplot", "/ema", "/preempted", "/render",
             "/refresh", "/ls", "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
-            "/ui", "/update", "/help", "/quit",
+            "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/rename", "/export", "/copy", "/preempted", "/render",
             "/filter", "/refresh", "/theme", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff",
-            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/ui", "/update",
+            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1531,6 +1518,36 @@ pub(crate) struct Hitboxes {
     pub(crate) buttons: Vec<(ActionBtn, Rect)>,
 }
 
+pub(crate) fn layout_action_pills(
+    area: Rect,
+    items: &[(ActionBtn, String, bool)],
+) -> Vec<(ActionBtn, String, bool, Rect)> {
+    let mut out = Vec::with_capacity(items.len());
+    if area.width == 0 || area.height == 0 {
+        return out;
+    }
+    let right_limit = area.x.saturating_add(area.width);
+    let bottom_limit = area.y.saturating_add(area.height);
+    let mut x = area.x;
+    let mut y = area.y;
+    for (act, lbl, active) in items {
+        let w = (lbl.chars().count() as u16).min(area.width);
+        if x > area.x && x.saturating_add(w) > right_limit {
+            x = area.x;
+            y = y.saturating_add(1);
+        }
+        if y >= bottom_limit {
+            break;
+        }
+        let clipped_w = w.min(right_limit.saturating_sub(x));
+        if clipped_w > 0 {
+            out.push((*act, lbl.clone(), *active, Rect { x, y, width: clipped_w, height: 1 }));
+        }
+        x = x.saturating_add(w + 1);
+    }
+    out
+}
+
 pub(crate) fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
 }
@@ -1607,7 +1624,6 @@ struct App {
     help_open: bool,
     help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
-    ui_url: Option<String>,
     tick: usize,
     spinner_hold: usize,
     refreshing: Arc<AtomicBool>,
@@ -1703,7 +1719,6 @@ impl App {
             help_open: false,
             help_scroll: 0,
             toast: None,
-            ui_url: None,
             tick: 0,
             spinner_hold: 3,
             refreshing: Arc::new(AtomicBool::new(false)),
@@ -2581,21 +2596,6 @@ impl App {
                 }
                 Err(e) => self.set_toast(e, true),
             },
-            Ok(SlashCmd::Ui(port)) => {
-                if let Some(ref url) = self.ui_url {
-                    self.set_toast(format!("Web UI live at {url}"), false);
-                } else {
-                    let snap = self.source.status();
-                    let mut args = vec!["--port".into(), port.to_string(), "--dir".into(), snap.dir, "--sync-secs".into(), snap.sync_secs.to_string()];
-                    if snap.mode == "ssh" && !snap.ssh.is_empty() {
-                        args.push("--ssh".into()); args.push(snap.ssh);
-                    }
-                    thread::spawn(move || { let _ = run_server_args(&args); });
-                    let url = format!("http://127.0.0.1:{port}");
-                    self.ui_url = Some(url.clone());
-                    self.set_toast(format!("✓ Web UI live at {url}"), false);
-                }
-            }
             Ok(SlashCmd::Refresh) => {
                 self.spinner_hold = 4;
                 self.trigger_refresh();
@@ -2714,20 +2714,10 @@ impl App {
                         let row_idx = self.hits.runs_offset + (y - rl.y) as usize;
                         if let Some(run) = self.runs.get(row_idx) {
                             let rd = run.run_dir.clone();
-                            let id = run.id.clone();
-                            if x < rl.x + 6 {
-                                self.run_cursor = row_idx;
-                                if !self.selected.remove(&rd) { self.selected.insert(rd); }
-                            } else if row_idx == self.run_cursor {
-                                if self.focused_run.as_deref() == Some(&rd) {
-                                    self.focused_run = None;
-                                    self.set_toast("Unfocused run", false);
-                                } else {
-                                    self.focused_run = Some(rd);
-                                    self.set_toast(format!("Focused {id}"), false);
-                                }
-                            } else {
-                                self.run_cursor = row_idx;
+                            self.run_cursor = row_idx;
+                            self.focused_run = None;
+                            if !self.selected.remove(&rd) {
+                                self.selected.insert(rd);
                             }
                         }
                         return;
@@ -3021,24 +3011,17 @@ impl App {
                         let (nf, ni) = grid_move(Focus::Sidebar, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
                         self.focus = nf; self.plot_idx = ni;
                     }
-                    KeyCode::Char(' ') => {
+                    KeyCode::Char(' ') | KeyCode::Enter => {
                         if let Some(r) = self.runs.get(self.run_cursor) {
-                            if !self.selected.remove(&r.run_dir) { self.selected.insert(r.run_dir.clone()); }
+                            self.focused_run = None;
+                            let rd = r.run_dir.clone();
+                            if !self.selected.remove(&rd) {
+                                self.selected.insert(rd);
+                            }
                         }
                     }
                     KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
                     KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
-                    KeyCode::Enter => {
-                        if let Some(r) = self.runs.get(self.run_cursor) {
-                            if self.focused_run.as_deref() == Some(&r.run_dir) {
-                                self.focused_run = None;
-                                self.set_toast("Unfocused run", false);
-                            } else {
-                                self.focused_run = Some(r.run_dir.clone());
-                                self.set_toast(format!("Focused {}", r.id), false);
-                            }
-                        }
-                    }
                     KeyCode::Esc => {
                         if self.focused_run.take().is_some() { self.set_toast("Unfocused run", false); }
                     }
@@ -3346,7 +3329,7 @@ impl App {
             let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
             Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.accent)))
         } else {
-            self.ui_url.as_ref().map(|url| Span::styled(format!("{url}  "), Style::default().fg(self.theme.green)))
+            None
         };
         let cols = RLayout::default()
             .direction(Direction::Horizontal)
@@ -3392,7 +3375,7 @@ impl App {
         f.render_widget(
             Paragraph::new(
                 Line::from(Span::styled(
-                    "encrypted, cluster-native experiment tracker · v0.1",
+                    "encrypted, cluster-native experiment tracker  v0.1",
                     Style::default().fg(self.theme.muted),
                 ))
                 .alignment(Alignment::Center),
@@ -3484,12 +3467,13 @@ impl App {
             format!("{}", self.runs.len())
         };
         let title = if self.focused_run.is_some() {
-            format!("  Runs ({count_lbl}) · focused  ")
+            format!("  Runs ({count_lbl})  focused  ")
         } else {
             format!("  Runs ({count_lbl})  ")
         };
 
-        let runs_border = if focused { self.theme.border_focus } else { self.theme.border };
+        let runs_border = if focused { self.theme.accent } else { self.theme.border };
+        let runs_border_type = if focused { BorderType::Thick } else { BorderType::Rounded };
         let runs_bg = self.theme.surface_bg;
         let all_lbl = "[a] all";
         let none_lbl = "[c] none";
@@ -3506,7 +3490,7 @@ impl App {
                 .right_aligned(),
             )
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_type(runs_border_type)
             .border_style(Style::default().fg(runs_border))
             .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(runs_bg));
@@ -3571,7 +3555,7 @@ impl App {
         let cfg_title = self
             .runs
             .get(self.run_cursor)
-            .map(|r| format!("  Config · {}  ", truncate(&r.id, 14)))
+            .map(|r| format!("  Config  {}  ", truncate(&r.id, 14)))
             .unwrap_or_else(|| "  Config & summary  ".to_string());
         let cfg_block = Block::default()
             .title(Span::styled(cfg_title, Style::default().fg(self.theme.muted)))
@@ -3654,7 +3638,8 @@ impl App {
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
         let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let card_rgb = if focused { self.theme.surface_focus_rgb } else { self.theme.surface_rgb };
-        let border_col = if focused { self.theme.border_focus } else { self.theme.border };
+        let border_col = if focused { self.theme.accent } else { self.theme.border };
+        let border_type = if focused { BorderType::Thick } else { BorderType::Rounded };
         let t_style = if focused {
             Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
         } else {
@@ -3663,7 +3648,7 @@ impl App {
         let mut block = Block::default()
             .title(Span::styled(format!(" {} ", pane.display_title()), t_style))
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_type(border_type)
             .border_style(Style::default().fg(border_col))
             .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(card_bg));
@@ -3840,14 +3825,30 @@ impl App {
         let bg = self.theme.surface_bg;
         let outer = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.border_focus))
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(bg));
         let inner = outer.inner(area);
         f.render_widget(outer, area);
 
-        let extra_gap = u16::from(inner.height >= 15);
+        let btns: Vec<(ActionBtn, String, bool)> = vec![
+            (ActionBtn::Ema, format!(" [e] EMA {:.2} ", self.ema), self.ema > 0.0),
+            (ActionBtn::XAxis, format!(" [x] X:{} ", pane.x_axis.label()), pane.x_axis != XAxis::Step),
+            (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
+            (ActionBtn::Rename, " [n] Rename ".into(), false),
+            (ActionBtn::Tsv, " [t] TSV ".into(), false),
+            (ActionBtn::PngSvg, " [g] PNG ".into(), false),
+            (ActionBtn::Copy, " [c] Copy ".into(), false),
+            (ActionBtn::Back, " [Esc] Back ".into(), false),
+        ];
+        let total_btn_w: u16 = btns
+            .iter()
+            .map(|(_, lbl, _)| lbl.chars().count() as u16 + 1)
+            .sum::<u16>()
+            .saturating_sub(1);
+        let btn_rows: u16 = if inner.width > 0 && total_btn_w > inner.width { 2 } else { 1 };
+        let extra_gap = u16::from(inner.height >= 15 + btn_rows);
         let parts = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -3857,7 +3858,7 @@ impl App {
                 Constraint::Length(1),         // 3: bottom padding before legend
                 Constraint::Length(1),         // 4: legend
                 Constraint::Length(extra_gap), // 5: breathing room before action pills
-                Constraint::Length(1),         // 6: pill action buttons
+                Constraint::Length(btn_rows),  // 6: pill action buttons (1 or 2 rows)
             ])
             .split(inner);
 
@@ -3870,12 +3871,12 @@ impl App {
             let mn = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
             let mx = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
             let ls = pts.last().map(|p| p.1).unwrap_or(f64::NAN);
-            header_left.push(Span::styled(format!("min {} · last ", fmt_num(mn)), Style::default().fg(self.theme.muted)));
+            header_left.push(Span::styled(format!("min {}  last ", fmt_num(mn)), Style::default().fg(self.theme.muted)));
             header_left.push(Span::styled(fmt_num(ls), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)));
-            header_left.push(Span::styled(format!(" · max {}", fmt_num(mx)), Style::default().fg(self.theme.muted)));
+            header_left.push(Span::styled(format!("  max {}", fmt_num(mx)), Style::default().fg(self.theme.muted)));
         }
         let header_right = Span::styled(
-            format!("ema={:.2} · X: {}", self.ema, pane.x_axis.label()),
+            format!("ema={:.2}  X: {}", self.ema, pane.x_axis.label()),
             Style::default().fg(self.theme.muted),
         );
         let hcols = RLayout::default()
@@ -3970,22 +3971,9 @@ impl App {
             f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[4]);
         }
 
-        // Clickable pill action buttons (matches cli.gif)
-        let btns = [
-            (ActionBtn::Ema, format!(" [e] EMA {:.2} ", self.ema), self.ema > 0.0),
-            (ActionBtn::XAxis, format!(" [x] X:{} ", pane.x_axis.label()), pane.x_axis != XAxis::Step),
-            (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
-            (ActionBtn::Rename, " [n] Rename ".into(), false),
-            (ActionBtn::Tsv, " [t] TSV ".into(), false),
-            (ActionBtn::PngSvg, " [g] PNG ".into(), false),
-            (ActionBtn::Copy, " [c] Copy ".into(), false),
-            (ActionBtn::Back, " [Esc] Back ".into(), false),
-        ];
-        let mut x_cursor = parts[6].x;
-        let mut spans = vec![];
-        for (act, lbl, active) in btns {
-            let w = lbl.chars().count() as u16;
-            self.hits.buttons.push((act, Rect { x: x_cursor, y: parts[6].y, width: w, height: 1 }));
+        // Clickable pill action buttons rendered at exact recorded hitboxes
+        for (act, lbl, active, rect) in layout_action_pills(parts[6], &btns) {
+            self.hits.buttons.push((act, rect));
             let st = if active {
                 Style::default()
                     .fg(self.theme.accent)
@@ -3994,11 +3982,8 @@ impl App {
             } else {
                 Style::default().fg(self.theme.fg).bg(self.theme.surface_focus_bg)
             };
-            spans.push(Span::styled(lbl, st));
-            spans.push(Span::raw(" "));
-            x_cursor = x_cursor.saturating_add(w + 1);
+            f.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), rect);
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), parts[6]);
     }
 
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
@@ -4056,7 +4041,7 @@ impl App {
     fn draw_theme_picker(&mut self, f: &mut Frame, area: Rect, themes: &[Theme], idx: usize) {
         let block = Block::default()
             .title(Span::styled(
-                format!("  Themes ({}) · ↑↓ live preview · Enter save · Esc cancel  ", themes.len()),
+                format!("  Themes ({})  ↑↓ live preview  Enter save  Esc cancel  ", themes.len()),
                 Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::NONE)
@@ -4121,7 +4106,7 @@ impl App {
         f.render_widget(Clear, card);
         let block = Block::default()
             .title(Span::styled(
-                format!(" SSH authentication · {} ", truncate(&modal.spec, 36)),
+                format!(" SSH authentication  {} ", truncate(&modal.spec, 36)),
                 Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -4214,7 +4199,7 @@ impl App {
         );
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Enter send · Esc cancel",
+                "Enter send  Esc cancel",
                 Style::default().fg(self.theme.muted),
             )))
             .alignment(Alignment::Right)
@@ -4248,7 +4233,6 @@ impl App {
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
-                    ("/ui", "/ui [port]", "Start local Web UI in background", "/ui 8080"),
                     ("/update", "/update", "Pull & reinstall latest tinytrack", "/update"),
                     ("/help", "/help", "Toggle this help overlay (or press ?)", "/help"),
                     ("/quit", "/quit", "Exit tinytrack cleanly", "/quit"),
@@ -4312,7 +4296,7 @@ impl App {
                     Span::styled(if unlocked { "  ● " } else { "  ○ " }, dot_st),
                     Span::styled(format!("{syntax:<23} "), syn_st),
                     Span::styled(desc, Style::default().fg(self.theme.fg)),
-                    Span::styled(format!(" · e.g. {example}"), Style::default().fg(self.theme.muted)),
+                    Span::styled(format!("  e.g. {example}"), Style::default().fg(self.theme.muted)),
                 ]));
             }
             lines.push(Line::default());
@@ -4326,11 +4310,11 @@ impl App {
             ("←/→/↑/↓ or hjkl", "Move between Runs sidebar, Plot grid & Home"),
             ("PgUp / PgDn / Wheel", "Scroll Runs list, Plot grid, Diff, or Help"),
             ("Click", "Click runs, checkboxes, [a] all/[c] none, plot cards, or pills"),
-            ("Space / Enter", "Toggle selection / Focus run or Zoom plot fullscreen"),
+            ("Space / Enter", "Toggle run selection / Zoom focused plot fullscreen"),
             ("a / c", "Select all runs / Clear all selected runs (Runs sidebar)"),
             ("e / x / y / n", "Cycle EMA / X-axis / Y-axis / Rename focused plot"),
             ("t / g / c", "Export focused plot to TSV / PNG / Copy PNG to clipboard"),
-            ("/  ·  Tab or →", "Open command bar · accept inline ghost completion"),
+            ("/  Tab or →", "Open command bar, accept inline ghost completion"),
         ] {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {keys:<22} "), Style::default().fg(self.theme.accent)),
@@ -4344,7 +4328,7 @@ impl App {
 
         let title = if max_scroll > 0 {
             format!(
-                "  tinytrack Help ({}/{}) · ↑↓/wheel scroll · Esc/?/q close  ",
+                "  tinytrack Help ({}/{})  ↑↓/wheel scroll  Esc/?/q close  ",
                 self.help_scroll + 1,
                 max_scroll + 1
             )
@@ -4371,7 +4355,7 @@ impl App {
             .border_style(Style::default().fg(b_col))
             .title_bottom(
                 Line::from(Span::styled(
-                    format!(" tinytrack · {} ", self.theme.name),
+                    format!(" tinytrack  {} ", self.theme.name),
                     Style::default().fg(self.theme.muted),
                 ))
                 .right_aligned(),
@@ -4415,12 +4399,12 @@ impl App {
         } else if let Mode::Fullscreen(idx) = self.mode {
             let name = self.plots.get(idx).map(|p| p.display_title()).unwrap_or_default();
             Line::from(Span::styled(
-                format!(" Fullscreen · {name} · [e] EMA  [x] X-axis  [t] TSV  [g] PNG  [Esc] Back"),
+                format!(" Fullscreen  {name}  [e] EMA  [x] X-axis  [t] TSV  [g] PNG  [c] Copy  [Esc] Back"),
                 Style::default().fg(self.theme.muted),
             ))
         } else {
             Line::from(Span::styled(
-                " ↑↓←→ navigate · click/scroll · Enter ⤢ · ← Home · / commands · q quit",
+                " ↑↓←→ navigate  click/scroll  Enter toggle/zoom  ← Home  / commands  q quit",
                 Style::default().fg(self.theme.muted),
             ))
         };
@@ -4965,5 +4949,116 @@ mod tests {
         assert!(is_secret_prompt("", &["Password:".into()]));
         assert!(!is_secret_prompt("Passcode or option (1-2): ", &[]));
         assert!(!is_secret_prompt("Are you sure you want to continue connecting (yes/no)? ", &[]));
+    }
+
+    #[test]
+    fn fullscreen_action_pills_hitboxes_and_click() {
+        let btns = vec![
+            (ActionBtn::Ema, " [e] EMA 0.00 ".into(), false),
+            (ActionBtn::XAxis, " [x] X:step ".into(), false),
+            (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
+            (ActionBtn::Rename, " [n] Rename ".into(), false),
+            (ActionBtn::Tsv, " [t] TSV ".into(), false),
+            (ActionBtn::PngSvg, " [g] PNG ".into(), false),
+            (ActionBtn::Copy, " [c] Copy ".into(), false),
+            (ActionBtn::Back, " [Esc] Back ".into(), false),
+        ];
+        // Wide single-row bar
+        let wide = Rect { x: 4, y: 20, width: 110, height: 1 };
+        let laid = layout_action_pills(wide, &btns);
+        assert_eq!(laid.len(), 8);
+        for w in laid.windows(2) {
+            assert_eq!(w[0].3.y, 20);
+            assert_eq!(w[1].3.x, w[0].3.x + w[0].3.width + 1);
+        }
+
+        // Narrow 2-row wrap keeps all 8 buttons visible & clickable
+        let narrow = Rect { x: 4, y: 20, width: 60, height: 2 };
+        let wrapped = layout_action_pills(narrow, &btns);
+        assert_eq!(wrapped.len(), 8);
+        assert!(wrapped.iter().any(|(_, _, _, r)| r.y == 21));
+        for (_, _, _, r) in &wrapped {
+            assert!(r.x >= narrow.x && r.x + r.width <= narrow.x + narrow.width);
+        }
+
+        // Clicking recorded pills in Mode::Fullscreen triggers the exact actions
+        let dir = env::temp_dir().join(format!("tt-tui-pills-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        app.plots.push(PlotPane { y_metric: "train/loss".into(), x_axis: XAxis::Step, title: None });
+        app.mode = Mode::Fullscreen(0);
+        for (act, _, _, r) in &laid {
+            app.hits.buttons.push((*act, *r));
+        }
+
+        let ema_r = laid[0].3;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ema_r.x + 2,
+            row: ema_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.ema > 0.0);
+
+        let rename_r = laid[3].3;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rename_r.x + 2,
+            row: rename_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.cmd_mode && app.cmd_buf == "/rename ");
+
+        let back_r = laid[7].3;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: back_r.x + 2,
+            row: back_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.mode == Mode::Workspace);
+
+        // /filter works inside Mode::Fullscreen without leaving Fullscreen
+        app.runs.push(RunInfo {
+            run_dir: "p/r1".into(),
+            project: "p".into(),
+            id: "r1".into(),
+            config: serde_json::json!({"lr": 0.0003}),
+            tags: vec!["prod".into()],
+            summary: serde_json::json!({}),
+            metrics: vec!["train/loss".into()],
+            media: vec![],
+            status: "running".into(),
+            attempts: 1,
+            created_ms: 0,
+            updated_ms: 0,
+        });
+        app.runs.push(RunInfo {
+            run_dir: "p/r2".into(),
+            project: "p".into(),
+            id: "r2".into(),
+            config: serde_json::json!({"lr": 0.0001}),
+            tags: vec!["dev".into()],
+            summary: serde_json::json!({}),
+            metrics: vec!["train/loss".into()],
+            media: vec![],
+            status: "finished".into(),
+            attempts: 1,
+            created_ms: 0,
+            updated_ms: 0,
+        });
+        app.mode = Mode::Fullscreen(0);
+        app.execute_slash("/filter lr=3e-4");
+        assert!(app.mode == Mode::Fullscreen(0));
+        assert_eq!(app.selected.len(), 1);
+        assert!(app.selected.contains("p/r1"));
+
+        // Enter in Runs sidebar toggles multi-run selection (does not clear other runs)
+        app.mode = Mode::Workspace;
+        app.focus = Focus::Sidebar;
+        app.run_cursor = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.selected.len(), 2);
+        assert!(app.selected.contains("p/r1") && app.selected.contains("p/r2"));
     }
 }

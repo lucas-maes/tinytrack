@@ -9,9 +9,9 @@ It follows the **tinygrad philosophy**: radically minimalist, flat, fast, reliab
 ## 1. Non-Negotiable Principles
 
 1. **Minimalism first.** Every file, dependency, and abstraction must earn its keep. Core storage/crypto uses only **4 crates** (`blake3`, `chacha20poly1305`, `serde`, `serde_json`), plus `ratatui` + `crossterm` for the interactive terminal UI.
-2. **Flat over nested.** One Cargo crate (`lib` + `server` binary + optional `python` and `gpu` features). No multi-crate workspace sprawl, no trait hierarchies, no enterprise patterns.
-3. **Zero async/tokio bloat.** Use plain `std::thread`, `std::sync::mpsc`, `chacha20poly1305::aead::OsRng`, and a synchronous `std::net::TcpListener` HTTP/1.1 server. Fast compile times (~seconds), zero async runtime complexity.
-4. **Zero JS build step.** The web UI is a single hackable `ui/index.html` embedded into the server binary via `include_str!` (with `--dev-ui` to edit live without recompiling). No `node_modules`, no React/Vite/Webpack.
+2. **Flat over nested.** One Cargo crate (`lib` + unified `tinytrack` / `tt` binaries + optional `python` and `gpu` features). No multi-crate workspace sprawl, no trait hierarchies, no enterprise patterns.
+3. **Zero async/tokio bloat.** Use plain `std::thread`, `std::sync::mpsc`, `chacha20poly1305::aead::OsRng`, and `ratatui` + `crossterm` for the interactive terminal UI. Fast compile times (~seconds), zero async runtime complexity.
+4. **Terminal-first.** Zero web server, zero browser bundle, zero `node_modules`. Everything runs directly in the terminal (`tt`) with Kitty Graphics anti-aliased plots + Braille fallback, in-TUI POSIX PTY SSH auth, and programmatic CLI/Python APIs.
 5. **Works everywhere.** Must run identically on a laptop, single workstation, `torchrun`, OpenMPI, Ray, or SLURM. Never assume SLURM or NVIDIA GPUs are present.
 
 ---
@@ -53,14 +53,18 @@ tinytrack/
     tinytrack/__init__.py # Thin Python wrapper (.item(), env detection, atexit)
   src/
     lib.rs                # Re-exports + PyO3 bindings (#[cfg(feature = "python")])
-    crypto.rs             # XChaCha20-Poly1305 + BLAKE3 key & dir hashing + CRC32C
+    crypto.rs             # XChaCha20-Poly1305 + BLAKE3 key & dir hashing + CRC32
     format.rs             # Manual little-endian binary record encode/decode
     writer.rs             # Background writer thread, channel, fork-guard, telemetry
     reader.rs             # Dir scanner, incremental tailer, attempt stitcher, LTTB
+    server.rs             # Local/SSH SourceManager + POSIX PTY SSH auth
+    theme.rs              # Built-in & custom JSON themes + UserConfig persistence
+    import.rs             # W&B & SwanLab remote/local run converter
+    cli.rs                # Unified `tinytrack` / `tt` subcommands + SVG plot export
+    tui.rs                # Interactive `ratatui` + `crossterm` terminal harness
     bin/
-      server.rs           # Synchronous HTTP server + JSON API + embedded UI
-  ui/
-    index.html            # Self-contained vanilla HTML/CSS/JS dashboard
+      tinytrack.rs        # `tinytrack` CLI entrypoint
+      tt.rs               # Short `tt` CLI entrypoint
 ```
 
 ---
