@@ -1855,6 +1855,7 @@ struct App {
     help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
     flash_btn: Option<(ActionBtn, Instant)>,
+    pending_back: Option<Instant>,
     logo_anim_start: Option<Instant>,
     delete_mode: bool,
     tick: usize,
@@ -1961,6 +1962,7 @@ impl App {
             help_scroll: 0,
             toast: None,
             flash_btn: None,
+            pending_back: None,
             logo_anim_start: Some(Instant::now()),
             delete_mode: false,
             tick: 0,
@@ -2191,6 +2193,13 @@ impl App {
         if let Some((_, t)) = self.flash_btn {
             if t.elapsed() >= Duration::from_millis(160) {
                 self.flash_btn = None;
+            }
+            dirty = true;
+        }
+        if let Some(t) = self.pending_back {
+            if t.elapsed() >= Duration::from_millis(90) {
+                self.pending_back = None;
+                self.mode = Mode::Workspace;
             }
             dirty = true;
         }
@@ -2771,7 +2780,6 @@ impl App {
     }
 
     fn trigger_action(&mut self, btn: ActionBtn) {
-        self.flash_btn = Some((btn, Instant::now()));
         match btn {
             ActionBtn::Ema => self.cycle_ema(),
             ActionBtn::XAxis => self.cycle_xaxis(),
@@ -2780,7 +2788,13 @@ impl App {
             ActionBtn::Tsv => self.export_focused_plot("tsv", None),
             ActionBtn::PngSvg => self.export_focused_plot("png", None),
             ActionBtn::Copy => self.copy_plot_to_clipboard(),
-            ActionBtn::Back => self.mode = Mode::Workspace,
+            ActionBtn::Back => {
+                if matches!(self.mode, Mode::Fullscreen(_) | Mode::ConfigTable { .. }) {
+                    self.pending_back = Some(Instant::now());
+                } else {
+                    self.mode = Mode::Workspace;
+                }
+            }
             ActionBtn::SelectAll => {
                 self.active_filter = None;
                 self.focused_run = None;
@@ -2812,6 +2826,8 @@ impl App {
                 self.focus = Focus::Grid;
             }
         }
+        // Record flash timestamp AFTER synchronous actions (e.g. Copy/PNG export) finish
+        self.flash_btn = Some((btn, Instant::now()));
     }
 
     fn execute_slash(&mut self, input: &str) -> bool {
@@ -3801,7 +3817,7 @@ impl App {
                 }
             }
             Mode::ConfigTable { row, col_scroll, diff_only } => match key.code {
-                KeyCode::Esc | KeyCode::Backspace => self.mode = Mode::Workspace,
+                KeyCode::Esc | KeyCode::Backspace => self.trigger_action(ActionBtn::Back),
                 KeyCode::Up | KeyCode::Char('k') => {
                     let nr = row.saturating_sub(1);
                     self.run_cursor = nr;
@@ -6364,6 +6380,10 @@ mod tests {
             row: back_r.y,
             modifiers: KeyModifiers::NONE,
         });
+        assert!(app.is_flashing(ActionBtn::Back));
+        assert!(app.pending_back.is_some());
+        app.pending_back = Some(Instant::now() - Duration::from_millis(100));
+        app.poll_background();
         assert!(app.mode == Mode::Workspace);
 
         // /filter works inside Mode::Fullscreen without leaving Fullscreen
