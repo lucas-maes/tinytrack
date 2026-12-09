@@ -5,7 +5,7 @@
   <img alt="tinytrack" src="assets/logo.svg" height="72">
 </picture>
 
-<p>Minimal terminal experiment tracker for ML runs — local, SSH, W&amp;B, SwanLab, and TensorBoard.</p>
+<p>fast deep learning experiment tracker CLI</p>
 
 <img alt="tinytrack terminal UI" src="assets/cli.gif" width="840">
 
@@ -42,11 +42,13 @@ Or log directly in our fast, encrypted, zero-DB Rust format:
 ```python
 import tinytrack
 
-with tinytrack.init(project="llama-8b", id="exp-42", config={"lr": 3e-4, "bs": 64}) as run:
-    for step in range(2000):
-        run.log({"train/loss": loss, "val/loss": val_loss}, step=step)
-    run.summary({"best_val_loss": best_val})
+run = tinytrack.init(project="llama-8b", id="exp-42", config={"lr": 3e-4, "bs": 64})
+for step in range(2000):
+    run.log({"train/loss": loss, "val/loss": val_loss}, step=step)
+run.summary({"best_val_loss": best_val})
 ```
+
+(`with tinytrack.init(...) as run:` also works; runs auto-flush and finish on exit.)
 
 ### Docs
 

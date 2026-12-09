@@ -2,10 +2,12 @@
 
 ## Python API
 
+`tinytrack.init(...)` works with or without a `with` block — runs automatically flush and finish on process exit via `atexit` (or explicitly via `run.finish()`):
+
 ```python
 import tinytrack
 
-with tinytrack.init(
+run = tinytrack.init(
     dir="./runs",                   # Defaults to TINYTRACK_DIR or "./runs"
     project="default",
     id=None,                        # Explicit ID enables deterministic preemption resume
@@ -17,15 +19,17 @@ with tinytrack.init(
     key_file=None,                  # Defaults to TINYTRACK_KEY_FILE / TINYTRACK_KEY
     encrypt=None,                   # None = auto (encrypt if key available), True/False to force
     flush_secs=2.0,
-) as run:
-    run.log({"train/loss": 2.41, "train/lr": 3e-4}, step=1)
-    run.log_image("eval/sample", png_bytes, step=100, mime="image/png")
-    run.summary({"best_val_loss": 1.82})
+)
+run.log({"train/loss": 2.41, "train/lr": 3e-4}, step=1)
+run.log_image("eval/sample", png_bytes, step=100, mime="image/png")
+run.summary({"best_val_loss": 1.82})
 ```
+
+Context manager usage (`with tinytrack.init(...) as run:`) is also supported and automatically records `"preempted"` on `KeyboardInterrupt` or `"crashed"` on unhandled exceptions. Top-level helpers (`tinytrack.log(...)`, `tinytrack.summary(...)`, `tinytrack.flush()`, `tinytrack.finish()`) forward to the active run.
 
 ### Methods
 
-- `run.log(metrics: dict[str, Any], step: int)` — Non-blocking enqueue. Recursively flattens nested dicts (`{"actor": {"kl": 0.02}}` → `"actor/kl"`) and automatically calls `.item()` on 0-D PyTorch/NumPy scalars.
+- `run.log(metrics: dict[str, Any], step: int | None = None)` — Non-blocking enqueue (auto-increments `step` if omitted). Recursively flattens nested dicts (`{"actor": {"kl": 0.02}}` → `"actor/kl"`) and automatically calls `.item()` on 0-D PyTorch/NumPy scalars.
 - `run.log_image(name: str, data: bytes, step: int, mime: str = "image/png")` — Writes an immutable blob into `media/` and logs a `MediaRef`.
 - `run.log_video(name: str, data_or_path: bytes | str | Path, step: int, mime: str | None = None)` — Logs raw bytes or a file path (auto-infers `video/mp4`, `image/gif`, `video/webm`) into `media/`.
 - `run.log_text(name: str, text: str, step: int)` — Writes UTF-8 text (`mime="text/plain"`) into `media/` (great for prompts/completions).

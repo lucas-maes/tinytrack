@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import time
+import weakref
 from typing import Any, Mapping, Optional, Sequence
 
 try:
@@ -18,13 +19,35 @@ except ImportError as _err:
         "`pip install .` or `maturin develop --release`"
     ) from _err
 
-__all__ = ["Run", "Store", "SummaryWriter", "TinyTrackCallback", "VerlLogger", "init", "open", "wandb"]
+__all__ = [
+    "Run",
+    "Store",
+    "SummaryWriter",
+    "TinyTrackCallback",
+    "VerlLogger",
+    "finish",
+    "flush",
+    "init",
+    "log",
+    "log_image",
+    "log_text",
+    "log_video",
+    "open",
+    "summary",
+    "wandb",
+]
 
-_ACTIVE_RUNS: set["Run"] = set()
+_ACTIVE_RUNS: "weakref.WeakSet[Run]" = weakref.WeakSet()
+_DEFAULT_RUN: Optional["Run"] = None
 
 
 def _atexit_flush() -> None:
-    for run in list(_ACTIVE_RUNS):
+    global _DEFAULT_RUN
+    runs = list(_ACTIVE_RUNS)
+    if _DEFAULT_RUN is not None and _DEFAULT_RUN not in runs:
+        runs.append(_DEFAULT_RUN)
+    _DEFAULT_RUN = None
+    for run in runs:
         try:
             run.finish("finished")
         except Exception:
@@ -98,6 +121,7 @@ class Run:
     ) -> None:
         self._writer = writer
         self._finished = writer is None
+        self._next_step = 0
         self.enabled = writer is not None
         self.project = project
         self.id = run_id
@@ -110,34 +134,45 @@ class Run:
         if writer is not None:
             _ACTIVE_RUNS.add(self)
 
-    def log(self, metrics: Mapping[str, Any], step: int) -> None:
+    def _resolve_step(self, step: Optional[int]) -> int:
+        if step is None:
+            s = self._next_step
+            self._next_step = s + 1
+            return s
+        s = int(step)
+        self._next_step = max(self._next_step, s + 1)
+        return s
+
+    def log(self, metrics: Mapping[str, Any], step: Optional[int] = None) -> None:
         if self._writer is None or self._finished:
             return
         pairs = _flatten_metrics(metrics)
         if pairs:
-            self._writer.log_scalars(int(step), pairs)
+            self._writer.log_scalars(self._resolve_step(step), pairs)
 
-    def log_text(self, name: str, text: str, step: int) -> None:
+    def log_text(self, name: str, text: str, step: Optional[int] = None) -> None:
         if self._writer is None or self._finished:
             return
-        self._writer.log_media(int(step), str(name), "text/plain", str(text).encode("utf-8"))
+        self._writer.log_media(
+            self._resolve_step(step), str(name), "text/plain", str(text).encode("utf-8")
+        )
 
     def log_image(
         self,
         name: str,
         data: bytes,
-        step: int,
+        step: Optional[int] = None,
         mime: str = "image/png",
     ) -> None:
         if self._writer is None or self._finished:
             return
-        self._writer.log_media(int(step), str(name), str(mime), bytes(data))
+        self._writer.log_media(self._resolve_step(step), str(name), str(mime), bytes(data))
 
     def log_video(
         self,
         name: str,
         data_or_path: Any,
-        step: int,
+        step: Optional[int] = None,
         mime: Optional[str] = None,
     ) -> None:
         if self._writer is None or self._finished:
@@ -160,7 +195,7 @@ class Run:
                 raw = f.read()
         else:
             raise TypeError(f"unsupported video data type: {type(data_or_path).__name__}")
-        self._writer.log_media(int(step), str(name), str(inferred), raw)
+        self._writer.log_media(self._resolve_step(step), str(name), str(inferred), raw)
 
     def summary(self, metrics: Mapping[str, Any]) -> None:
         if self._writer is None or self._finished:
@@ -173,11 +208,21 @@ class Run:
         self._writer.flush()
 
     def finish(self, state: str = "finished") -> None:
+        global _DEFAULT_RUN
+        if _DEFAULT_RUN is self:
+            _DEFAULT_RUN = None
         if self._writer is None or self._finished:
             return
         self._finished = True
         _ACTIVE_RUNS.discard(self)
         self._writer.finish(state)
+
+    def __del__(self) -> None:
+        try:
+            if not getattr(self, "_finished", True):
+                self.finish("finished")
+        except Exception:
+            pass
 
     def __enter__(self) -> "Run":
         return self
@@ -228,7 +273,7 @@ def init(
     shard = _sanitize_shard(worker_id) if worker_id is not None else f"r{rank:04d}"
 
     if not is_enabled:
-        return Run(
+        run = Run(
             None,
             project=project,
             run_id=run_id,
@@ -238,6 +283,8 @@ def init(
             local_rank=local_rank,
             world_size=world_size,
         )
+        _set_default_run(run)
+        return run
 
     config_json = json.dumps(dict(config) if config is not None else {}, default=str)
     tag_list = [str(t) for t in (tags or ())]
@@ -256,7 +303,7 @@ def init(
         flush_interval_ms=flush_ms,
         write_meta=write_meta,
     )
-    return Run(
+    run = Run(
         writer,
         project=project,
         run_id=run_id,
@@ -266,6 +313,66 @@ def init(
         local_rank=local_rank,
         world_size=world_size,
     )
+    _set_default_run(run)
+    return run
+
+
+def _set_default_run(run: Run) -> None:
+    global _DEFAULT_RUN
+    _DEFAULT_RUN = run
+
+
+def _require_active_run() -> Run:
+    if _DEFAULT_RUN is None:
+        raise RuntimeError("no active tinytrack run; call tinytrack.init() first")
+    return _DEFAULT_RUN
+
+
+def log(metrics: Mapping[str, Any], step: Optional[int] = None) -> None:
+    """Log scalar metrics to the active run (created via `tinytrack.init`)."""
+    _require_active_run().log(metrics, step=step)
+
+
+def log_text(name: str, text: str, step: Optional[int] = None) -> None:
+    """Log UTF-8 text media to the active run."""
+    _require_active_run().log_text(name, text, step=step)
+
+
+def log_image(
+    name: str,
+    data: bytes,
+    step: Optional[int] = None,
+    mime: str = "image/png",
+) -> None:
+    """Log image bytes to the active run."""
+    _require_active_run().log_image(name, data, step=step, mime=mime)
+
+
+def log_video(
+    name: str,
+    data_or_path: Any,
+    step: Optional[int] = None,
+    mime: Optional[str] = None,
+) -> None:
+    """Log video bytes or file path to the active run."""
+    _require_active_run().log_video(name, data_or_path, step=step, mime=mime)
+
+
+def summary(metrics: Mapping[str, Any]) -> None:
+    """Update summary metrics on the active run."""
+    _require_active_run().summary(metrics)
+
+
+def flush() -> None:
+    """Flush buffered records on the active run (no-op if no run is active)."""
+    if _DEFAULT_RUN is not None:
+        _DEFAULT_RUN.flush()
+
+
+def finish(state: str = "finished") -> None:
+    """Finish and close the active run (idempotent no-op if no run is active)."""
+    if _DEFAULT_RUN is not None:
+        _DEFAULT_RUN.finish(state)
 
 
 class Store:
