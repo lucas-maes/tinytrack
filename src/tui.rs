@@ -2,7 +2,7 @@ use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, sparkline, truncat
 use crate::crypto::MasterKey;
 use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
-use crate::server::{run_args as run_server_args, SourceManager};
+use crate::server::{ensure_ssh_master, run_args as run_server_args, SourceManager};
 use crate::theme::{
     get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source, save_config,
     themes_dir, RecentSource, Theme, UserConfig,
@@ -841,6 +841,7 @@ struct App {
     refresh_rx: Option<Receiver<Vec<RunInfo>>>,
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
+    pending_ssh: Option<(String, String)>,
     last_refresh: Instant,
     hits: Hitboxes,
     last_cols: u16,
@@ -937,6 +938,7 @@ impl App {
             refresh_rx: None,
             pulling_label: None,
             pull_rx: None,
+            pending_ssh: None,
             last_refresh: Instant::now(),
             hits: Hitboxes::default(),
             last_cols: 120,
@@ -1032,9 +1034,12 @@ impl App {
     }
 
     fn open_recent(&mut self, src: RecentSource) {
+        if let Some(ssh) = src.ssh.filter(|s| !s.trim().is_empty()) {
+            self.pending_ssh = Some((ssh, src.dir));
+            return;
+        }
         let secs = self.source.sync_secs;
-        let ssh_str = src.ssh.clone().unwrap_or_default();
-        match self.source.switch(ssh_str, src.dir.clone(), secs) {
+        match self.source.switch(String::new(), src.dir.clone(), secs) {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
@@ -1043,13 +1048,36 @@ impl App {
                 self.explicit_home = false;
                 self.mode = Mode::Workspace;
                 self.focus = Focus::Sidebar;
-                self.spinner_hold = if src.ssh.is_some() { 6 } else { 3 };
+                self.spinner_hold = 3;
                 self.record_current_source();
                 self.trigger_refresh();
-                let label = src.ssh.unwrap_or(src.dir);
-                self.set_toast(format!("✓ Opened {label}"), false);
+                self.set_toast(format!("✓ Opened {}", src.dir), false);
             }
             Err(e) => self.set_toast(format!("open error: {e}"), true),
+        }
+    }
+
+    fn finish_ssh_switch(&mut self, spec: String, dir: String, auth_res: Result<(), String>) {
+        if let Err(e) = auth_res {
+            self.set_toast(format!("ssh auth failed: {e}"), true);
+            return;
+        }
+        let secs = self.source.sync_secs;
+        match self.source.switch(spec.clone(), dir, secs) {
+            Ok(_) => {
+                self.runs.clear();
+                self.selected.clear();
+                self.plots.clear();
+                self.focused_run = None;
+                self.explicit_home = false;
+                self.mode = Mode::Workspace;
+                self.focus = Focus::Sidebar;
+                self.spinner_hold = 6;
+                self.record_current_source();
+                self.trigger_refresh();
+                self.set_toast(format!("Syncing ssh {spec}"), false);
+            }
+            Err(e) => self.set_toast(format!("ssh error: {e}"), true),
         }
     }
 
@@ -1491,16 +1519,8 @@ impl App {
                 other => self.set_toast(format!("unknown option '{other}'"), true),
             },
             Ok(SlashCmd::Ssh(spec)) => {
-                let (fallback, secs) = (self.source.dir.clone(), self.source.sync_secs);
-                match self.source.switch(spec.clone(), fallback, secs) {
-                    Ok(_) => {
-                        self.runs.clear(); self.selected.clear(); self.plots.clear();
-                        self.focused_run = None; self.explicit_home = false; self.mode = Mode::Workspace;
-                        self.spinner_hold = 6; self.record_current_source(); self.trigger_refresh();
-                        self.set_toast(format!("Syncing ssh {spec}"), false);
-                    }
-                    Err(e) => self.set_toast(format!("ssh error: {e}"), true),
-                }
+                let fallback = self.source.dir.clone();
+                self.pending_ssh = Some((spec, fallback));
             }
             Ok(SlashCmd::Dir(path)) => {
                 let secs = self.source.sync_secs;
@@ -2814,7 +2834,11 @@ pub fn run_tui(
     let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs.max(1) };
     let source = match initial_ssh {
         Some(spec) if !spec.trim().is_empty() => {
-            SourceManager::new_ssh(spec, initial_dir.display().to_string(), key.clone(), effective_sync)
+            let dir_str = initial_dir.display().to_string();
+            eprintln!("Connecting to {spec} (enter password or approve 2FA push if prompted)...");
+            ensure_ssh_master(&spec, &dir_str)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+            SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         }
         _ => SourceManager::new_local(initial_dir, key.clone(), effective_sync),
@@ -2826,6 +2850,27 @@ pub fn run_tui(
     let mut needs_draw = true;
 
     loop {
+        if let Some((spec, dir)) = app.pending_ssh.take() {
+            let _ = execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
+            let _ = disable_raw_mode();
+            eprintln!("Connecting to {spec} (enter password or approve 2FA push if prompted)...");
+            let auth_res = ensure_ssh_master(&spec, &dir);
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture
+            );
+            let _ = terminal.clear();
+            app.finish_ssh_switch(spec, dir, auth_res);
+            needs_draw = true;
+        }
         if app.poll_background() {
             needs_draw = true;
         }

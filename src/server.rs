@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -385,14 +385,60 @@ fn make_cache_dir(host: &str, remote_dir: &str) -> Result<PathBuf, String> {
     Ok(base.join(hex))
 }
 
-fn build_ssh_transport(target: &SshTarget, cache_dir: &Path) -> String {
-    let sock_candidate = cache_dir.join(".ssh.sock");
-    let sock_path = if sock_candidate.to_string_lossy().len() <= 90 {
-        sock_candidate
+fn ssh_sock_path(target: &SshTarget) -> PathBuf {
+    let h = blake3::hash(format!("{}\0{}", target.host, target.ssh_opts.join(" ")).as_bytes());
+    PathBuf::from(format!("/tmp/tt-ssh-{}.sock", hex_encode(&h.as_bytes()[..8])))
+}
+
+/// Ensure an authenticated persistent SSH ControlMaster socket is open for `ssh_spec`.
+/// Allows interactive password, key passphrase, or Duo 2FA push approval in the terminal,
+/// keeping the master socket alive for 12h so background `rsync` calls run silently.
+pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String> {
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
+
+    let alive = Command::new("ssh")
+        .args(&target.ssh_opts)
+        .args(["-O", "check", "-o", &sock_opt, &target.host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if alive {
+        return Ok(());
+    }
+
+    let _ = fs::remove_file(&sock);
+    let status = Command::new("ssh")
+        .args(&target.ssh_opts)
+        .args([
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            &sock_opt,
+            "-o",
+            "ControlPersist=12h",
+            &target.host,
+            "true",
+        ])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to launch ssh: {e}"))?;
+
+    if status.success() {
+        Ok(())
     } else {
-        let h = blake3::hash(cache_dir.to_string_lossy().as_bytes());
-        PathBuf::from(format!("/tmp/tt-{}.sock", hex_encode(&h.as_bytes()[..8])))
-    };
+        Err(format!("ssh authentication failed ({status})"))
+    }
+}
+
+fn build_ssh_transport(target: &SshTarget) -> String {
+    let sock_path = ssh_sock_path(target);
 
     let mut parts = vec![
         "ssh".to_string(),
@@ -401,7 +447,7 @@ fn build_ssh_transport(target: &SshTarget, cache_dir: &Path) -> String {
         "-o".to_string(),
         format!("ControlPath={}", quote_rsync_arg(&sock_path.display().to_string())),
         "-o".to_string(),
-        "ControlPersist=60".to_string(),
+        "ControlPersist=12h".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
     ];
@@ -418,7 +464,7 @@ fn sync_loop(
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<SyncStatus>>,
 ) {
-    let ssh_transport = build_ssh_transport(&target, &cache_dir);
+    let ssh_transport = build_ssh_transport(&target);
     let remote_src = format!("{}:{}/", target.host, target.remote_dir);
     let local_dst = format!("{}/", cache_dir.display());
 
@@ -949,8 +995,14 @@ pub fn run_args(args: &[String]) -> io::Result<()> {
     let key = MasterKey::from_env_or_file(None)?;
     let mut source = SourceManager::new(key.clone(), cfg.sync_secs);
     let initial_ssh = cfg.ssh.clone().unwrap_or_default();
+    let dir_str = cfg.dir.display().to_string();
+    if !initial_ssh.trim().is_empty() {
+        eprintln!("Connecting to {initial_ssh} (enter password or approve 2FA push if prompted)...");
+        ensure_ssh_master(&initial_ssh, &dir_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+    }
     source
-        .switch(initial_ssh, cfg.dir.display().to_string(), cfg.sync_secs)
+        .switch(initial_ssh, dir_str, cfg.sync_secs)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -1030,5 +1082,18 @@ mod tests {
         assert_eq!(req.method, "POST");
         assert_eq!(req.url, "/api/source");
         assert_eq!(req.body, "{\"dir\":\"/tmp/runs\"}!");
+    }
+
+    #[test]
+    fn ssh_sock_path_under_macos_limit() {
+        let t = parse_ssh_spec(
+            "ssh -J very-long-bastion-hostname.mila.quebec -i ~/.ssh/id_ed25519_mila researcher@login-node-01.server.mila.quebec:/network/scratch/r/researcher/runs",
+            "",
+        )
+        .unwrap();
+        let sock = ssh_sock_path(&t);
+        let s = sock.to_string_lossy();
+        assert!(s.starts_with("/tmp/tt-ssh-") && s.ends_with(".sock"));
+        assert!(s.len() < 100, "socket path too long for macOS: {s}");
     }
 }
