@@ -67,6 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
     ("/swanlab", "Pull SwanLab runs: /swanlab <spec|url>"),
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
+    ("/copy", "Copy focused plot PNG to clipboard"),
     ("/ui", "Start web UI: /ui [port]"),
     ("/refresh", "Refresh runs / SSH sync now"),
     ("/update", "Update tinytrack to latest version"),
@@ -341,6 +342,7 @@ pub(crate) enum SlashCmd {
     Swanlab(String),
     ExportPlot { fmt: String, path: Option<String> },
     ExportRun { run: String, metric: String, fmt: String },
+    Copy,
     Ui(u16),
     Refresh,
     Update,
@@ -460,6 +462,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
                 _ => Err("usage: /export <tsv|png|svg|jsonl> [path] or /export <run> <metric> [tsv|jsonl]".into()),
             }
         }
+        "copy" => Ok(SlashCmd::Copy),
         "ui" => {
             let port = if rest.is_empty() {
                 8080
@@ -723,9 +726,9 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
-            "/ema", "/xaxis", "/yaxis", "/rename", "/export", "/preempted", "/render", "/filter",
-            "/refresh", "/theme", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show",
-            "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/ui", "/update",
+            "/ema", "/xaxis", "/yaxis", "/rename", "/export", "/copy", "/preempted", "/render",
+            "/filter", "/refresh", "/theme", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff",
+            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/ui", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1240,10 +1243,77 @@ struct KittyPlot {
     bg_rgb: (u8, u8, u8),
 }
 
-fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
-    let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
-    let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
-    let mut cv = RgbaCanvas::new(px_w, px_h, kp.bg_rgb);
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn png_push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+/// Pure-std uncompressed (stored-DEFLATE) RGBA -> PNG encoder (zero external crates).
+pub(crate) fn encode_rgba_png(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let row_bytes = width * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height);
+    for y in 0..height {
+        raw.push(0); // filter type 0 (None)
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let bfinal = u8::from(offset + len == raw.len());
+        let len_u16 = len as u16;
+        zlib.push(bfinal);
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    png_push_chunk(&mut png, b"IHDR", &ihdr);
+    png_push_chunk(&mut png, b"IDAT", &zlib);
+    png_push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn render_rgba_plot_wh(
+    px_w: usize,
+    px_h: usize,
+    series: &[(String, Vec<(f64, f64)>)],
+    bounds: (f64, f64, f64, f64),
+    bg_rgb: (u8, u8, u8),
+    theme: &ThemeColors,
+    radius: f32,
+) -> Vec<u8> {
+    let mut cv = RgbaCanvas::new(px_w, px_h, bg_rgb);
     for frac in [0.25f32, 0.50, 0.75] {
         let gy = ((px_h - 1) as f32 * frac).round() as usize;
         cv.hline(gy, theme.grid_rgb);
@@ -1251,11 +1321,11 @@ fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u
     cv.vline(0, theme.axis_rgb);
     cv.hline(px_h - 1, theme.axis_rgb);
 
-    let (x_min, x_max, y_min, y_max) = kp.bounds;
-    let (pad_x, pad_y) = (4.0f32, 6.0f32);
+    let (x_min, x_max, y_min, y_max) = bounds;
+    let (pad_x, pad_y) = (6.0f32, 8.0f32);
     let pw = (px_w as f32 - pad_x * 2.0).max(1.0);
     let ph = (px_h as f32 - pad_y * 2.0).max(1.0);
-    for (idx, (_, pts)) in kp.series.iter().enumerate() {
+    for (idx, (_, pts)) in series.iter().enumerate() {
         let color = theme.series_rgb(idx);
         let mut prev: Option<(f32, f32)> = None;
         for &(xv, yv) in pts {
@@ -1263,17 +1333,68 @@ fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u
             let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32).clamp(0.0, 1.0) * pw;
             let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32).clamp(0.0, 1.0)) * ph;
             if let Some((px, py)) = prev {
-                cv.draw_aa_line(px, py, x, y, color, 1.05);
+                cv.draw_aa_line(px, py, x, y, color, radius);
             } else {
-                cv.draw_aa_line(x, y, x, y, color, 1.5);
+                cv.draw_aa_line(x, y, x, y, color, radius + 0.5);
             }
             prev = Some((x, y));
         }
         if let Some((lx, ly)) = prev {
-            cv.draw_aa_line(lx, ly, lx, ly, color, 2.0);
+            cv.draw_aa_line(lx, ly, lx, ly, color, radius + 1.0);
         }
     }
-    (px_w, px_h, cv.pixels)
+    cv.pixels
+}
+
+fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
+    let p_str = path.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = p_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)");
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("osascript failed: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(file) = File::open(path) {
+            if Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(Stdio::from(file))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        if Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "image/png", "-i", &p_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        Err("install wl-copy or xclip to copy images to clipboard".into())
+    }
+}
+
+fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
+    let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
+    let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
+    let pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
+    (px_w, px_h, pixels)
 }
 
 fn rects_overlap(a: Rect, b: Rect) -> bool {
@@ -1389,6 +1510,7 @@ pub(crate) enum ActionBtn {
     Rename,
     Tsv,
     PngSvg,
+    Copy,
     Back,
     SelectAll,
     SelectNone,
@@ -1923,6 +2045,57 @@ impl App {
         out
     }
 
+    fn write_plot_png(&self, pane: &PlotPane, series: &[(String, Vec<(f64, f64)>)], png_path: &Path) -> io::Result<()> {
+        let svg_path = png_path.with_extension("svg");
+        let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), series, &self.raw_theme);
+        if fs::write(&svg_path, &svg).is_ok() {
+            let converted = Command::new("rsvg-convert")
+                .arg("-o")
+                .arg(png_path)
+                .arg(&svg_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if svg_path != png_path {
+                let _ = fs::remove_file(&svg_path);
+            }
+            if converted && png_path.metadata().map(|m| m.len() > 8).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+        // Native pure-Rust RGBA -> PNG fallback (works everywhere with zero external tools)
+        let bounds = series_bounds(series);
+        let (px_w, px_h) = (840usize, 460usize);
+        let rgba = render_rgba_plot_wh(px_w, px_h, series, bounds, self.theme.surface_rgb, &self.theme, 1.5);
+        let png = encode_rgba_png(&rgba, px_w, px_h);
+        fs::write(png_path, png)
+    }
+
+    fn copy_plot_to_clipboard(&mut self) {
+        let Some(pane) = self.plots.get(self.plot_idx).cloned() else {
+            self.set_toast("No plot pane focused", true);
+            return;
+        };
+        let series = self.collect_pane_series(&pane, 0);
+        if series.is_empty() {
+            self.set_toast("No points to copy", true);
+            return;
+        }
+        let tmp_png = env::temp_dir().join(format!("tinytrack-clip-{}.png", std::process::id()));
+        if let Err(e) = self.write_plot_png(&pane, &series, &tmp_png) {
+            self.set_toast(format!("copy failed: {e}"), true);
+            return;
+        }
+        let copy_res = copy_png_file_to_clipboard(&tmp_png);
+        let _ = fs::remove_file(&tmp_png);
+        match copy_res {
+            Ok(()) => self.set_toast("✓ Copied plot PNG to clipboard", false),
+            Err(e) => self.set_toast(format!("clipboard error: {e}"), true),
+        }
+    }
+
     fn export_focused_plot(&mut self, fmt: &str, custom_path: Option<&str>) {
         let Some(pane) = self.plots.get(self.plot_idx).cloned() else {
             self.set_toast("No plot pane focused", true);
@@ -1979,43 +2152,17 @@ impl App {
                     Err(e) => self.set_toast(format!("export failed: {e}"), true),
                 }
             }
-            "svg" | "png" => {
-                let svg_path = if fmt == "svg" {
-                    out_path.clone()
-                } else {
-                    out_path.with_extension("svg")
-                };
+            "svg" => {
                 let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), &series, &self.raw_theme);
-                if let Err(e) = fs::write(&svg_path, &svg) {
-                    self.set_toast(format!("export failed: {e}"), true);
-                    return;
-                }
-                if fmt == "svg" {
-                    self.set_toast(format!("✓ Saved {}", svg_path.display()), false);
-                    return;
-                }
-                let ok = Command::new("rsvg-convert")
-                    .arg("-o")
-                    .arg(&out_path)
-                    .arg(&svg_path)
-                    .stdout(Stdio::null()).stderr(Stdio::null())
-                    .status().map(|s| s.success()).unwrap_or(false)
-                    || Command::new("sips")
-                        .args(["-s", "format", "png"])
-                        .arg(&svg_path)
-                        .arg("--out")
-                        .arg(&out_path)
-                        .stdout(Stdio::null()).stderr(Stdio::null())
-                        .status().map(|s| s.success()).unwrap_or(false);
-                if ok && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    if svg_path != out_path {
-                        let _ = fs::remove_file(&svg_path);
-                    }
-                    self.set_toast(format!("✓ Saved {}", out_path.display()), false);
-                } else {
-                    self.set_toast(format!("✓ Saved {} (SVG fallback)", svg_path.display()), false);
+                match fs::write(&out_path, &svg) {
+                    Ok(()) => self.set_toast(format!("✓ Saved {}", out_path.display()), false),
+                    Err(e) => self.set_toast(format!("export failed: {e}"), true),
                 }
             }
+            "png" => match self.write_plot_png(&pane, &series, &out_path) {
+                Ok(()) => self.set_toast(format!("✓ Saved {}", out_path.display()), false),
+                Err(e) => self.set_toast(format!("export failed: {e}"), true),
+            },
             _ => self.set_toast(format!("unknown export format '{fmt}'"), true),
         }
     }
@@ -2110,6 +2257,7 @@ impl App {
             ActionBtn::Rename => { self.cmd_mode = true; self.cmd_buf = "/rename ".into(); self.ac_idx = 0; }
             ActionBtn::Tsv => self.export_focused_plot("tsv", None),
             ActionBtn::PngSvg => self.export_focused_plot("png", None),
+            ActionBtn::Copy => self.copy_plot_to_clipboard(),
             ActionBtn::Back => self.mode = Mode::Workspace,
             ActionBtn::SelectAll => {
                 self.focused_run = None;
@@ -2143,7 +2291,11 @@ impl App {
             );
             let requires_plot = matches!(
                 cmd,
-                SlashCmd::XAxis(_) | SlashCmd::YAxis(_) | SlashCmd::Rename(_) | SlashCmd::ExportPlot { .. }
+                SlashCmd::XAxis(_)
+                    | SlashCmd::YAxis(_)
+                    | SlashCmd::Rename(_)
+                    | SlashCmd::ExportPlot { .. }
+                    | SlashCmd::Copy
             );
             if matches!(cmd, SlashCmd::Ls) && matches!(ctx, CmdContext::Home { has_runs: false }) {
                 self.set_toast("Open a project first (/dir or /ssh)", true);
@@ -2344,6 +2496,7 @@ impl App {
             Ok(SlashCmd::Wandb(spec)) => self.start_pull("wandb", spec),
             Ok(SlashCmd::Swanlab(spec)) => self.start_pull("swanlab", spec),
             Ok(SlashCmd::ExportPlot { fmt, path }) => self.export_focused_plot(&fmt, path.as_deref()),
+            Ok(SlashCmd::Copy) => self.copy_plot_to_clipboard(),
             Ok(SlashCmd::ExportRun { run, metric, fmt }) => match resolve_run(&self.runs, &run) {
                 Ok(r) => {
                     let pts: Vec<Point> = self
@@ -2848,6 +3001,7 @@ impl App {
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
                     KeyCode::Char('t') => self.export_focused_plot("tsv", None),
                     KeyCode::Char('g') => self.export_focused_plot("png", None),
+                    KeyCode::Char('c') => self.copy_plot_to_clipboard(),
                     KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
                     _ => {}
                 },
@@ -2872,6 +3026,7 @@ impl App {
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
                     KeyCode::Char('t') => self.export_focused_plot("tsv", None),
                     KeyCode::Char('g') => self.export_focused_plot("png", None),
+                    KeyCode::Char('c') => self.copy_plot_to_clipboard(),
                     KeyCode::Char('p') => self.show_preempted = !self.show_preempted,
                     _ => {}
                 }
@@ -3712,6 +3867,7 @@ impl App {
             (ActionBtn::Rename, " [n] Rename ".into(), false),
             (ActionBtn::Tsv, " [t] TSV ".into(), false),
             (ActionBtn::PngSvg, " [g] PNG ".into(), false),
+            (ActionBtn::Copy, " [c] Copy ".into(), false),
             (ActionBtn::Back, " [Esc] Back ".into(), false),
         ];
         let mut x_cursor = parts[6].x;
@@ -3891,6 +4047,7 @@ impl App {
                     ("/yaxis", "/yaxis <metric>", "Change focused plot Y-axis", "/yaxis val/loss"),
                     ("/rename", "/rename <title>", "Visually rename focused plot", "/rename Pretrain Loss"),
                     ("/export", "/export <fmt> [path]", "Export TSV, JSONL, SVG, or PNG", "/export png ~/Desktop/loss.png"),
+                    ("/copy", "/copy", "Copy focused plot PNG to clipboard", "/copy"),
                 ],
             ),
         ];
@@ -3943,7 +4100,7 @@ impl App {
             ("Space / Enter", "Toggle selection / Focus run or Zoom plot fullscreen"),
             ("a / c", "Select all runs / Clear all selected runs (Runs sidebar)"),
             ("e / x / y / n", "Cycle EMA / X-axis / Y-axis / Rename focused plot"),
-            ("t / g", "Export focused plot to TSV / PNG(SVG)"),
+            ("t / g / c", "Export focused plot to TSV / PNG / Copy PNG to clipboard"),
             ("/  ·  Tab or →", "Open command bar · accept inline ghost completion"),
         ] {
             lines.push(Line::from(vec![
@@ -4570,5 +4727,23 @@ mod tests {
         let mut app = App::new(src, None, UserConfig::default());
         app.execute_slash("/xaxis time");
         assert!(app.toast.as_ref().map(|(m, is_err, _)| *is_err && m.contains("Open a project first")).unwrap_or(false));
+    }
+
+    #[test]
+    fn native_rgba_png_encoder_and_copy_command() {
+        let mut cv = RgbaCanvas::new(16, 12, (25, 25, 28));
+        cv.draw_aa_line(1.0, 10.0, 14.0, 2.0, (96, 165, 250), 1.2);
+        let png = encode_rgba_png(&cv.pixels, cv.width, cv.height);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+        assert_eq!(parse_slash_command("/copy").unwrap(), SlashCmd::Copy);
+        assert!(!allowed_commands(CmdContext::Home { has_runs: false }).iter().any(|(c, _)| *c == "/copy"));
+        assert!(!allowed_commands(CmdContext::WorkspaceSidebar).iter().any(|(c, _)| *c == "/copy"));
+        assert!(allowed_commands(CmdContext::WorkspacePlot).iter().any(|(c, _)| *c == "/copy"));
+        assert!(allowed_commands(CmdContext::Fullscreen).iter().any(|(c, _)| *c == "/copy"));
     }
 }

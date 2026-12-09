@@ -150,6 +150,8 @@
   .theme-opt.active { border-color: var(--border); border-left: 2px solid var(--accent); color: var(--accent); }
   .theme-dots { display: inline-flex; gap: 3px; align-items: center; }
   .theme-dot { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+  .toast { position: fixed; right: 18px; bottom: 18px; z-index: 70; display: none; background: var(--surface); color: var(--ink); border: 1px solid var(--border-hi); border-left: 2px solid var(--accent); border-radius: 4px; padding: 7px 11px; font: 400 12.5px var(--sans); box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+  .toast.open { display: block; }
   @media (max-width: 780px) { .app { grid-template-columns: 1fr; } aside { max-height: 38vh; border-right: none; border-bottom: 1px solid var(--line); } }
 </style>
 </head>
@@ -233,6 +235,7 @@
       <span class="chart-name" id="fsTitle"></span>
       <span style="display:inline-flex;gap:5px;align-items:center">
         <button class="ico-btn ico-sm" id="fsPng" type="button" title="Download PNG"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.8" cy="6" r="1"/><path d="m2.5 11.5 3.2-3 2.5 2.2 2-1.8 3.3 2.6"/></svg></button>
+        <button class="ico-btn ico-sm" id="fsCopy" type="button" title="Copy plot PNG to clipboard"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4.5" width="8.5" height="9.5" rx="1.5"/><path d="M3.5 11.5H3A1.5 1.5 0 0 1 1.5 10V3A1.5 1.5 0 0 1 3 1.5h6.5A1.5 1.5 0 0 1 11 3v.5"/></svg></button>
         <button class="ico-btn ico-sm" id="fsTsv" type="button" title="Download TSV"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5M5 7.5 8 10.5l3-3M2.5 13h11"/></svg></button>
         <button class="ico-btn ico-sm" id="fsClose" type="button" title="Close (Esc)"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
       </span>
@@ -241,6 +244,7 @@
   </div>
 </div>
 <div class="tooltip" id="tooltip"></div>
+<div class="toast" id="toast"></div>
 
 <script>
 (() => {
@@ -326,6 +330,7 @@
     preempted: svg('<path d="M3 7h6.5a3.5 3.5 0 1 1 0 7H7"/><path d="M5.5 4.5 3 7l2.5 2.5"/>'),
     crashed: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
     png: svg('<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="5.8" cy="6" r="1"/><path d="m2.5 11.5 3.2-3 2.5 2.2 2-1.8 3.3 2.6"/>'),
+    copy: svg('<rect x="5" y="4.5" width="8.5" height="9.5" rx="1.5"/><path d="M3.5 11.5H3A1.5 1.5 0 0 1 1.5 10V3A1.5 1.5 0 0 1 3 1.5h6.5A1.5 1.5 0 0 1 11 3v.5"/>'),
     tsv: svg('<path d="M8 2.5v7.5M5 7.5 8 10.5l3-3M2.5 13h11"/>'),
     wide: svg('<path d="M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3M3 8h10"/>'),
     fs: svg('<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>'),
@@ -469,6 +474,7 @@
         </span>
         <span class="chart-actions">
           <button class="ico-btn ico-sm" data-act="png" data-pid="${esc(spec.id)}" type="button" title="Download PNG">${ICO.png}</button>
+          <button class="ico-btn ico-sm" data-act="copy" data-pid="${esc(spec.id)}" type="button" title="Copy plot PNG to clipboard">${ICO.copy}</button>
           <button class="ico-btn ico-sm" data-act="tsv" data-pid="${esc(spec.id)}" type="button" title="Download TSV">${ICO.tsv}</button>
           <button class="ico-btn ico-sm${wide ? " active" : ""}" data-act="wide" data-pid="${esc(spec.id)}" type="button" title="Toggle wide (2×)">${ICO.wide}</button>
           <button class="ico-btn ico-sm" data-act="fs" data-pid="${esc(spec.id)}" type="button" title="Fullscreen">${ICO.fs}</button>
@@ -692,13 +698,40 @@
   }
   const drawAllCharts = () => { S.charts.forEach((_, id) => drawChart(id)); if (S.fsPaneId) drawFullscreen(); };
 
-  function exportPng(paneId) {
-    const entry = S.charts.get(paneId); if (!entry) return;
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast"); el.textContent = msg; el.classList.add("open");
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("open"), 2400);
+  }
+  function renderExportCanvas(paneId) {
+    const entry = S.charts.get(paneId); if (!entry) return null;
     const cv = document.createElement("canvas"), w = 720, h = 420, dpr = 2;
     cv.width = w * dpr; cv.height = h * dpr;
     const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderPlot(ctx, w, h, entry.spec, null, true);
-    const a = document.createElement("a"); a.download = `${slugify(paneTitle(entry.spec))}.png`; a.href = cv.toDataURL("image/png"); a.click();
+    return { cv, spec: entry.spec };
+  }
+  function exportPng(paneId) {
+    const res = renderExportCanvas(paneId); if (!res) return;
+    const a = document.createElement("a"); a.download = `${slugify(paneTitle(res.spec))}.png`; a.href = res.cv.toDataURL("image/png"); a.click();
+  }
+  async function copyPng(paneId, btn) {
+    const res = renderExportCanvas(paneId); if (!res) return;
+    if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === "undefined") {
+      showToast("Clipboard image copy requires HTTPS or localhost — use PNG download"); return;
+    }
+    try {
+      const blob = await new Promise((resolve) => res.cv.toBlob(resolve, "image/png"));
+      if (!blob) throw new Error("PNG encode failed");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      if (btn) {
+        const prev = btn.innerHTML; btn.innerHTML = ICO.finished; btn.classList.add("active");
+        setTimeout(() => { btn.innerHTML = prev; btn.classList.remove("active"); }, 1200);
+      }
+      showToast("Copied plot PNG to clipboard");
+    } catch (_) {
+      showToast("Could not copy PNG — use PNG download");
+    }
   }
   function exportTsv(paneId) {
     const entry = S.charts.get(paneId); if (!entry) return;
@@ -880,6 +913,7 @@
   $("fsCanvas").addEventListener("mouseleave", () => { if (S.fsPaneId) onLeave(S.fsPaneId, true); });
   $("fsClose").addEventListener("click", closeFullscreen);
   $("fsPng").addEventListener("click", () => { if (S.fsPaneId) exportPng(S.fsPaneId); });
+  $("fsCopy").addEventListener("click", () => { if (S.fsPaneId) copyPng(S.fsPaneId, $("fsCopy")); });
   $("fsTsv").addEventListener("click", () => { if (S.fsPaneId) exportTsv(S.fsPaneId); });
   $("fsBackdrop").addEventListener("click", (e) => { if (e.target === $("fsBackdrop")) closeFullscreen(); });
   window.addEventListener("keydown", (e) => {
@@ -897,6 +931,7 @@
     if (act) {
       const { act: a, pid } = act.dataset;
       if (a === "png") exportPng(pid);
+      else if (a === "copy") copyPng(pid, act);
       else if (a === "tsv") exportTsv(pid);
       else if (a === "fs") openFullscreen(pid);
       else if (a === "wide") {
