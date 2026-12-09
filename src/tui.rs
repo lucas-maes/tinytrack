@@ -48,6 +48,7 @@ const BITMAP_LOGO: [&str; 5] = [
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/ls", "Show workspace / runs"),
+    ("/select", "Select runs: /select <all|none|tag:..|key=val|pat|+|-..>"),
     ("/show", "Inspect run: /show <run>"),
     ("/plot", "Zoom metric plot: /plot <metric>"),
     ("/newplot", "Add custom plot pane: /newplot <y> [x]"),
@@ -320,6 +321,7 @@ impl PlotPane {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SlashCmd {
     Ls,
+    Select(String),
     Show(String),
     Plot(Option<String>),
     NewPlot { y: String, x: Option<String> },
@@ -364,6 +366,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
 
     match cmd.as_str() {
         "ls" | "runs" => Ok(SlashCmd::Ls),
+        "select" => {
+            if rest.is_empty() {
+                Err("usage: /select <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into())
+            } else {
+                Ok(SlashCmd::Select(rest.into()))
+            }
+        }
         "show" => {
             if rest.is_empty() { Err("usage: /show <run>".into()) } else { Ok(SlashCmd::Show(rest.into())) }
         }
@@ -470,7 +479,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
 fn cmd_takes_args(cmd: &str) -> bool {
     matches!(
         cmd,
-        "/show"
+        "/select"
+            | "/show"
             | "/plot"
             | "/newplot"
             | "/xaxis"
@@ -520,11 +530,184 @@ fn split_match_prefix(suggestion: &str, typed: &str, max_w: usize) -> (String, S
     (String::new(), display)
 }
 
+fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+pub(crate) fn match_pattern(pattern: &str, text: &str) -> bool {
+    let txt_lc = text.to_ascii_lowercase();
+    let txt_chars: Vec<char> = txt_lc.chars().collect();
+    for raw_branch in pattern.split('|') {
+        let mut b = raw_branch.trim().to_ascii_lowercase();
+        if b.is_empty() {
+            continue;
+        }
+        let anchor_start = b.starts_with('^');
+        if anchor_start {
+            b.remove(0);
+        }
+        let anchor_end = b.ends_with('$');
+        if anchor_end {
+            b.pop();
+        }
+        b = b.replace(".*", "*").replace(".+", "?*");
+        let has_wild = b.contains('*') || b.contains('?');
+        let matched = if !anchor_start && !anchor_end && !has_wild {
+            txt_lc.contains(&b)
+        } else if !anchor_start && !anchor_end {
+            let p: Vec<char> = b.chars().collect();
+            glob_match_chars(&p, &txt_chars)
+        } else {
+            let mut full = String::new();
+            if !anchor_start { full.push('*'); }
+            full.push_str(&b);
+            if !anchor_end { full.push('*'); }
+            let p: Vec<char> = full.chars().collect();
+            glob_match_chars(&p, &txt_chars)
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_config_cmp(expr: &str) -> Option<(&str, &str, &str)> {
+    for op in ["!=", ">=", "<=", "=", ">", "<"] {
+        if let Some(pos) = expr.find(op) {
+            let key = expr[..pos].trim();
+            let rhs = expr[pos + op.len()..].trim();
+            if !key.is_empty() && !rhs.is_empty() && !key.contains(':') {
+                let key = key.strip_prefix("config.").unwrap_or(key);
+                return Some((key, op, rhs));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn run_matches_expr(run: &RunInfo, expr: &str) -> bool {
+    let e = expr.trim();
+    if e.is_empty() {
+        return false;
+    }
+    if let Some(tag) = e.strip_prefix("tag:") {
+        return run.tags.iter().any(|t| match_pattern(tag, t));
+    }
+    if let Some(proj) = e.strip_prefix("project:").or_else(|| e.strip_prefix("proj:")) {
+        return match_pattern(proj, &run.project);
+    }
+    if let Some(st) = e.strip_prefix("status:") {
+        return match_pattern(st, &run.status);
+    }
+    if let Some((key, op, rhs)) = parse_config_cmp(e) {
+        let mut kv = BTreeMap::new();
+        flatten_json(&run.config, "", &mut kv);
+        let val = kv
+            .get(key)
+            .or_else(|| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v));
+        let Some(val) = val else { return false; };
+        if let (Ok(lv), Ok(rv)) = (val.trim().parse::<f64>(), rhs.trim().parse::<f64>()) {
+            let eps = 1e-12 * lv.abs().max(rv.abs()).max(1.0);
+            return match op {
+                "=" => (lv - rv).abs() <= eps,
+                "!=" => (lv - rv).abs() > eps,
+                ">=" => lv >= rv - eps,
+                "<=" => lv <= rv + eps,
+                ">" => lv > rv + eps,
+                "<" => lv < rv - eps,
+                _ => false,
+            };
+        }
+        return match op {
+            "=" => val.eq_ignore_ascii_case(rhs) || match_pattern(rhs, val),
+            "!=" => !(val.eq_ignore_ascii_case(rhs) || match_pattern(rhs, val)),
+            _ => false,
+        };
+    }
+    match_pattern(e, &run.id) || match_pattern(e, &format!("{}/{}", run.project, run.id))
+}
+
+pub(crate) fn apply_select_expr(
+    runs: &[RunInfo],
+    selected: &mut BTreeSet<String>,
+    expr: &str,
+) -> Result<usize, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("usage: /select <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "all" | "*" => {
+            selected.clear();
+            for r in runs {
+                selected.insert(r.run_dir.clone());
+            }
+            Ok(selected.len())
+        }
+        "none" | "clear" => {
+            selected.clear();
+            Ok(0)
+        }
+        _ => {
+            if let Some(sub) = trimmed.strip_prefix('+') {
+                for r in runs.iter().filter(|r| run_matches_expr(r, sub)) {
+                    selected.insert(r.run_dir.clone());
+                }
+            } else if let Some(sub) = trimmed.strip_prefix('-') {
+                for r in runs.iter().filter(|r| run_matches_expr(r, sub)) {
+                    selected.remove(&r.run_dir);
+                }
+            } else {
+                selected.clear();
+                for r in runs.iter().filter(|r| run_matches_expr(r, trimmed)) {
+                    selected.insert(r.run_dir.clone());
+                }
+            }
+            Ok(selected.len())
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn autocomplete(
     input: &str,
     runs: &[String],
     metrics: &[String],
     themes: &[String],
+) -> Vec<Suggestion> {
+    autocomplete_with_meta(input, runs, metrics, themes, &[], &[], &[])
+}
+
+pub(crate) fn autocomplete_with_meta(
+    input: &str,
+    runs: &[String],
+    metrics: &[String],
+    themes: &[String],
+    tags: &[String],
+    projects: &[String],
+    config_keys: &[String],
 ) -> Vec<Suggestion> {
     let raw = input.trim_start();
     if !raw.starts_with('/') {
@@ -563,6 +746,43 @@ pub(crate) fn autocomplete(
                 .filter(|o| o.to_ascii_lowercase().contains(&p))
                 .take(6)
                 .map(|o| Suggestion { text: format!("/xaxis {o}"), desc: "x-axis".into() })
+                .collect()
+        }
+        "/select" => {
+            let raw_arg = cur_arg(1);
+            let (sign, body) = if let Some(b) = raw_arg.strip_prefix('+') {
+                ("+", b)
+            } else if let Some(b) = raw_arg.strip_prefix('-') {
+                ("-", b)
+            } else {
+                ("", raw_arg)
+            };
+            let p = body.to_ascii_lowercase();
+            let mut opts: Vec<(String, String)> = Vec::new();
+            if sign.is_empty() {
+                opts.push(("all".into(), "select all runs".into()));
+                opts.push(("none".into(), "clear selection".into()));
+            }
+            for t in tags {
+                opts.push((format!("{sign}tag:{t}"), "tag".into()));
+            }
+            for pr in projects {
+                opts.push((format!("{sign}project:{pr}"), "project".into()));
+            }
+            for st in ["running", "finished", "preempted", "crashed"] {
+                opts.push((format!("{sign}status:{st}"), "status".into()));
+            }
+            for k in config_keys {
+                opts.push((format!("{sign}{k}="), "config key".into()));
+            }
+            opts.into_iter()
+                .filter(|(val, _)| {
+                    let v_lc = val.to_ascii_lowercase();
+                    let body_lc = v_lc.trim_start_matches(['+', '-']);
+                    v_lc.starts_with(&raw_arg.to_ascii_lowercase()) || body_lc.contains(&p)
+                })
+                .take(6)
+                .map(|(val, desc)| Suggestion { text: format!("/select {val}"), desc })
                 .collect()
         }
         "/show" => {
@@ -1122,6 +1342,8 @@ pub(crate) enum ActionBtn {
     Tsv,
     PngSvg,
     Back,
+    SelectAll,
+    SelectNone,
 }
 
 #[derive(Default, Clone)]
@@ -1522,6 +1744,38 @@ impl App {
     fn run_names(&self) -> Vec<String> { self.runs.iter().map(|r| r.id.clone()).collect() }
     fn theme_names(&self) -> Vec<String> { load_all_themes().into_iter().map(|t| t.name).collect() }
 
+    fn all_tags(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for r in &self.runs {
+            for t in &r.tags {
+                set.insert(t.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn all_projects(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for r in &self.runs {
+            if !r.project.is_empty() {
+                set.insert(r.project.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn all_config_keys(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for r in &self.runs {
+            let mut kv = BTreeMap::new();
+            flatten_json(&r.config, "", &mut kv);
+            for k in kv.into_keys() {
+                set.insert(k);
+            }
+        }
+        set.into_iter().collect()
+    }
+
     fn active_runs(&self, max: usize) -> Vec<&RunInfo> {
         if let Some(ref rd) = self.focused_run {
             if let Some(r) = self.runs.iter().find(|r| &r.run_dir == rd) {
@@ -1539,7 +1793,15 @@ impl App {
 
     fn current_suggestions(&self) -> Vec<Suggestion> {
         if !self.cmd_mode { return Vec::new(); }
-        autocomplete(&self.cmd_buf, &self.run_names(), &self.all_metrics(), &self.theme_names())
+        autocomplete_with_meta(
+            &self.cmd_buf,
+            &self.run_names(),
+            &self.all_metrics(),
+            &self.theme_names(),
+            &self.all_tags(),
+            &self.all_projects(),
+            &self.all_config_keys(),
+        )
     }
 
     fn collect_pane_series(&self, pane: &PlotPane, max_points: usize) -> Vec<(String, Vec<(f64, f64)>)> {
@@ -1785,12 +2047,31 @@ impl App {
             ActionBtn::Tsv => self.export_focused_plot("tsv", None),
             ActionBtn::PngSvg => self.export_focused_plot("png", None),
             ActionBtn::Back => self.mode = Mode::Workspace,
+            ActionBtn::SelectAll => {
+                self.focused_run = None;
+                let _ = apply_select_expr(&self.runs, &mut self.selected, "all");
+                self.set_toast(format!("✓ Selected {}/{} runs", self.selected.len(), self.runs.len()), false);
+            }
+            ActionBtn::SelectNone => {
+                self.focused_run = None;
+                let _ = apply_select_expr(&self.runs, &mut self.selected, "none");
+                self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
+            }
         }
     }
 
     fn execute_slash(&mut self, input: &str) -> bool {
         match parse_slash_command(input) {
             Ok(SlashCmd::Ls) => { self.mode = Mode::Workspace; self.focus = Focus::Sidebar; }
+            Ok(SlashCmd::Select(expr)) => {
+                self.focused_run = None;
+                match apply_select_expr(&self.runs, &mut self.selected, &expr) {
+                    Ok(n) => {
+                        self.set_toast(format!("✓ Selected {n}/{} runs", self.runs.len()), false);
+                    }
+                    Err(e) => self.set_toast(e, true),
+                }
+            }
             Ok(SlashCmd::Show(q)) => match resolve_run(&self.runs, &q) {
                 Ok(r) => {
                     let mut rows = vec![
@@ -2362,6 +2643,8 @@ impl App {
                             if !self.selected.remove(&r.run_dir) { self.selected.insert(r.run_dir.clone()); }
                         }
                     }
+                    KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
+                    KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
                     KeyCode::Enter => {
                         if let Some(r) = self.runs.get(self.run_cursor) {
                             if self.focused_run.as_deref() == Some(&r.run_dir) {
@@ -2820,14 +3103,36 @@ impl App {
 
         let runs_border = if focused { self.theme.border_focus } else { self.theme.border };
         let runs_bg = self.theme.surface_bg;
+        let all_lbl = "[a] all";
+        let none_lbl = "[c] none";
         let runs_block = Block::default()
             .title(Span::styled(title, t_style))
+            .title_bottom(
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(all_lbl, Style::default().fg(self.theme.muted)),
+                    Span::raw(" "),
+                    Span::styled(none_lbl, Style::default().fg(self.theme.muted)),
+                    Span::raw(" "),
+                ])
+                .right_aligned(),
+            )
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(runs_border))
             .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(runs_bg));
         let runs_inner = runs_block.inner(parts[0]);
+        if parts[0].width >= 20 && parts[0].height >= 3 {
+            let by = parts[0].y + parts[0].height - 1;
+            let right_edge = parts[0].x + parts[0].width.saturating_sub(2);
+            let none_w = none_lbl.len() as u16;
+            let all_w = all_lbl.len() as u16;
+            let none_x = right_edge.saturating_sub(none_w);
+            let all_x = none_x.saturating_sub(all_w + 1);
+            self.hits.buttons.push((ActionBtn::SelectAll, Rect { x: all_x, y: by, width: all_w, height: 1 }));
+            self.hits.buttons.push((ActionBtn::SelectNone, Rect { x: none_x, y: by, width: none_w, height: 1 }));
+        }
         f.render_widget(runs_block, parts[0]);
 
         let offset = self.run_scroll;
@@ -3432,6 +3737,7 @@ impl App {
             Line::from("  ←/→/↑/↓ or hjkl   Move between Runs sidebar & Plot grid"),
             Line::from("  Click / Scroll    Click runs, checkboxes, plot cards, footer buttons, or command bar"),
             Line::from("  Space / Enter     Toggle selection / Focus run or Zoom plot fullscreen"),
+            Line::from("  a / c             Select all runs / Clear all selected runs (Runs sidebar)"),
             Line::from("  e / x / y / n     Cycle EMA / X-axis / Y-axis / Rename focused plot"),
             Line::from("  t / g             Export focused plot to TSV / SVG(PNG)"),
             Line::default(),
@@ -3927,5 +4233,78 @@ mod tests {
         assert_eq!(ps, 3);
         ps = clamp_scroll(1, ps, 5, 2);
         assert_eq!(ps, 1);
+    }
+
+    #[test]
+    fn select_runs_by_tag_glob_regex_and_delta() {
+        let mk = |proj: &str, id: &str, status: &str, tags: &[&str], cfg: serde_json::Value| RunInfo {
+            run_dir: format!("{proj}/{id}"),
+            project: proj.into(),
+            id: id.into(),
+            config: cfg,
+            tags: tags.iter().map(|s| (*s).into()).collect(),
+            summary: serde_json::json!({}),
+            metrics: vec!["train/loss".into()],
+            media: vec![],
+            status: status.into(),
+            attempts: 1,
+            created_ms: 0,
+            updated_ms: 0,
+        };
+        let runs = vec![
+            mk("llm", "llama-8b-v1", "running", &["prod", "baseline"], serde_json::json!({"lr": 0.0003, "batch_size": 512, "opt": "adamw"})),
+            mk("llm", "llama-8b-v2", "finished", &["prod", "ablation"], serde_json::json!({"lr": 0.0001, "batch_size": 1024, "opt": "muon"})),
+            mk("vision", "vit-large", "crashed", &["debug"], serde_json::json!({"lr": 0.0003, "batch_size": 256, "opt": "sgd"})),
+        ];
+        let mut sel = BTreeSet::new();
+
+        // Tag filter
+        assert_eq!(apply_select_expr(&runs, &mut sel, "tag:prod").unwrap(), 2);
+        assert!(sel.contains("llm/llama-8b-v1") && sel.contains("llm/llama-8b-v2"));
+
+        // Delta union (+) and subtract (-)
+        assert_eq!(apply_select_expr(&runs, &mut sel, "+status:crashed").unwrap(), 3);
+        assert_eq!(apply_select_expr(&runs, &mut sel, "-tag:ablation").unwrap(), 2);
+        assert!(sel.contains("llm/llama-8b-v1") && sel.contains("vision/vit-large"));
+
+        // Glob, anchored regex, and alternation
+        assert_eq!(apply_select_expr(&runs, &mut sel, "^llm/.*-v2$").unwrap(), 1);
+        assert!(sel.contains("llm/llama-8b-v2"));
+        assert_eq!(apply_select_expr(&runs, &mut sel, "v1|vit-*").unwrap(), 2);
+
+        // Config property numeric & string filters
+        assert_eq!(apply_select_expr(&runs, &mut sel, "lr=3e-4").unwrap(), 2);
+        assert!(sel.contains("llm/llama-8b-v1") && sel.contains("vision/vit-large"));
+        assert_eq!(apply_select_expr(&runs, &mut sel, "batch_size>=512").unwrap(), 2);
+        assert!(sel.contains("llm/llama-8b-v1") && sel.contains("llm/llama-8b-v2"));
+        assert_eq!(apply_select_expr(&runs, &mut sel, "config.opt=muon").unwrap(), 1);
+        assert!(sel.contains("llm/llama-8b-v2"));
+
+        // All / none
+        assert_eq!(apply_select_expr(&runs, &mut sel, "all").unwrap(), 3);
+        assert_eq!(apply_select_expr(&runs, &mut sel, "none").unwrap(), 0);
+
+        // Autocomplete includes tags, projects, status, and config keys
+        let sugs = autocomplete_with_meta(
+            "/select ",
+            &[],
+            &[],
+            &[],
+            &["prod".into()],
+            &["llm".into()],
+            &["lr".into(), "batch_size".into()],
+        );
+        assert!(sugs.iter().any(|s| s.text == "/select all"));
+        assert!(sugs.iter().any(|s| s.text == "/select tag:prod"));
+        let cfg_sugs = autocomplete_with_meta(
+            "/select lr",
+            &[],
+            &[],
+            &[],
+            &["prod".into()],
+            &["llm".into()],
+            &["lr".into(), "batch_size".into()],
+        );
+        assert_eq!(cfg_sugs[0].text, "/select lr=");
     }
 }
