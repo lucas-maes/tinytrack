@@ -4572,88 +4572,69 @@ impl App {
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        // Sleek rotating orbital dotted-Braille ring (14x7 cells = 28x28 subpixels)
-        let (cw, ch) = (14usize, 7usize);
-        let mut grid = vec![vec![0u8; cw]; ch];
-        let mut cell_tier = vec![vec![0u8; cw]; ch]; // 1=track, 2=tail, 3=comet head
-        let head = (self.tick as f64) * 0.26;
-        let pulse = 0.6 * ((self.tick as f64) * 0.14).sin();
-        let (cx_f, cy_f) = ((cw * 2) as f64 / 2.0 - 0.5, (ch * 4) as f64 / 2.0 - 0.5);
-        let tau = std::f64::consts::TAU;
-        let put_dot = |grid: &mut Vec<Vec<u8>>, tier: &mut Vec<Vec<u8>>, px: usize, py: usize, t: u8| {
-            let (gx, gy) = (px / 2, py / 4);
-            if gx < cw && gy < ch {
-                let bit: u8 = match (px % 2, py % 4) {
-                    (0, 0) => 0x01,
-                    (0, 1) => 0x02,
-                    (0, 2) => 0x04,
-                    (1, 0) => 0x08,
-                    (1, 1) => 0x10,
-                    (1, 2) => 0x20,
-                    (0, 3) => 0x40,
-                    _ => 0x80,
-                };
-                grid[gy][gx] |= bit;
-                if t > tier[gy][gx] {
-                    tier[gy][gx] = t;
-                }
+        // Theme-tuned low-contrast watermark color for the 5x7 bitmap tinytrack logo
+        let watermark_col = if self.theme.no_color {
+            Color::Reset
+        } else {
+            let (r, g, b) = self.theme.surface_rgb;
+            let lum = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0;
+            if lum > 0.5 {
+                Color::Rgb(r.saturating_sub(28), g.saturating_sub(28), b.saturating_sub(32))
+            } else {
+                Color::Rgb(r.saturating_add(22), g.saturating_add(22), b.saturating_add(26))
             }
         };
-        let n_dots = 36usize;
-        for i in 0..n_dots {
-            let theta = (i as f64 / n_dots as f64) * tau;
-            let r = 11.0 + pulse;
-            let px = (cx_f + r * theta.cos()).round().clamp(0.0, (cw * 2 - 1) as f64) as usize;
-            let py = (cy_f + r * theta.sin()).round().clamp(0.0, (ch * 4 - 1) as f64) as usize;
-            let behind = (head - theta).rem_euclid(tau);
-            let t = if behind < 0.85 { 3 } else if behind < 2.2 { 2 } else { 1 };
-            put_dot(&mut grid, &mut cell_tier, px, py, t);
-        }
-        // Subtle counter-rotating inner orbital dots
-        for i in 0..12usize {
-            let theta = (i as f64 / 12.0) * tau - head * 0.5;
-            let r = 6.2;
-            let px = (cx_f + r * theta.cos()).round().clamp(0.0, (cw * 2 - 1) as f64) as usize;
-            let py = (cy_f + r * theta.sin()).round().clamp(0.0, (ch * 4 - 1) as f64) as usize;
-            put_dot(&mut grid, &mut cell_tier, px, py, 1);
-        }
 
-        let mut lines: Vec<Line> = (0..ch)
-            .map(|gy| {
-                let spans: Vec<Span> = (0..cw)
-                    .map(|gx| {
-                        let ch_b = char::from_u32(0x2800 + grid[gy][gx] as u32).unwrap_or(' ');
-                        let st = match cell_tier[gy][gx] {
-                            3 => Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-                            2 => Style::default().fg(self.theme.series(1)),
-                            _ => Style::default().fg(self.theme.muted),
-                        };
-                        Span::styled(ch_b.to_string(), st)
-                    })
-                    .collect();
-                Line::from(spans).alignment(Alignment::Center)
+        let mut lines: Vec<Line> = BITMAP_LOGO
+            .iter()
+            .map(|row| {
+                Line::from(Span::styled(*row, Style::default().fg(watermark_col)))
+                    .alignment(Alignment::Center)
             })
             .collect();
         lines.push(Line::default());
+
         let no_runs = self.runs.is_empty();
+        let dots = match (self.tick / 5) % 4 {
+            0 => "   ",
+            1 => ".  ",
+            2 => ".. ",
+            _ => "...",
+        };
         let headline = if no_runs {
             let snap = self.source.status();
             let src = if snap.mode == "ssh" {
-                format!("ssh: {}", truncate(&snap.ssh, 36))
+                format!("ssh: {}", truncate(&snap.ssh, 32))
             } else {
-                truncate(&snap.dir, 36)
+                truncate(&snap.dir, 32)
             };
-            format!("No runs found in {src}")
+            format!("No runs found in {src}{dots}")
         } else {
-            "No runs selected".to_string()
+            format!("No runs selected{dots}")
         };
-        lines.push(
-            Line::from(Span::styled(
-                headline,
-                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Center),
-        );
+
+        // Cute gentle character-by-character shimmer wave gliding across the headline
+        let chars: Vec<char> = headline.chars().collect();
+        let span_len = (chars.len() + 14) as f32;
+        let glint = ((self.tick as f32 * 0.7) % span_len) - 5.0;
+        let shimmer_spans: Vec<Span> = chars
+            .into_iter()
+            .enumerate()
+            .map(|(i, ch)| {
+                let d = (i as f32 - glint).abs();
+                let st = if d < 1.6 {
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                } else if d < 3.4 {
+                    Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.muted)
+                };
+                Span::styled(ch.to_string(), st)
+            })
+            .collect();
+        lines.push(Line::from(shimmer_spans).alignment(Alignment::Center));
+        lines.push(Line::default());
+
         let sub_row_offset = lines.len() as u16;
         if no_runs {
             lines.push(
@@ -4665,7 +4646,7 @@ impl App {
             );
         } else {
             let all_txt = " [a] select all ";
-            let rest_txt = "  [Space] toggle run  [/] commands";
+            let rest_txt = "  [Space] toggle run  [→] config table  [/] commands";
             let all_st = if self.is_flashing(ActionBtn::SelectAll) {
                 Style::default()
                     .fg(self.theme.canvas_bg)
@@ -4685,7 +4666,7 @@ impl App {
         let top_pad = inner.height.saturating_sub(lines.len() as u16) / 2;
         if !no_runs {
             let all_w = " [a] select all ".chars().count() as u16;
-            let total_w = all_w + "  [Space] toggle run  [/] commands".chars().count() as u16;
+            let total_w = all_w + "  [Space] toggle run  [→] config table  [/] commands".chars().count() as u16;
             let start_x = inner.x + inner.width.saturating_sub(total_w) / 2;
             let btn_y = inner.y + top_pad + sub_row_offset;
             if btn_y < inner.y + inner.height {
