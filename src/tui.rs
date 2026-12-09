@@ -35,6 +35,7 @@ use ratatui::widgets::{
     Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -1860,6 +1861,7 @@ struct KittyPlot {
     series: Vec<(String, Vec<(f64, f64)>)>,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
+    is_grid: bool,
     selection_norm: Option<(f64, f64, f64, f64)>,
 }
 
@@ -2025,7 +2027,11 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
 
 fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
-    let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
+    let (px_w, px_h) = if kp.is_grid {
+        ((w * 6).clamp(120, 380), (h * 12).clamp(60, 200))
+    } else {
+        ((w * 6).clamp(160, 640), (h * 12).clamp(80, 360))
+    };
     let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
         let (ar, ag, ab) = match theme.accent {
@@ -2405,6 +2411,8 @@ struct App {
     raw_theme: Theme,
     theme: ThemeColors,
     runs: Vec<RunInfo>,
+    data_rev: u64,
+    series_cache: RefCell<BTreeMap<(u64, String, String, u64, bool, u64, usize), Vec<(String, Vec<(f64, f64)>)>>>,
     selected: BTreeSet<String>,
     known_runs: BTreeSet<String>,
     user_cleared_all: bool,
@@ -2569,6 +2577,8 @@ impl App {
             raw_theme,
             theme,
             runs: Vec::new(),
+            data_rev: 0,
+            series_cache: RefCell::new(BTreeMap::new()),
             selected: BTreeSet::new(),
             known_runs: BTreeSet::new(),
             user_cleared_all: false,
@@ -2675,6 +2685,11 @@ impl App {
             .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
+    }
+
+    fn bump_data_rev(&mut self) {
+        self.data_rev = self.data_rev.wrapping_add(1);
+        self.series_cache.borrow_mut().clear();
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -3130,6 +3145,7 @@ impl App {
             if let Ok(runs) = rx.try_recv() {
                 let had_runs = !self.runs.is_empty();
                 self.runs = runs;
+                self.bump_data_rev();
                 self.auto_select_new_runs();
                 if self.run_cursor >= self.runs.len() {
                     self.run_cursor = self.runs.len().saturating_sub(1);
@@ -3215,6 +3231,7 @@ impl App {
                             let _ = s.refresh();
                             self.runs = s.list_runs();
                         }
+                        self.bump_data_rev();
                         self.auto_select_new_runs();
                         for id in &ids {
                             if let Ok(r) = resolve_run(&self.runs, id) {
@@ -3360,8 +3377,10 @@ impl App {
             dirty = true;
         }
         let busy = self.is_busy();
-        let live_anim = matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_) | Mode::Media);
-        if busy || live_anim {
+        let empty_shimmer = self.mode == Mode::Workspace
+            && self.runs.is_empty()
+            && !self.help_open;
+        if busy || empty_shimmer {
             self.tick = self.tick.wrapping_add(1);
             dirty = true;
         }
@@ -3576,6 +3595,20 @@ impl App {
         }
         if runs.is_empty() { return Vec::new(); }
         let run_dirs: Vec<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
+        let mut sh = DefaultHasher::new();
+        run_dirs.hash(&mut sh);
+        let cache_key = (
+            self.data_rev,
+            pane.y_metric.clone(),
+            pane.x_axis.label().to_string(),
+            self.ema.to_bits(),
+            self.show_preempted,
+            sh.finish(),
+            max_points,
+        );
+        if let Some(cached) = self.series_cache.borrow().get(&cache_key) {
+            return cached.clone();
+        }
         let store_arc = self.source.store();
         let Ok(store) = store_arc.lock() else { return Vec::new() };
         let y_map = store.query_series(&run_dirs, &pane.y_metric, max_points, self.ema, self.show_preempted);
@@ -3616,6 +3649,7 @@ impl App {
                 out.push((r.id.clone(), pairs));
             }
         }
+        self.series_cache.borrow_mut().insert(cache_key, out.clone());
         out
     }
 
@@ -6204,6 +6238,7 @@ impl App {
 
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
+            && !is_basic_terminal()
             && !self.help_open
             && !matches!(
                 self.mode,
@@ -7258,7 +7293,9 @@ impl App {
             hdr_cols[1],
         );
 
-        let kitty_ok = !self.theme.no_color && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
+        let kitty_ok = !self.theme.no_color
+            && !is_basic_terminal()
+            && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
         if kitty_ok && parts[1].height >= 3 && parts[1].width >= 6 {
             let key = (run_dir.clone(), item.rel_path.clone(), item.step);
             if let Some(frames) = self.media_thumbs.get(&key) {
@@ -7644,7 +7681,14 @@ impl App {
                 None
             }
         });
-        self.kitty_plots.push(KittyPlot { rect: canvas_rect, series, bounds, bg_rgb, selection_norm });
+        self.kitty_plots.push(KittyPlot {
+            rect: canvas_rect,
+            series,
+            bounds,
+            bg_rgb,
+            is_grid: x_axis_label.is_none(),
+            selection_norm,
+        });
     }
 
     fn draw_fullscreen(&mut self, f: &mut Frame, area: Rect, idx: usize) {
@@ -8303,7 +8347,9 @@ impl App {
         } else {
             self.media.preview_png.clone()
         };
-        let kitty_ok = !self.theme.no_color && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
+        let kitty_ok = !self.theme.no_color
+            && !is_basic_terminal()
+            && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
         if kitty_ok {
             if let Some(png) = png_bytes {
                 self.kitty_media = Some((rparts[1], png));
@@ -9219,6 +9265,26 @@ impl App {
                 Span::styled(format!("  {pct:3}%  "), Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
                 Span::styled(stage, Style::default().fg(self.theme.muted)),
             ])
+        } else if let Some(dz) = self.drag_zoom {
+            let ((x0, x1), (y0, y1)) = drag_cells_to_bounds(
+                dz.hit.rect,
+                dz.hit.x_bounds,
+                dz.hit.y_bounds,
+                dz.start_x,
+                dz.start_y,
+                dz.cur_x,
+                dz.cur_y,
+            );
+            Line::from(Span::styled(
+                format!(
+                    " Drag zoom  X [{} .. {}]  Y [{} .. {}]  release to zoom",
+                    fmt_tick(x0),
+                    fmt_tick(x1),
+                    fmt_tick(y0),
+                    fmt_tick(y1)
+                ),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
         } else if self.delete_mode {
             Line::from(Span::styled(
                 " Delete mode  arrows select pane  Enter or click to delete  Esc cancel",
@@ -9502,8 +9568,9 @@ pub fn run_tui(
         }
         if needs_draw {
             terminal.draw(|f| app.draw(f))?;
-            let kitty_enabled = app.render_mode == RenderMode::Kitty
-                || (app.render_mode == RenderMode::Auto && app.kitty_supported);
+            let kitty_enabled = !is_basic_terminal()
+                && (app.render_mode == RenderMode::Kitty
+                    || (app.render_mode == RenderMode::Auto && app.kitty_supported));
             if kitty_enabled || last_kitty_count > 0 {
                 let suppress_fullscreen_kitty =
                     matches!(app.mode, Mode::Fullscreen(_)) && app.hits.ac_popup.is_some();
@@ -9522,7 +9589,7 @@ pub fn run_tui(
                 };
                 let drag_throttled = app.drag_zoom.is_some()
                     && last_drag_kitty_emit
-                        .map_or(false, |t| t.elapsed() < Duration::from_millis(75));
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(150));
                 if last_kitty_hash != Some(frame_hash) && !drag_throttled {
                     if app.drag_zoom.is_some() {
                         last_drag_kitty_emit = Some(Instant::now());
@@ -9788,6 +9855,7 @@ mod tests {
             series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: theme.surface_rgb,
+            is_grid: true,
             selection_norm: None,
         };
         let kp2 = KittyPlot {
@@ -9795,6 +9863,7 @@ mod tests {
             series: kp1.series.clone(),
             bounds: kp1.bounds,
             bg_rgb: kp1.bg_rgb,
+            is_grid: true,
             selection_norm: Some((0.1, 0.1, 0.5, 0.5)),
         };
         let h1 = compute_kitty_frame_hash(&[kp1], None, &[], &theme, (120, 36), None, false);
@@ -9804,6 +9873,7 @@ mod tests {
                 series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
                 bounds: (0.0, 1.0, 0.0, 1.0),
                 bg_rgb: theme.surface_rgb,
+                is_grid: true,
                 selection_norm: None,
             }],
             None,
@@ -9859,11 +9929,12 @@ mod tests {
             series: vec![],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: midnight.surface_focus_rgb,
+            is_grid: true,
             selection_norm: None,
         };
-        let (_, _, rgba) = render_rgba_plot(&kp, &midnight);
+        let (px_w, _, rgba) = render_rgba_plot(&kp, &midnight);
         // Top-right pixel (away from left/bottom axes and horizontal gridlines) matches card bg
-        let idx = (1 * 100 + 95) * 4;
+        let idx = (1 * px_w + px_w - 5) * 4;
         assert_eq!((rgba[idx], rgba[idx + 1], rgba[idx + 2]), midnight.surface_focus_rgb);
 
         let series = vec![("exp-01".to_string(), vec![(0.0, 2.5), (50.0, 1.1), (100.0, 0.4)])];

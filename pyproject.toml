@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tinytrack"
-version = "0.1.1"
+version = "0.1.2"
 requires-python = ">=3.9"
 description = "Minimalist, encrypted, cluster-native experiment tracker"
 readme = "README.md"
