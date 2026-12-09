@@ -52,7 +52,7 @@ const BITMAP_LOGO: [&str; 5] = [
 const COMMANDS: &[(&str, &str)] = &[
     ("/ls", "Show workspace / runs"),
     ("/table", "Expandable runs, config & metrics table"),
-    ("/filter", "Filter runs: /filter <all|none|tag:..|key=val|pat|+|-..>"),
+    ("/filter", "Filter runs: /filter <name:..|tag:..|key=val|all|reset>"),
     ("/show", "Inspect run: /show <run>"),
     ("/plot", "Zoom metric plot: /plot <metric>"),
     ("/newplot", "Add custom plot pane: /newplot <y> [x]"),
@@ -1080,12 +1080,16 @@ pub(crate) fn autocomplete_with_meta(
             for k in config_keys {
                 opts.push((format!("{sign}{k}="), "config key".into()));
             }
+            if p.is_empty() || "name:".starts_with(&p) {
+                opts.push((format!("{sign}name:"), "filter by run name".into()));
+            }
             for r in runs {
-                opts.push((format!("{sign}{r}"), "run".into()));
                 if p.starts_with("name:") {
                     opts.push((format!("{sign}name:{r}"), "run name".into()));
                 } else if p.starts_with("id:") {
                     opts.push((format!("{sign}id:{r}"), "run id".into()));
+                } else {
+                    opts.push((format!("{sign}{r}"), "run".into()));
                 }
             }
             opts.into_iter()
@@ -6092,7 +6096,7 @@ impl App {
                 &[
                     ("/ls", "/ls", "Return to Runs sidebar & Plot grid", "/ls"),
                     ("/table", "/table", "Expandable runs, config & metrics table (or → past plots)", "/table"),
-                    ("/filter", "/filter [expr|reset]", "Filter runs (tag/config/status/regex/+/-) or reset", "/filter lr=3e-4  /filter reset"),
+                    ("/filter", "/filter [expr|reset]", "Filter runs by name, tag, config, status, regex", "/filter name:llama  /filter reset"),
                     ("/show", "/show <run>", "Inspect run config, summary & metrics", "/show exp-01"),
                     ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
                     ("/plot", "/plot <metric>", "Open a metric fullscreen", "/plot train/loss"),
@@ -6789,6 +6793,18 @@ mod tests {
             false,
         );
         assert_eq!(run_sugs[0].text, "/filter llama-8b-v1");
+        let name_sugs = autocomplete_with_meta(
+            "/filter +name:ll",
+            &["llama-8b-v1".into(), "vit-large".into()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            CmdContext::WorkspaceSidebar,
+            false,
+        );
+        assert_eq!(name_sugs[0].text, "/filter +name:llama-8b-v1");
         let cfg_sugs = autocomplete_with_meta(
             "/filter lr",
             &[],
