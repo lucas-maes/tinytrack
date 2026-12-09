@@ -5366,14 +5366,14 @@ impl App {
                 return false;
             }
             KeyCode::Char('?') => { self.help_open = true; self.help_scroll = 0; return false; }
-            KeyCode::Char('q') => return true,
-            KeyCode::Char('r') => {
+            KeyCode::Char('q') if self.mode != Mode::Home => return true,
+            KeyCode::Char('r') if self.mode != Mode::Home => {
                 self.spinner_hold = 4;
                 self.source.trigger_sync();
                 self.trigger_refresh();
                 return false;
             }
-            KeyCode::Char('m') => { self.toggle_mouse_capture(None); return false; }
+            KeyCode::Char('m') if self.mode != Mode::Home => { self.toggle_mouse_capture(None); return false; }
             _ => {}
         }
 
@@ -5424,6 +5424,17 @@ impl App {
                             return self.run_home_action(act);
                         }
                     }
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.cmd_mode = true;
+                    self.cmd_buf.clear();
+                    self.cmd_buf.push(c);
+                    self.ac_idx = 0;
+                    self.ac_scroll = 0;
+                    self.sync_ac_theme_preview();
                 }
                 _ => {}
             },
