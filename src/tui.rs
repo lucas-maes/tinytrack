@@ -6237,7 +6237,7 @@ impl App {
             vchunks[3],
         );
 
-        let box_w = area.width.min(62);
+        let box_w = area.width.min(68);
         let box_x = area.x + area.width.saturating_sub(box_w) / 2;
         let card_rect = Rect { x: box_x, y: vchunks[5].y, width: box_w, height: card_h };
         let title = if self.config.recent_sources.is_empty() {
@@ -6259,7 +6259,7 @@ impl App {
         let list_items: Vec<ListItem> = items
             .iter()
             .enumerate()
-            .map(|(i, (cmd, desc, _))| {
+            .map(|(i, (cmd, desc, act))| {
                 let active = i == self.recent_cursor;
                 let ptr = if active { "▎ " } else { "  " };
                 let cmd_st = if active {
@@ -6267,11 +6267,27 @@ impl App {
                 } else {
                     Style::default().fg(self.theme.accent)
                 };
-                let item = ListItem::new(Line::from(vec![
-                    Span::styled(ptr, Style::default().fg(self.theme.accent)),
-                    Span::styled(format!("{:<26}", truncate(cmd, 26)), cmd_st),
-                    Span::styled(*desc, Style::default().fg(self.theme.muted)),
-                ]));
+                let mut spans = vec![Span::styled(ptr, Style::default().fg(self.theme.accent))];
+                if let HomeAction::OpenRecent(src) = act {
+                    let (tag, name) = match src.kind.as_deref() {
+                        Some("wandb") => ("[wandb]", src.dir.as_str()),
+                        Some("swanlab") => ("[swanlab]", src.dir.as_str()),
+                        Some("tensorboard") => ("[tb]", src.dir.as_str()),
+                        _ => match src.ssh.as_deref().map(str::trim) {
+                            Some(s) if !s.is_empty() => ("[ssh]", s),
+                            _ => ("[local]", src.dir.as_str()),
+                        },
+                    };
+                    spans.push(Span::styled(
+                        format!("{tag:<10}"),
+                        Style::default().fg(self.theme.muted).add_modifier(Modifier::DIM),
+                    ));
+                    spans.push(Span::styled(format!("{:<20}", truncate(name, 19)), cmd_st));
+                } else {
+                    spans.push(Span::styled(format!("{:<30}", truncate(cmd, 29)), cmd_st));
+                }
+                spans.push(Span::styled(*desc, Style::default().fg(self.theme.muted)));
+                let item = ListItem::new(Line::from(spans));
                 if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
             .collect();
