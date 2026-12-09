@@ -670,6 +670,348 @@ pub fn convert_wandb_dir(
     Ok(imported)
 }
 
+fn read_pb_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Option<()> {
+    match wire_type {
+        0 => {
+            read_pb_varint(buf, pos)?;
+            Some(())
+        }
+        1 => {
+            if *pos + 8 > buf.len() {
+                return None;
+            }
+            *pos += 8;
+            Some(())
+        }
+        2 => {
+            let len = read_pb_varint(buf, pos)? as usize;
+            if *pos + len > buf.len() {
+                return None;
+            }
+            *pos += len;
+            Some(())
+        }
+        5 => {
+            if *pos + 4 > buf.len() {
+                return None;
+            }
+            *pos += 4;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
+    let mut pos = 0;
+    let mut dtype: u64 = 0;
+    let mut content: Option<&[u8]> = None;
+    let mut float_val: Option<f64> = None;
+    let mut double_val: Option<f64> = None;
+
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 0) => dtype = read_pb_varint(buf, &mut pos)?,
+            (4, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                content = Some(&buf[pos..pos + len]);
+                pos += len;
+            }
+            (5, 5) => {
+                if pos + 4 > buf.len() {
+                    return None;
+                }
+                float_val = Some(f32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as f64);
+                pos += 4;
+            }
+            (5, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                if len >= 4 {
+                    float_val = Some(f32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as f64);
+                }
+                pos += len;
+            }
+            (6, 1) => {
+                if pos + 8 > buf.len() {
+                    return None;
+                }
+                double_val = Some(f64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?));
+                pos += 8;
+            }
+            (6, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                if len >= 8 {
+                    double_val = Some(f64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?));
+                }
+                pos += len;
+            }
+            _ => skip_pb_field(buf, &mut pos, wire)?,
+        }
+    }
+
+    if let Some(v) = float_val.or(double_val) {
+        return Some(v);
+    }
+    if let Some(bytes) = content {
+        return match (dtype, bytes.len()) {
+            (1, 4) | (0, 4) => Some(f32::from_le_bytes(bytes.try_into().ok()?) as f64),
+            (2, 8) => Some(f64::from_le_bytes(bytes.try_into().ok()?)),
+            (3, 4) => Some(i32::from_le_bytes(bytes.try_into().ok()?) as f64),
+            (9, 8) => Some(i64::from_le_bytes(bytes.try_into().ok()?) as f64),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn decode_summary_value(buf: &[u8]) -> Option<(String, f64)> {
+    let mut pos = 0;
+    let mut tag_name = String::new();
+    let mut val: Option<f64> = None;
+
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                tag_name = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
+                pos += len;
+            }
+            (2, 5) => {
+                if pos + 4 > buf.len() {
+                    return None;
+                }
+                val = Some(f32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as f64);
+                pos += 4;
+            }
+            (8, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                if val.is_none() {
+                    val = decode_tensor_scalar(&buf[pos..pos + len]);
+                }
+                pos += len;
+            }
+            _ => skip_pb_field(buf, &mut pos, wire)?,
+        }
+    }
+
+    if tag_name.is_empty() {
+        return None;
+    }
+    val.filter(|v| v.is_finite()).map(|v| (tag_name, v))
+}
+
+fn decode_tfevent_record(buf: &[u8], steps: &mut BTreeMap<u64, Vec<(String, f64)>>) {
+    let mut pos = 0;
+    let mut step: u64 = 0;
+    let mut summaries: Vec<&[u8]> = Vec::new();
+
+    while pos < buf.len() {
+        let Some(tag) = read_pb_varint(buf, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 1) => {
+                if pos + 8 > buf.len() {
+                    break;
+                }
+                pos += 8; // wall_time f64
+            }
+            (2, 0) => {
+                let Some(s) = read_pb_varint(buf, &mut pos) else {
+                    break;
+                };
+                step = (s as i64).max(0) as u64;
+            }
+            (5, 2) => {
+                let Some(len) = read_pb_varint(buf, &mut pos) else {
+                    break;
+                };
+                let len = len as usize;
+                if pos + len > buf.len() {
+                    break;
+                }
+                summaries.push(&buf[pos..pos + len]);
+                pos += len;
+            }
+            _ => {
+                if skip_pb_field(buf, &mut pos, wire).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    for sum_buf in summaries {
+        let mut spos = 0;
+        while spos < sum_buf.len() {
+            let Some(tag) = read_pb_varint(sum_buf, &mut spos) else {
+                break;
+            };
+            let field = tag >> 3;
+            let wire = (tag & 7) as u8;
+            if field == 1 && wire == 2 {
+                let Some(len) = read_pb_varint(sum_buf, &mut spos) else {
+                    break;
+                };
+                let len = len as usize;
+                if spos + len > sum_buf.len() {
+                    break;
+                }
+                if let Some((metric, v)) = decode_summary_value(&sum_buf[spos..spos + len]) {
+                    steps.entry(step).or_default().push((metric, v));
+                }
+                spos += len;
+            } else if skip_pb_field(sum_buf, &mut spos, wire).is_none() {
+                break;
+            }
+        }
+    }
+}
+
+fn parse_tfevents_file(path: &Path, steps: &mut BTreeMap<u64, Vec<(String, f64)>>) -> io::Result<()> {
+    let raw = fs::read(path)?;
+    let mut pos = 0usize;
+    while pos + 12 <= raw.len() {
+        let len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 12; // length (8) + masked_crc32c (4)
+        if pos.saturating_add(len).saturating_add(4) > raw.len() {
+            break; // truncated trailing TFRecord
+        }
+        decode_tfevent_record(&raw[pos..pos + len], steps);
+        pos += len + 4; // payload + trailing crc
+    }
+    Ok(())
+}
+
+fn collect_tfevents_dirs(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<PathBuf>>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_tfevents_dirs(&path, out);
+        } else if path.is_file() {
+            let is_tf = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.contains("tfevents"))
+                .unwrap_or(false);
+            if is_tf {
+                out.entry(dir.to_path_buf()).or_default().push(path);
+            }
+        }
+    }
+}
+
+/// Convert a TensorBoard `.tfevents` file or recursive logdir tree into `out_dir`.
+pub fn convert_tensorboard_dir(
+    src: &Path,
+    out_dir: &Path,
+    key: Option<MasterKey>,
+) -> io::Result<Vec<String>> {
+    if src.is_file() {
+        let mut steps = BTreeMap::new();
+        parse_tfevents_file(src, &mut steps)?;
+        let run_id = src
+            .parent()
+            .and_then(|p| p.file_name())
+            .or_else(|| src.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("tb-run")
+            .to_string();
+        let dir_name = write_imported_run(
+            out_dir,
+            "tensorboard".to_string(),
+            run_id,
+            Value::Object(Map::new()),
+            Vec::new(),
+            Value::Object(Map::new()),
+            LifecycleState::Finished,
+            steps,
+            key,
+        )?;
+        return Ok(vec![dir_name]);
+    }
+
+    let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    collect_tfevents_dirs(src, &mut groups);
+    if groups.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no TensorBoard .tfevents files found in {}", src.display()),
+        ));
+    }
+
+    let mut imported = Vec::with_capacity(groups.len());
+    for (leaf, mut files) in groups {
+        files.sort();
+        let mut steps = BTreeMap::new();
+        for f in &files {
+            let _ = parse_tfevents_file(f, &mut steps);
+        }
+        let run_id = leaf
+            .strip_prefix(src)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| rel.to_string_lossy().replace(['/', '\\'], "_"))
+            .or_else(|| src.file_name().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_else(|| "tb-run".to_string());
+
+        let dir_name = write_imported_run(
+            out_dir,
+            "tensorboard".to_string(),
+            run_id,
+            Value::Object(Map::new()),
+            Vec::new(),
+            Value::Object(Map::new()),
+            LifecycleState::Finished,
+            steps,
+            key.clone(),
+        )?;
+        imported.push(dir_name);
+    }
+    Ok(imported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +1105,88 @@ machine api.wandb.ai
         assert_eq!(runs[0].id, "run-20260101-abc123");
         assert_eq!(runs[0].config["bs"], serde_json::json!(64));
         assert_eq!(runs[0].summary["best_loss"], serde_json::json!(0.42));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn convert_synthetic_tfevents_file() {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn tfrecord(payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        // Event 1: step 5, TF1 simple_value train/loss = 1.25
+        let mut val1 = Vec::new();
+        pb_bytes(1, b"train/loss", &mut val1);
+        pb_varint((2 << 3) | 5, &mut val1);
+        val1.extend_from_slice(&1.25_f32.to_le_bytes());
+        let mut sum1 = Vec::new();
+        pb_bytes(1, &val1, &mut sum1);
+        let mut ev1 = Vec::new();
+        pb_varint(2 << 3, &mut ev1);
+        pb_varint(5, &mut ev1);
+        pb_bytes(5, &sum1, &mut ev1);
+
+        // Event 2: step 10, TF2 TensorProto tensor_content val/acc = 0.875
+        let mut tensor = Vec::new();
+        pb_varint(1 << 3, &mut tensor);
+        pb_varint(1, &mut tensor); // DT_FLOAT
+        pb_bytes(4, &0.875_f32.to_le_bytes(), &mut tensor);
+        let mut val2 = Vec::new();
+        pb_bytes(1, b"val/acc", &mut val2);
+        pb_bytes(8, &tensor, &mut val2);
+        let mut sum2 = Vec::new();
+        pb_bytes(1, &val2, &mut sum2);
+        let mut ev2 = Vec::new();
+        pb_varint(2 << 3, &mut ev2);
+        pb_varint(10, &mut ev2);
+        pb_bytes(5, &sum2, &mut ev2);
+
+        let mut tf_bytes = Vec::new();
+        tfrecord(&ev1, &mut tf_bytes);
+        tfrecord(&ev2, &mut tf_bytes);
+
+        let base = env::temp_dir().join(format!("tinytrack-tb-conv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let run_dir = base.join("tb_logs/exp1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("events.out.tfevents.12345.host"), &tf_bytes).unwrap();
+
+        let out = base.join("out");
+        let imported = convert_tensorboard_dir(&base.join("tb_logs"), &out, None).unwrap();
+        assert_eq!(imported.len(), 1);
+
+        let mut store = crate::reader::Store::new(out.clone(), None);
+        store.refresh().unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "exp1");
+        let s_loss = store.query_series(&[runs[0].run_dir.clone()], "train/loss", 0, 0.0, false);
+        assert_eq!(s_loss[&runs[0].run_dir][0].step, 5);
+        assert!((s_loss[&runs[0].run_dir][0].value - 1.25).abs() < 1e-6);
+        let s_acc = store.query_series(&[runs[0].run_dir.clone()], "val/acc", 0, 0.0, false);
+        assert_eq!(s_acc[&runs[0].run_dir][0].step, 10);
+        assert!((s_acc[&runs[0].run_dir][0].value - 0.875).abs() < 1e-6);
         let _ = fs::remove_dir_all(&base);
     }
 }

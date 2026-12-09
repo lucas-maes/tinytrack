@@ -18,7 +18,7 @@ except ImportError as _err:
         "`pip install .` or `maturin develop --release`"
     ) from _err
 
-__all__ = ["Run", "Store", "TinyTrackCallback", "VerlLogger", "init", "open"]
+__all__ = ["Run", "Store", "SummaryWriter", "TinyTrackCallback", "VerlLogger", "init", "open", "wandb"]
 
 _ACTIVE_RUNS: set["Run"] = set()
 
@@ -315,7 +315,7 @@ def open(dir: Optional[str] = None, key_file: Optional[str] = None) -> Store:
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("TinyTrackCallback", "VerlLogger"):
+    if name in ("SummaryWriter", "TinyTrackCallback", "VerlLogger", "wandb"):
         from tinytrack import integrations
 
         return getattr(integrations, name)

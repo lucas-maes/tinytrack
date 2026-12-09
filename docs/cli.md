@@ -30,6 +30,7 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 - `←` / `→` or `h` / `l` — Move smoothly between `Home` ↔ `Runs Sidebar` ↔ `Plot Grid` ↔ `Runs & Config Table` (`→` past the rightmost plot opens the full table; `←` from Runs returns to Home Recent Projects)
 - `Space` / `Enter` — Toggle a run's selection for multi-run comparison / plots (`a` selects all, `c` clears all, or click `[a] all` `[c] none`)
 - `Enter` (on a plot card) — Zoom the focused plot card to fullscreen (with clickable action pills `[e] EMA` `[x] X-axis` `[y] Y-axis` `[n] Rename` `[t] TSV` `[g] PNG` `[c] Copy` `[Esc] Back`)
+- `z` / `Z` — Fold/unfold the focused plot's metric subsection (`Z` folds/unfolds all sections; section headers like `− train (4)` are also clickable)
 - `m` — Toggle mouse capture off/on so you can drag-select and copy any text natively (or hold `Shift`/`Option` while dragging)
 - `p` / `d` — Jump to Plot or toggle Diff-only columns in Config Table / Diff view
 - `Esc` — Return to previous view or cancel command prompt
@@ -54,7 +55,11 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 | `/mouse [on\|off]` | Toggle terminal mouse capture for native drag-select & copy (hotkey: `m`, or `Shift`+drag) |
 | `/rename <title>` | Visually rename the focused plot pane (hotkey: `n`) |
 | `/preempted` | Toggle discarded preemption tails |
-| `/ssh <spec>` | Switch to live remote SSH sync (interactive `ControlMaster` with `ControlPersist=12h` supports password & Duo 2FA push clusters such as Mila; keys stay local) |
+| `/ssh <spec>` | Switch to live remote SSH sync (interactive `ControlMaster` with `ControlPersist=12h` supports password & Duo 2FA push clusters such as Mila; `/ssh host` defaults to remote `.`; keys stay local) |
+| `/rate <secs\|off>` | Adjust live sync/refresh interval (alias `/sync`; e.g. `10`, `30s`, `2m`, or `off` for manual-only) |
+| `/fold [section\|all]` | Fold a metric subsection (or `all`) in the Plot Grid (hotkey: `z` / `Z`) |
+| `/unfold [section\|all]` | Unfold a metric subsection (or `all`) in the Plot Grid |
+| `/tensorboard <logdir\|file>` | Convert TensorBoard `.tfevents` file or logdir tree into the active directory (alias `/tb`) |
 | `/wandb <entity/project[/run] \| url>` | Pull W&B runs into the active directory and refresh live |
 | `/swanlab <user/project[/exp] \| url>` | Pull SwanLab runs into the active directory and refresh live |
 | `/theme [name]` | List or switch themes live with real-time preview (`Tab`/`→` autocompletes) |
@@ -81,7 +86,8 @@ All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 - **`tt export <run> <metric> [--format tsv|jsonl] [--show-preempted]`** — Stream stitched metric series to stdout.
 - **`tt query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]`** — Agent-friendly JSON query outputting `{ "metric": ..., "runs": { "<id>": [{ "step", "wall_ms", "value" }] } }` to stdout.
 - **`tt export-plot <metric> --out <path.svg|path.png> [--runs r1,r2] [--ema 0.0] [--title "..."] [--theme midnight] [--show-preempted] [--dir PATH]`** — Render a standalone themed SVG or PNG plot to disk (auto-creates parent dirs) and print JSON `{ "path": ..., "runs": ... }`.
-- **`tt pull` / `tt convert` / `tt import` `<wandb|swanlab> <spec|url|local_wandb_dir> [--dir PATH]`** — Pull and convert remote W&B/SwanLab runs (or a local W&B run directory) into local `tinytrack` storage. Shorthand aliases `tt wandb <spec>` and `tt swanlab <spec>` also work directly.
+- **`tt pull` / `tt convert` / `tt import` `<wandb|tensorboard|swanlab> <spec|url|path> [--dir PATH]`** — Pull and convert remote W&B/SwanLab runs, local W&B run directories, or TensorBoard `.tfevents` files/logdirs into local `tinytrack` storage. Shorthand aliases `tt wandb <spec>`, `tt tensorboard <path>` (`tt tb <path>`), and `tt swanlab <spec>` also work directly.
+- **`tt rate <secs|off>`** — Persist auto-sync interval (`10`, `30s`, `2m`, `1h`, or `off` for manual-only).
 - **`tt ssh <spec>` / `tt dir <path>`** — Launch the interactive TUI directly on a remote SSH cluster or local runs directory.
 - **`tt theme [name]` / `tt config` / `tt set <key> <val>`** — Inspect or persist themes and user options from the shell.
 - **`tt update [--main]`** — Fetch and install the latest stable GitHub release (or `--main` for bleeding-edge `main`).

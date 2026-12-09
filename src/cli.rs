@@ -1345,11 +1345,23 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
     }
 
     let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
+    if matches!(provider, "tensorboard" | "tb") {
+        let src_s = spec.ok_or("usage: tinytrack tensorboard <logdir_or_tfevents_file> [--dir PATH]")?;
+        let p = expand_tilde(&src_s);
+        let imported = crate::import::convert_tensorboard_dir(&p, &dir, key).map_err(|e| e.to_string())?;
+        println!(
+            "Converted {} TensorBoard run(s) from {} into {}",
+            imported.len(),
+            p.display(),
+            dir.display()
+        );
+        return Ok(());
+    }
     if provider == "wandb" {
         if let Some(ref s) = spec {
-            let p = std::path::Path::new(s);
+            let p = expand_tilde(s);
             if p.is_dir() {
-                let imported = crate::import::convert_wandb_dir(p, &dir, key).map_err(|e| e.to_string())?;
+                let imported = crate::import::convert_wandb_dir(&p, &dir, key).map_err(|e| e.to_string())?;
                 println!(
                     "Converted {} local wandb run(s) from {} into {}",
                     imported.len(),
@@ -1723,8 +1735,8 @@ fn usage() {
            export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]\n\
            query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]\n\
            export-plot <metric> --out <path.svg|png> [--runs r1,r2] [--ema 0.0] [--title ...] [--theme ...]\n\
-           pull|convert|import <wandb|swanlab> <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
-           wandb|swanlab <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
+           pull|convert|import <wandb|swanlab|tensorboard> <spec|url|local_path> [--dir PATH]\n\
+           wandb|swanlab|tensorboard|tb <spec|url|local_path> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
            theme [name] | config | set <key> <value> | rate <secs|off>\n\
@@ -1755,6 +1767,7 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("pull" | "convert" | "import") => cmd_pull(&args[2..]),
         Some("wandb") => cmd_provider_shortcut("wandb", &args[2..]),
         Some("swanlab") => cmd_provider_shortcut("swanlab", &args[2..]),
+        Some("tensorboard" | "tb") => cmd_provider_shortcut("tensorboard", &args[2..]),
         Some("ssh") => cmd_ssh_shortcut(&args[2..]),
         Some("dir") => cmd_dir_shortcut(&args[2..]),
         Some("theme") => cmd_theme(&args[2..]),

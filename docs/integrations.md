@@ -6,6 +6,41 @@ Nested dictionaries passed to `run.log()` are flattened automatically (`{"actor"
 
 ---
 
+## 1-Line Drop-In Shims (W&B & TensorBoard)
+
+Migrate existing training scripts with a single import change — zero cloud account, zero SQLite locks, encrypted at rest:
+
+### Weights & Biases Drop-In
+
+```python
+from tinytrack import wandb  # replace `import wandb`
+
+wandb.init(project="gpt-tiny", name="exp-42", config={"lr": 3e-4, "bs": 64}, tags=["baseline"])
+for step, batch in enumerate(loader):
+    loss = train_step(batch)
+    wandb.log({"train/loss": loss, "val/loss": val_loss})  # auto-increments step if omitted
+wandb.summary["best_val_loss"] = best_val
+wandb.finish()
+```
+
+Supports `wandb.init(...)`, `wandb.log(data, step=None)`, `wandb.finish()`, `wandb.config`, `wandb.summary`, and `wandb.Image(data)`.
+
+### TensorBoard `SummaryWriter` Drop-In
+
+```python
+from tinytrack import SummaryWriter  # replace `from torch.utils.tensorboard import SummaryWriter`
+
+with SummaryWriter(log_dir="./runs") as writer:
+    writer.add_hparams({"lr": 3e-4, "bs": 64}, {"hparam/val_loss": 1.80})
+    writer.add_scalar("train/loss", 2.41, global_step=1)
+    writer.add_scalars("eval/loss", {"a": 1.92, "b": 1.85}, global_step=100)
+    writer.add_text("samples/out", "hello world", global_step=100)
+```
+
+Supports `add_scalar`, `add_scalars`, `add_hparams`, `add_text`, `flush`, `close`, and context manager exit.
+
+---
+
 ## TRL / HuggingFace `Trainer`
 
 Use `TinyTrackCallback` with `Trainer`, `SFTTrainer`, `DPOTrainer`, `GRPOTrainer`, or `PPOTrainer`:
@@ -101,11 +136,15 @@ See [Distributed Training](distributed.md) for `torchrun`, SLURM, and OpenMPI en
 
 ---
 
-## Importing Existing W&B & SwanLab Runs
+## Importing Existing W&B, TensorBoard & SwanLab Runs
 
-Pull runs directly from **Weights & Biases** or **SwanLab** into local (optionally encrypted) `tinytrack` storage so you can inspect, diff, and plot them alongside local runs in both the Web UI and Terminal TUI:
+Pull or convert existing runs from **Weights & Biases**, **TensorBoard (`.tfevents`)**, or **SwanLab** into local (optionally encrypted) `tinytrack` storage so you can inspect, filter, diff, and plot them natively in `tt`:
 
 ```bash
+# TensorBoard .tfevents (single file or recursive logdir tree — pure Rust, zero TensorFlow dep)
+tt tensorboard ./tb_logs                      # or `tt tb ./tb_logs`
+tt convert tensorboard ./tb_logs/events.out.tfevents.1700000000.host --dir ./runs
+
 # Weights & Biases (`tt convert`, `tt import`, and `tt pull` are aliases)
 tt convert wandb my-entity/my-project
 tt convert wandb my-entity/my-project/abc123
@@ -118,9 +157,10 @@ tt convert swanlab my-user/my-project/exp-01
 tt convert swanlab https://swanlab.cn/@my-user/my-project/runs/exp-01
 ```
 
-Or pull directly inside the interactive `tt` terminal harness without leaving your session:
+Or convert directly inside the interactive `tt` terminal harness without leaving your session:
 
 ```text
+❯ /tensorboard ./tb_logs
 ❯ /wandb my-entity/my-project/abc123
 ❯ /swanlab my-user/my-project/exp-01
 ```

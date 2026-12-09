@@ -3,7 +3,7 @@ use crate::cli::{
     PALETTE,
 };
 use crate::crypto::MasterKey;
-use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
+use crate::import::{convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
 use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/dir", "Switch local dir: /dir <path>"),
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
     ("/swanlab", "Pull SwanLab runs: /swanlab <spec|url>"),
+    ("/tensorboard", "Import TensorBoard .tfevents: /tensorboard <path>"),
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
     ("/refresh", "Refresh runs / SSH sync now"),
@@ -485,6 +486,7 @@ pub(crate) enum SlashCmd {
     Dir(String),
     Wandb(String),
     Swanlab(String),
+    Tensorboard(String),
     ExportPlot { fmt: String, path: Option<String> },
     ExportRun { run: String, metric: String, fmt: String },
     Copy,
@@ -591,6 +593,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "swanlab" => {
             if rest.is_empty() { Err("usage: /swanlab <entity/project[/run] | url>".into()) } else { Ok(SlashCmd::Swanlab(rest.into())) }
         }
+        "tensorboard" | "tb" => {
+            if rest.is_empty() {
+                Err("usage: /tensorboard <logdir|events.out.tfevents...>".into())
+            } else {
+                Ok(SlashCmd::Tensorboard(rest.into()))
+            }
+        }
         "export" => {
             let mut it = rest.splitn(2, char::is_whitespace);
             let first = it.next().unwrap_or("").trim();
@@ -655,6 +664,7 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/dir"
             | "/wandb"
             | "/swanlab"
+            | "/tensorboard"
             | "/export"
             | "/rate"
     )
@@ -922,7 +932,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
                 v.push("/ls");
             }
             v.extend([
-                "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
+                "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/config", "/set",
                 "/rate", "/error", "/mouse", "/update", "/help", "/quit",
             ]);
             v
@@ -930,8 +940,8 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
-            "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set", "/mouse",
-            "/update", "/help", "/quit",
+            "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/config", "/set",
+            "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
@@ -939,7 +949,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/mouse", "/help", "/quit", "/ls", "/plot",
             "/newplot", "/diff", "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab",
-            "/update",
+            "/tensorboard", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1869,6 +1879,8 @@ pub(crate) enum ActionBtn {
     ShowError,
     TableDiff,
     TablePlots,
+    TableInspect,
+    TableToggle,
 }
 
 #[derive(Default, Clone)]
@@ -2186,7 +2198,10 @@ impl App {
         thread::spawn(move || {
             let mut focus_single = false;
             let outcome: Result<Vec<String>, String> =
-                if provider == "wandb" && Path::new(&spec).exists() {
+                if provider == "tensorboard" {
+                    let src_path = expand_tilde_path(&spec);
+                    convert_tensorboard_dir(&src_path, &out_dir, key).map_err(|e| e.to_string())
+                } else if provider == "wandb" && Path::new(&spec).exists() {
                     convert_wandb_dir(Path::new(&spec), &out_dir, key).map_err(|e| e.to_string())
                 } else {
                     match parse_remote_spec(&spec) {
@@ -2353,6 +2368,13 @@ impl App {
             if t.elapsed() >= Duration::from_millis(90) {
                 let next_mode = target.clone();
                 self.pending_back = None;
+                if matches!(self.mode, Mode::ConfigTable { .. })
+                    && next_mode == Mode::Workspace
+                    && self.selected.is_empty()
+                    && self.focused_run.is_none()
+                {
+                    self.focus = Focus::Sidebar;
+                }
                 self.mode = next_mode;
             }
             dirty = true;
@@ -3006,7 +3028,32 @@ impl App {
             }
             ActionBtn::TablePlots => {
                 self.mode = Mode::Workspace;
-                self.focus = Focus::Grid;
+                self.focus = if self.selected.is_empty() && self.focused_run.is_none() {
+                    Focus::Sidebar
+                } else {
+                    Focus::Grid
+                };
+            }
+            ActionBtn::TableInspect => {
+                if let Mode::ConfigTable { row, .. } = self.mode {
+                    if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
+                        self.run_cursor = row;
+                        self.mode = Mode::RunDetail { run_dir: rd, scroll: 0, from_table: true };
+                    }
+                }
+            }
+            ActionBtn::TableToggle => {
+                if let Mode::ConfigTable { row, .. } = self.mode {
+                    if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
+                        self.focused_run = None;
+                        if !self.selected.remove(&rd) {
+                            self.selected.insert(rd);
+                            self.user_cleared_all = false;
+                        } else if self.selected.is_empty() {
+                            self.user_cleared_all = true;
+                        }
+                    }
+                }
             }
         }
         // Record flash timestamp AFTER synchronous actions (e.g. Copy/PNG export) finish
@@ -3342,6 +3389,7 @@ impl App {
             }
             Ok(SlashCmd::Wandb(spec)) => self.start_pull("wandb", spec),
             Ok(SlashCmd::Swanlab(spec)) => self.start_pull("swanlab", spec),
+            Ok(SlashCmd::Tensorboard(spec)) => self.start_pull("tensorboard", spec),
             Ok(SlashCmd::ExportPlot { fmt, path }) => self.export_focused_plot(&fmt, path.as_deref()),
             Ok(SlashCmd::Copy) => self.copy_plot_to_clipboard(),
             Ok(SlashCmd::ExportRun { run, metric, fmt }) => match resolve_run(&self.runs, &run) {
@@ -4115,23 +4163,8 @@ impl App {
                 KeyCode::Right | KeyCode::Char('l') => {
                     self.mode = Mode::ConfigTable { row, col_scroll: col_scroll + 1, diff_only };
                 }
-                KeyCode::Char(' ') => {
-                    if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
-                        self.focused_run = None;
-                        if !self.selected.remove(&rd) {
-                            self.selected.insert(rd);
-                            self.user_cleared_all = false;
-                        } else if self.selected.is_empty() {
-                            self.user_cleared_all = true;
-                        }
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
-                        self.run_cursor = row;
-                        self.mode = Mode::RunDetail { run_dir: rd, scroll: 0, from_table: true };
-                    }
-                }
+                KeyCode::Char(' ') => self.trigger_action(ActionBtn::TableToggle),
+                KeyCode::Enter => self.trigger_action(ActionBtn::TableInspect),
                 KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
                 KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
                 KeyCode::Char('d') => self.trigger_action(ActionBtn::TableDiff),
@@ -5423,11 +5456,12 @@ impl App {
         }
 
         let btns: Vec<(ActionBtn, String, bool)> = vec![
+            (ActionBtn::TableInspect, " [Enter] Inspect ".into(), false),
+            (ActionBtn::TableToggle, " [Space] Toggle ".into(), false),
             (ActionBtn::TableDiff, " [d] Diff only ".into(), diff_only),
             (ActionBtn::SelectAll, " [a] all ".into(), false),
             (ActionBtn::SelectNone, " [c] none ".into(), false),
-            (ActionBtn::TablePlots, " [←] Plots ".into(), false),
-            (ActionBtn::Back, " [Esc] Back ".into(), false),
+            (ActionBtn::TablePlots, " [←] Back ".into(), false),
         ];
         let total_btn_w: u16 = btns
             .iter()
@@ -5537,6 +5571,14 @@ impl App {
                     format!("{:<w$}", truncate(val, col_w - 1), w = col_w),
                     if raw.is_some() { fg_st } else { Style::default().fg(self.theme.muted).bg(row_bg) },
                 ));
+            }
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                let rem = (tparts[1].width as usize).saturating_sub(used + 2);
+                if rem > 0 {
+                    spans.push(Span::styled(" ".repeat(rem), Style::default().bg(row_bg)));
+                }
+                spans.push(Span::styled("⤢ ", Style::default().fg(self.theme.muted).bg(row_bg)));
             }
             lines.push(Line::from(spans));
         }
@@ -6026,6 +6068,7 @@ impl App {
                     ("/ssh", "/ssh <spec>", "Live-sync remote cluster (password & 2FA push)", "/ssh mila:/scratch/runs"),
                     ("/wandb", "/wandb <spec|url|dir>", "Import & convert W&B runs", "/wandb team/proj/abc123"),
                     ("/swanlab", "/swanlab <spec|url>", "Import & convert SwanLab runs", "/swanlab user/proj"),
+                    ("/tensorboard", "/tensorboard <path>", "Import TensorBoard .tfevents (alias /tb)", "/tensorboard ./tb_logs"),
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
@@ -7074,5 +7117,7 @@ mod tests {
 
         assert_eq!(parse_slash_command("/fold sys").unwrap(), SlashCmd::Fold(Some("sys".into())));
         assert_eq!(parse_slash_command("/unfold all").unwrap(), SlashCmd::Unfold(Some("all".into())));
+        assert_eq!(parse_slash_command("/tensorboard ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
+        assert_eq!(parse_slash_command("/tb ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
     }
 }
