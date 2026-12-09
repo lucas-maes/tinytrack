@@ -1730,6 +1730,8 @@ pub(crate) struct Hitboxes {
     pub(crate) theme_list: Option<Rect>,
     pub(crate) runs_list: Option<Rect>,
     pub(crate) runs_offset: usize,
+    pub(crate) table_rows: Option<Rect>,
+    pub(crate) table_offset: usize,
     pub(crate) search_bar: Option<Rect>,
     pub(crate) search_clear: Option<Rect>,
     pub(crate) plot_grid: Option<Rect>,
@@ -1779,6 +1781,7 @@ enum Mode {
     Workspace,
     Fullscreen(usize),
     ConfigTable { row: usize, col_scroll: usize, diff_only: bool },
+    RunDetail { run_dir: String, scroll: usize, from_table: bool },
     Diff { scroll: usize },
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
@@ -1855,7 +1858,7 @@ struct App {
     help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
     flash_btn: Option<(ActionBtn, Instant)>,
-    pending_back: Option<Instant>,
+    pending_back: Option<(Instant, Mode)>,
     logo_anim_start: Option<Instant>,
     delete_mode: bool,
     tick: usize,
@@ -2196,10 +2199,11 @@ impl App {
             }
             dirty = true;
         }
-        if let Some(t) = self.pending_back {
+        if let Some((t, ref target)) = self.pending_back {
             if t.elapsed() >= Duration::from_millis(90) {
+                let next_mode = target.clone();
                 self.pending_back = None;
-                self.mode = Mode::Workspace;
+                self.mode = next_mode;
             }
             dirty = true;
         }
@@ -2788,13 +2792,20 @@ impl App {
             ActionBtn::Tsv => self.export_focused_plot("tsv", None),
             ActionBtn::PngSvg => self.export_focused_plot("png", None),
             ActionBtn::Copy => self.copy_plot_to_clipboard(),
-            ActionBtn::Back => {
-                if matches!(self.mode, Mode::Fullscreen(_) | Mode::ConfigTable { .. }) {
-                    self.pending_back = Some(Instant::now());
-                } else {
-                    self.mode = Mode::Workspace;
+            ActionBtn::Back => match self.mode {
+                Mode::Fullscreen(_) | Mode::ConfigTable { .. } => {
+                    self.pending_back = Some((Instant::now(), Mode::Workspace));
                 }
-            }
+                Mode::RunDetail { from_table, .. } => {
+                    let target = if from_table {
+                        Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false }
+                    } else {
+                        Mode::Workspace
+                    };
+                    self.pending_back = Some((Instant::now(), target));
+                }
+                _ => self.mode = Mode::Workspace,
+            },
             ActionBtn::SelectAll => {
                 self.active_filter = None;
                 self.focused_run = None;
@@ -3276,6 +3287,32 @@ impl App {
                         return;
                     }
                 }
+                if let Some(tr) = self.hits.table_rows {
+                    if rect_contains(tr, x, y) {
+                        let row_idx = self.hits.table_offset + (y - tr.y) as usize;
+                        if let Some(rd) = self.run_at_display_row(row_idx).map(|r| r.run_dir.clone()) {
+                            self.run_cursor = row_idx;
+                            if x < tr.x + 6 {
+                                // Click on [■]/[ ] checkbox toggles selection
+                                self.focused_run = None;
+                                if !self.selected.remove(&rd) {
+                                    self.selected.insert(rd);
+                                    self.user_cleared_all = false;
+                                } else if self.selected.is_empty() {
+                                    self.user_cleared_all = true;
+                                }
+                            } else {
+                                // Click on run name/row zooms into full Run Config & Stats view
+                                self.mode = Mode::RunDetail {
+                                    run_dir: rd,
+                                    scroll: 0,
+                                    from_table: true,
+                                };
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Some(rl) = self.hits.runs_list {
                     if rect_contains(rl, x, y) {
                         self.focus = Focus::Sidebar;
@@ -3319,6 +3356,8 @@ impl App {
                     self.mode = Mode::ThemePicker { themes, idx: next, prev };
                 } else if self.mode == Mode::Home {
                     self.recent_cursor = self.recent_cursor.saturating_sub(1);
+                } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
                     self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) };
                 } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y))
@@ -3353,6 +3392,8 @@ impl App {
                     if len > 0 {
                         self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
                     }
+                } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
                     self.mode = Mode::Diff { scroll: scroll + 1 };
                 } else if self.hits.runs_list.map_or(false, |r| rect_contains(r, x, y))
@@ -3674,8 +3715,16 @@ impl App {
                         }
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        let (nf, ni) = grid_move(Focus::Sidebar, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
-                        self.focus = nf; self.plot_idx = ni;
+                        if self.selected.is_empty() && self.focused_run.is_none() {
+                            self.mode = Mode::ConfigTable {
+                                row: self.run_cursor,
+                                col_scroll: 0,
+                                diff_only: false,
+                            };
+                        } else {
+                            let (nf, ni) = grid_move(Focus::Sidebar, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
+                            self.focus = nf; self.plot_idx = ni;
+                        }
                     }
                     KeyCode::Char(' ') | KeyCode::Enter => {
                         if let Some(rd) = self.run_at_display_row(self.run_cursor).map(|r| r.run_dir.clone()) {
@@ -3848,7 +3897,7 @@ impl App {
                 KeyCode::Right | KeyCode::Char('l') => {
                     self.mode = Mode::ConfigTable { row, col_scroll: col_scroll + 1, diff_only };
                 }
-                KeyCode::Char(' ') | KeyCode::Enter => {
+                KeyCode::Char(' ') => {
                     if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
                         self.focused_run = None;
                         if !self.selected.remove(&rd) {
@@ -3859,9 +3908,34 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Enter => {
+                    if let Some(rd) = self.run_at_display_row(row).map(|r| r.run_dir.clone()) {
+                        self.run_cursor = row;
+                        self.mode = Mode::RunDetail { run_dir: rd, scroll: 0, from_table: true };
+                    }
+                }
                 KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
                 KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
                 KeyCode::Char('d') => self.trigger_action(ActionBtn::TableDiff),
+                _ => {}
+            },
+            Mode::RunDetail { run_dir, scroll, from_table } => match key.code {
+                KeyCode::Esc | KeyCode::Backspace => self.trigger_action(ActionBtn::Back),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(1), from_table };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(1), from_table };
+                }
+                KeyCode::PageUp => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(10), from_table };
+                }
+                KeyCode::PageDown => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(10), from_table };
+                }
+                KeyCode::Home => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: 0, from_table };
+                }
                 _ => {}
             },
             Mode::Diff { scroll } => match key.code {
@@ -3930,7 +4004,7 @@ impl App {
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
             && !self.help_open
-            && !matches!(self.mode, Mode::SshAuth | Mode::ConfigTable { .. })
+            && !matches!(self.mode, Mode::SshAuth | Mode::ConfigTable { .. } | Mode::RunDetail { .. })
             && !self.selected.is_empty()
             && match self.render_mode {
                 RenderMode::Auto => self.kitty_supported,
@@ -3979,6 +4053,9 @@ impl App {
                 Mode::Fullscreen(idx) => self.draw_fullscreen(f, body_area, idx),
                 Mode::ConfigTable { row, col_scroll, diff_only } => {
                     self.draw_config_table(f, body_area, row, col_scroll, diff_only);
+                }
+                Mode::RunDetail { run_dir, scroll, from_table } => {
+                    self.draw_run_detail(f, body_area, &run_dir, scroll, from_table);
                 }
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
@@ -4486,7 +4563,7 @@ impl App {
         f.render_widget(Paragraph::new(cfg_lines).style(Style::default().bg(self.theme.surface_bg)), cfg_inner);
     }
 
-    fn draw_empty_selection_wave(&self, f: &mut Frame, area: Rect) {
+    fn draw_empty_selection_wave(&mut self, f: &mut Frame, area: Rect) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -4558,22 +4635,17 @@ impl App {
             })
             .collect();
         lines.push(Line::default());
-        let (headline, subline) = if self.runs.is_empty() {
+        let no_runs = self.runs.is_empty();
+        let headline = if no_runs {
             let snap = self.source.status();
             let src = if snap.mode == "ssh" {
                 format!("ssh: {}", truncate(&snap.ssh, 36))
             } else {
                 truncate(&snap.dir, 36)
             };
-            (
-                format!("No runs found in {src}"),
-                "r refresh   /dir or /ssh switch source".to_string(),
-            )
+            format!("No runs found in {src}")
         } else {
-            (
-                "No runs selected".to_string(),
-                "a select all   Space toggle run".to_string(),
-            )
+            "No runs selected".to_string()
         };
         lines.push(
             Line::from(Span::styled(
@@ -4582,14 +4654,47 @@ impl App {
             ))
             .alignment(Alignment::Center),
         );
-        lines.push(
-            Line::from(Span::styled(
-                subline,
-                Style::default().fg(self.theme.muted),
-            ))
-            .alignment(Alignment::Center),
-        );
+        let sub_row_offset = lines.len() as u16;
+        if no_runs {
+            lines.push(
+                Line::from(Span::styled(
+                    "[r] refresh   [/dir] local   [/ssh] remote",
+                    Style::default().fg(self.theme.muted),
+                ))
+                .alignment(Alignment::Center),
+            );
+        } else {
+            let all_txt = " [a] select all ";
+            let rest_txt = "  [Space] toggle run  [/] commands";
+            let all_st = if self.is_flashing(ActionBtn::SelectAll) {
+                Style::default()
+                    .fg(self.theme.canvas_bg)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.fg).bg(self.theme.surface_focus_bg)
+            };
+            lines.push(
+                Line::from(vec![
+                    Span::styled(all_txt, all_st),
+                    Span::styled(rest_txt, Style::default().fg(self.theme.muted)),
+                ])
+                .alignment(Alignment::Center),
+            );
+        }
         let top_pad = inner.height.saturating_sub(lines.len() as u16) / 2;
+        if !no_runs {
+            let all_w = " [a] select all ".chars().count() as u16;
+            let total_w = all_w + "  [Space] toggle run  [/] commands".chars().count() as u16;
+            let start_x = inner.x + inner.width.saturating_sub(total_w) / 2;
+            let btn_y = inner.y + top_pad + sub_row_offset;
+            if btn_y < inner.y + inner.height {
+                self.hits.buttons.push((
+                    ActionBtn::SelectAll,
+                    Rect { x: start_x, y: btn_y, width: all_w, height: 1 },
+                ));
+            }
+        }
         let box_rect = Rect {
             x: inner.x,
             y: inner.y + top_pad,
@@ -5120,6 +5225,13 @@ impl App {
         let cur_row = row.min(order.len().saturating_sub(1));
         let rscroll = clamp_scroll(cur_row, self.run_scroll, order.len(), body_h);
         self.run_scroll = rscroll;
+        self.hits.table_rows = Some(Rect {
+            x: tparts[1].x,
+            y: tparts[1].y.saturating_add(2),
+            width: tparts[1].width,
+            height: tparts[1].height.saturating_sub(2),
+        });
+        self.hits.table_offset = rscroll;
 
         for (disp_i, &orig_i) in order.iter().enumerate().skip(rscroll).take(body_h.max(1)) {
             let Some(r) = self.runs.get(orig_i) else { continue; };
@@ -5181,6 +5293,132 @@ impl App {
                 Style::default()
                     .fg(f_col)
                     .bg(self.theme.surface_focus_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.fg).bg(self.theme.surface_focus_bg)
+            };
+            f.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), rect);
+        }
+    }
+
+    fn draw_run_detail(&mut self, f: &mut Frame, area: Rect, run_dir: &str, scroll: usize, from_table: bool) {
+        let Some(r) = self.runs.iter().find(|r| r.run_dir == run_dir).cloned() else {
+            self.mode = Mode::Workspace;
+            return;
+        };
+        let f_col = self.focus_border_color();
+        let title = format!("  Run  {}/{}  ", r.project, r.id);
+        let block = Block::default()
+            .title(Span::styled(title, Style::default().fg(f_col).add_modifier(Modifier::BOLD)))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(f_col))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 4 || inner.width < 20 {
+            return;
+        }
+
+        let dparts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+
+        let (st_icon, st_col) = self.theme.status_badge(&r.status);
+        let mut lines: Vec<Line> = vec![
+            Line::from(vec![
+                Span::styled(format!("{st_icon} {}  ", r.status), Style::default().fg(st_col).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("attempt a{}  ", r.attempts.max(1)), Style::default().fg(self.theme.fg)),
+                Span::styled(format!("updated {}  ", fmt_age(r.updated_ms)), Style::default().fg(self.theme.muted)),
+                Span::styled(
+                    if r.tags.is_empty() { String::new() } else { format!("tags: {}", r.tags.join(", ")) },
+                    Style::default().fg(self.theme.accent),
+                ),
+            ]),
+            Line::default(),
+            Line::from(Span::styled("Config", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD))),
+        ];
+        let mut cfg = BTreeMap::new();
+        flatten_json(&r.config, "", &mut cfg);
+        if cfg.is_empty() {
+            lines.push(Line::from(Span::styled("  (empty)", Style::default().fg(self.theme.muted))));
+        } else {
+            for (k, v) in cfg {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {:<24} ", truncate(&k, 24)), Style::default().fg(self.theme.muted)),
+                    Span::styled(v, Style::default().fg(self.theme.fg)),
+                ]));
+            }
+        }
+
+        let mut sum = BTreeMap::new();
+        flatten_json(&r.summary, "", &mut sum);
+        if !sum.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Summary", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD))));
+            for (k, v) in sum {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {:<24} ", truncate(&k, 24)), Style::default().fg(self.theme.muted)),
+                    Span::styled(v, Style::default().fg(self.theme.fg)),
+                ]));
+            }
+        }
+
+        if !r.metrics.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Metrics", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD))));
+            lines.push(Line::from(Span::styled(
+                format!("  {:<22} {:>10} {:>10} {:>10}  {}", "Metric", "Min", "Last", "Max", "Trend"),
+                Style::default().fg(self.theme.muted),
+            )));
+            let store_arc = self.source.store();
+            if let Ok(store) = store_arc.lock() {
+                for m in &r.metrics {
+                    let pts = store
+                        .query_series(std::slice::from_ref(&r.run_dir), m, 200, self.ema, self.show_preempted)
+                        .remove(&r.run_dir)
+                        .unwrap_or_default();
+                    let vals: Vec<f64> = pts.iter().map(|p| p.value).filter(|v| v.is_finite()).collect();
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
+                    let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let ls = *vals.last().unwrap_or(&f64::NAN);
+                    let sp = sparkline(&vals, 16);
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {:<22} ", truncate(m, 22)), Style::default().fg(self.theme.fg)),
+                        Span::styled(format!("{:>10} ", fmt_tick(mn)), Style::default().fg(self.theme.muted)),
+                        Span::styled(format!("{:>10} ", fmt_tick(ls)), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{:>10}  ", fmt_tick(mx)), Style::default().fg(self.theme.muted)),
+                        Span::styled(sp, Style::default().fg(self.theme.accent)),
+                    ]));
+                }
+            };
+        }
+
+        let view_h = dparts[0].height as usize;
+        let max_scroll = lines.len().saturating_sub(view_h.max(1));
+        let clamped = scroll.min(max_scroll);
+        if clamped != scroll {
+            self.mode = Mode::RunDetail { run_dir: r.run_dir, scroll: clamped, from_table };
+        }
+        f.render_widget(
+            Paragraph::new(lines)
+                .scroll((clamped as u16, 0))
+                .style(Style::default().bg(self.theme.surface_bg)),
+            dparts[0],
+        );
+
+        let btns = vec![(ActionBtn::Back, " [Esc] Back ".into(), false)];
+        for (act, lbl, _, rect) in layout_action_pills(dparts[2], &btns) {
+            self.hits.buttons.push((act, rect));
+            let st = if self.is_flashing(act) {
+                Style::default()
+                    .fg(self.theme.canvas_bg)
+                    .bg(self.theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(self.theme.fg).bg(self.theme.surface_focus_bg)
@@ -6382,7 +6620,7 @@ mod tests {
         });
         assert!(app.is_flashing(ActionBtn::Back));
         assert!(app.pending_back.is_some());
-        app.pending_back = Some(Instant::now() - Duration::from_millis(100));
+        app.pending_back = Some((Instant::now() - Duration::from_millis(100), Mode::Workspace));
         app.poll_background();
         assert!(app.mode == Mode::Workspace);
 
@@ -6486,5 +6724,67 @@ mod tests {
         let gap_px = (5 * 40 + 13) * 4;
         assert_eq!((cv.pixels[on_px], cv.pixels[on_px + 1], cv.pixels[on_px + 2]), (96, 165, 250));
         assert_eq!((cv.pixels[gap_px], cv.pixels[gap_px + 1], cv.pixels[gap_px + 2]), (18, 18, 18));
+    }
+
+    #[test]
+    fn config_table_checkbox_vs_row_click_and_runs_click() {
+        let dir = env::temp_dir().join(format!("tt-tui-tbl-click-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        for i in 0..3 {
+            let rd = format!("p/r{i}");
+            app.runs.push(RunInfo {
+                run_dir: rd.clone(),
+                project: "p".into(),
+                id: format!("r{i}"),
+                config: serde_json::json!({"lr": 0.0003}),
+                tags: vec![],
+                summary: serde_json::json!({}),
+                metrics: vec!["loss".into()],
+                media: vec![],
+                status: "finished".into(),
+                attempts: 1,
+                created_ms: 0,
+                updated_ms: 0,
+            });
+            app.selected.insert(rd);
+        }
+
+        // Config Table: click checkbox [■] toggles run WITHOUT leaving ConfigTable
+        app.mode = Mode::ConfigTable { row: 0, col_scroll: 0, diff_only: false };
+        let tr = Rect { x: 2, y: 6, width: 80, height: 10 };
+        app.hits.table_rows = Some(tr);
+        app.hits.table_offset = 1; // row y=6 corresponds to r1
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tr.x + 3, // inside [■]
+            row: tr.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, Mode::ConfigTable { .. }));
+        assert!(!app.selected.contains("p/r1"));
+
+        // Config Table: click run name/row (outside checkbox) zooms into RunDetail
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tr.x + 12,
+            row: tr.y + 1, // r2
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, Mode::RunDetail { ref run_dir, from_table: true, .. } if run_dir == "p/r2"));
+
+        // Main tab Runs sidebar: click checkbox toggles selection (accounting for runs_offset)
+        app.mode = Mode::Workspace;
+        app.hits.table_rows = None;
+        let rl = Rect { x: 2, y: 5, width: 22, height: 10 };
+        app.hits.runs_list = Some(rl);
+        app.hits.runs_offset = 1; // y=5 -> r1 (currently unselected)
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rl.x + 3,
+            row: rl.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.selected.contains("p/r1"));
     }
 }
