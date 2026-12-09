@@ -90,10 +90,10 @@ pub(crate) struct LayoutSpec {
 
 impl LayoutSpec {
     pub(crate) fn compute(cols: u16) -> Self {
-        if cols >= 145 {
+        if cols >= 110 {
             Self { sidebar_w: 30, grid_cols: 2 }
-        } else if cols >= 90 {
-            Self { sidebar_w: 28, grid_cols: 1 }
+        } else if cols >= 84 {
+            Self { sidebar_w: 26, grid_cols: 1 }
         } else {
             Self { sidebar_w: 0, grid_cols: 1 }
         }
@@ -532,6 +532,7 @@ struct ThemeColors {
     canvas_bg: Color,
     surface_bg: Color,
     surface_focus_bg: Color,
+    row_hi_bg: Color,
     fg: Color,
     muted: Color,
     accent: Color,
@@ -546,6 +547,10 @@ fn lift_rgb((r, g, b): (u8, u8, u8), dr: u8, dg: u8, db: u8) -> Color {
     Color::Rgb(r.saturating_add(dr), g.saturating_add(dg), b.saturating_add(db))
 }
 
+fn sink_rgb((r, g, b): (u8, u8, u8), dr: u8, dg: u8, db: u8) -> Color {
+    Color::Rgb(r.saturating_sub(dr), g.saturating_sub(dg), b.saturating_sub(db))
+}
+
 impl ThemeColors {
     fn from_theme(t: &Theme, no_color: bool) -> Self {
         if no_color {
@@ -554,6 +559,7 @@ impl ThemeColors {
                 canvas_bg: Color::Reset,
                 surface_bg: Color::Reset,
                 surface_focus_bg: Color::Reset,
+                row_hi_bg: Color::Reset,
                 fg: Color::Reset,
                 muted: Color::Reset,
                 accent: Color::Reset,
@@ -567,37 +573,35 @@ impl ThemeColors {
         let bg_rgb = parse_hex_rgb(&t.bg).unwrap_or((15, 18, 24));
         let lum = (0.299 * bg_rgb.0 as f64 + 0.587 * bg_rgb.1 as f64 + 0.114 * bg_rgb.2 as f64) / 255.0;
         let is_light = lum > 0.5;
-        let base_bg = if is_light { (15, 18, 24) } else { bg_rgb };
         let rgb = |hex: &str, fb: (u8, u8, u8)| {
             let (r, g, b) = parse_hex_rgb(hex).unwrap_or(fb);
             Color::Rgb(r, g, b)
         };
-        let palette: Vec<Color> = if is_light {
-            DARK_TERM_PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
+        let parsed_pal: Vec<Color> = t
+            .palette
+            .iter()
+            .filter_map(|h| parse_hex_rgb(h))
+            .map(|(r, g, b)| Color::Rgb(r, g, b))
+            .collect();
+        let palette = if !parsed_pal.is_empty() {
+            parsed_pal
+        } else if is_light {
+            PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
         } else {
-            let parsed: Vec<Color> = t
-                .palette
-                .iter()
-                .filter_map(|h| parse_hex_rgb(h))
-                .map(|(r, g, b)| Color::Rgb(r, g, b))
-                .collect();
-            if parsed.is_empty() {
-                PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
-            } else {
-                parsed
-            }
+            DARK_TERM_PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
         };
         Self {
             name: t.name.clone(),
-            canvas_bg: Color::Rgb(base_bg.0, base_bg.1, base_bg.2),
-            surface_bg: lift_rgb(base_bg, 9, 10, 12),
-            surface_focus_bg: lift_rgb(base_bg, 18, 21, 27),
-            fg: if is_light { Color::Rgb(230, 237, 243) } else { rgb(&t.fg, (230, 237, 243)) },
-            muted: if is_light { Color::Rgb(139, 148, 158) } else { rgb(&t.muted, (139, 148, 158)) },
-            accent: if is_light { Color::Rgb(96, 165, 250) } else { rgb(&t.accent, (96, 165, 250)) },
-            green: Color::Rgb(45, 212, 191),
-            yellow: Color::Rgb(250, 204, 21),
-            red: Color::Rgb(244, 114, 182),
+            canvas_bg: Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2),
+            surface_bg: if is_light { sink_rgb(bg_rgb, 8, 9, 10) } else { lift_rgb(bg_rgb, 9, 10, 12) },
+            surface_focus_bg: if is_light { sink_rgb(bg_rgb, 17, 19, 22) } else { lift_rgb(bg_rgb, 18, 21, 27) },
+            row_hi_bg: if is_light { sink_rgb(bg_rgb, 26, 29, 34) } else { lift_rgb(bg_rgb, 28, 33, 44) },
+            fg: rgb(&t.fg, if is_light { (62, 73, 82) } else { (230, 237, 243) }),
+            muted: rgb(&t.muted, if is_light { (100, 112, 122) } else { (139, 148, 158) }),
+            accent: rgb(&t.accent, if is_light { (37, 99, 235) } else { (96, 165, 250) }),
+            green: if is_light { Color::Rgb(13, 148, 136) } else { Color::Rgb(45, 212, 191) },
+            yellow: if is_light { Color::Rgb(202, 138, 4) } else { Color::Rgb(250, 204, 21) },
+            red: if is_light { Color::Rgb(190, 24, 93) } else { Color::Rgb(244, 114, 182) },
             palette,
             no_color: false,
         }
@@ -726,6 +730,7 @@ pub(crate) enum ActionBtn {
 #[derive(Default, Clone)]
 pub(crate) struct Hitboxes {
     pub(crate) recent_list: Option<Rect>,
+    pub(crate) theme_list: Option<Rect>,
     pub(crate) runs_list: Option<Rect>,
     pub(crate) runs_offset: usize,
     pub(crate) plot_grid: Option<Rect>,
@@ -739,12 +744,13 @@ pub(crate) fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum Mode {
     Home,
     Workspace,
     Fullscreen(usize),
     Diff { scroll: usize },
+    ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
 }
 
@@ -1007,7 +1013,8 @@ impl App {
             self.trigger_refresh();
         }
         let busy = self.is_busy();
-        if busy {
+        let live_anim = !self.runs.is_empty() && matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_));
+        if busy || live_anim {
             self.tick = self.tick.wrapping_add(1);
             dirty = true;
         }
@@ -1166,13 +1173,17 @@ impl App {
         }
     }
 
+    fn preview_theme(&mut self, t: &Theme) {
+        self.theme = ThemeColors::from_theme(t, self.theme.no_color);
+        self.raw_theme = t.clone();
+    }
+
     fn apply_theme_by_name(&mut self, name: &str) -> Result<String, String> {
         let found = load_all_themes()
             .into_iter()
             .find(|t| t.name.eq_ignore_ascii_case(name.trim()))
             .ok_or_else(|| format!("unknown theme '{name}' (run /theme to list)"))?;
-        self.theme = ThemeColors::from_theme(&found, self.theme.no_color);
-        self.raw_theme = found.clone();
+        self.preview_theme(&found);
         self.config.theme = found.name.clone();
         let note = if save_config(&self.config).is_ok() { "saved" } else { "session" };
         Ok(format!("✓ Theme → {} ({note})", found.name))
@@ -1321,17 +1332,12 @@ impl App {
             }
             Ok(SlashCmd::Theme(None)) => {
                 let themes = load_all_themes();
-                let mut rows: Vec<String> = themes
+                let idx = themes
                     .iter()
-                    .map(|t| {
-                        let mark = if t.name.eq_ignore_ascii_case(&self.theme.name) { "▸" } else { " " };
-                        format!("{mark} {:<18} accent={}  bg={}", t.name, t.accent, t.bg)
-                    })
-                    .collect();
-                rows.push(String::new());
-                rows.push(format!("Custom themes dir: {}", themes_dir().display()));
-                rows.push("Switch with /theme <name>  (Esc to return)".into());
-                self.mode = Mode::Info { title: format!("Themes ({})", themes.len()), lines: rows };
+                    .position(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
+                    .unwrap_or(0);
+                let prev = self.theme.name.clone();
+                self.mode = Mode::ThemePicker { themes, idx, prev };
             }
             Ok(SlashCmd::Theme(Some(name))) => match self.apply_theme_by_name(&name) {
                 Ok(msg) => self.set_toast(msg, false),
@@ -1480,18 +1486,31 @@ impl App {
                         let idx = (y - ac.y - 1) as usize;
                         let sugs = self.current_suggestions();
                         if let Some(s) = sugs.get(idx) {
-                            if !s.text.contains(' ') && cmd_takes_args(&s.text) {
-                                self.cmd_buf = format!("{} ", s.text);
+                            if s.text.ends_with(' ') || (!s.text.contains(' ') && cmd_takes_args(&s.text)) {
+                                self.cmd_buf = if s.text.ends_with(' ') { s.text.clone() } else { format!("{} ", s.text) };
                                 self.ac_idx = 0;
-                            } else if !s.text.contains(' ') {
+                            } else {
                                 let cmd = s.text.clone();
                                 self.cmd_mode = false;
                                 self.cmd_buf.clear();
                                 self.ac_idx = 0;
                                 let _ = self.execute_slash(&cmd);
-                            } else {
-                                self.cmd_buf = s.text.clone();
-                                self.ac_idx = 0;
+                            }
+                        }
+                        return;
+                    }
+                }
+                if let Some(tl) = self.hits.theme_list {
+                    if rect_contains(tl, x, y) {
+                        let clicked = (y - tl.y) as usize;
+                        if let Mode::ThemePicker { themes, .. } = self.mode.clone() {
+                            if let Some(t) = themes.get(clicked) {
+                                let name = t.name.clone();
+                                match self.apply_theme_by_name(&name) {
+                                    Ok(msg) => self.set_toast(msg, false),
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                                self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
                             }
                         }
                         return;
@@ -1602,14 +1621,24 @@ impl App {
             match key.code {
                 KeyCode::Esc => { self.cmd_mode = false; self.cmd_buf.clear(); self.ac_idx = 0; }
                 KeyCode::Enter => {
-                    if !self.cmd_buf.contains(' ') {
-                        let sugs = self.current_suggestions();
-                        if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
+                    let sugs = self.current_suggestions();
+                    if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
+                        if !self.cmd_buf.contains(' ') {
                             if cmd_takes_args(&s.text) {
                                 self.cmd_buf = format!("{} ", s.text);
                                 self.ac_idx = 0;
                                 return false;
                             }
+                            let cmd = s.text.clone();
+                            self.cmd_mode = false;
+                            self.cmd_buf.clear();
+                            self.ac_idx = 0;
+                            return self.execute_slash(&cmd);
+                        } else if s.text.ends_with(' ') {
+                            self.cmd_buf = s.text.clone();
+                            self.ac_idx = 0;
+                            return false;
+                        } else {
                             let cmd = s.text.clone();
                             self.cmd_mode = false;
                             self.cmd_buf.clear();
@@ -1772,6 +1801,34 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Diff { scroll: scroll + 1 },
                 _ => {}
             },
+            Mode::ThemePicker { themes, idx, prev } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let next = idx.saturating_sub(1);
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let next = if themes.is_empty() { 0 } else { (idx + 1).min(themes.len() - 1) };
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                KeyCode::Enter => {
+                    if let Some(t) = themes.get(idx) {
+                        let name = t.name.clone();
+                        match self.apply_theme_by_name(&name) {
+                            Ok(msg) => self.set_toast(msg, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                    self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                }
+                KeyCode::Esc | KeyCode::Backspace => {
+                    let restored = get_theme(&prev);
+                    self.preview_theme(&restored);
+                    self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                }
+                _ => {}
+            },
             Mode::Info { .. } => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter) {
                     self.mode = Mode::Workspace;
@@ -1821,6 +1878,7 @@ impl App {
                 Mode::Workspace => self.draw_workspace(f, body_area),
                 Mode::Fullscreen(idx) => self.draw_fullscreen(f, body_area, idx),
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
+                Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
             }
         }
@@ -1852,17 +1910,18 @@ impl App {
                     .enumerate()
                     .map(|(i, s)| {
                         let sel = i == self.ac_idx;
-                        let ptr = if sel { "▸ " } else { "  " };
+                        let ptr = if sel { "▎ " } else { "  " };
                         let cmd_st = if sel {
                             Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(self.theme.fg)
                         };
-                        ListItem::new(Line::from(vec![
+                        let item = ListItem::new(Line::from(vec![
                             Span::styled(ptr, Style::default().fg(self.theme.accent)),
                             Span::styled(format!("{:<24}", truncate(&s.text, 24)), cmd_st),
                             Span::styled(s.desc.clone(), Style::default().fg(self.theme.muted)),
-                        ]))
+                        ]));
+                        if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
                     })
                     .collect();
                 let list = List::new(items).block(
@@ -1964,7 +2023,7 @@ impl App {
                 .enumerate()
                 .map(|(i, src)| {
                     let active = i == self.recent_cursor;
-                    let ptr = if active { "▸ " } else { "  " };
+                    let ptr = if active { "▎ " } else { "  " };
                     let (tag, label) = match &src.ssh {
                         Some(s) if !s.is_empty() => ("ssh  ", s.as_str()),
                         _ => ("local", src.dir.as_str()),
@@ -1974,11 +2033,12 @@ impl App {
                     } else {
                         Style::default().fg(self.theme.fg)
                     };
-                    ListItem::new(Line::from(vec![
+                    let item = ListItem::new(Line::from(vec![
                         Span::styled(ptr, Style::default().fg(self.theme.accent)),
                         Span::styled(format!("{tag}  "), Style::default().fg(self.theme.muted)),
                         Span::styled(truncate(label, inner.width.saturating_sub(10) as usize), lbl_st),
-                    ]))
+                    ]));
+                    if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
                 })
                 .collect();
             f.render_widget(List::new(items), inner);
@@ -2070,7 +2130,7 @@ impl App {
             .take(list_h.max(1))
             .map(|(i, r)| {
                 let active = i == self.run_cursor && focused;
-                let ptr = if active { "▸" } else { " " };
+                let ptr = if active { "▎" } else { " " };
                 let chk = if self.focused_run.as_deref() == Some(&r.run_dir) {
                     "[★]"
                 } else if self.selected.contains(&r.run_dir) {
@@ -2089,7 +2149,7 @@ impl App {
                 } else {
                     Style::default().fg(self.theme.fg)
                 };
-                ListItem::new(Line::from(vec![
+                let item = ListItem::new(Line::from(vec![
                     Span::styled(ptr, Style::default().fg(self.theme.accent)),
                     Span::styled("●", Style::default().fg(self.theme.series(i))),
                     Span::styled(chk, Style::default().fg(if chk == "[ ]" { self.theme.muted } else { self.theme.accent })),
@@ -2097,7 +2157,8 @@ impl App {
                     Span::styled(format!("{:<w$}", truncate(&r.id, name_w), w = name_w), name_st),
                     Span::raw(" "),
                     Span::styled(st_icon, Style::default().fg(self.theme.status_color(&r.status))),
-                ]))
+                ]));
+                if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
             .collect();
         f.render_widget(List::new(items).style(Style::default().bg(runs_bg)), runs_inner);
@@ -2395,6 +2456,58 @@ impl App {
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)).block(block), area);
     }
 
+    fn draw_theme_picker(&mut self, f: &mut Frame, area: Rect, themes: &[Theme], idx: usize) {
+        let block = Block::default()
+            .title(Span::styled(
+                format!("  Themes ({}) · ↑↓ live preview · Enter save · Esc cancel  ", themes.len()),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(2)])
+            .split(inner);
+        self.hits.theme_list = Some(parts[0]);
+
+        let items: Vec<ListItem> = themes
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let sel = i == idx;
+                let ptr = if sel { "▎ " } else { "  " };
+                let name_st = if sel {
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.fg)
+                };
+                let mut spans = vec![
+                    Span::styled(ptr, Style::default().fg(self.theme.accent)),
+                    Span::styled(format!("{:<20}", truncate(&t.name, 20)), name_st),
+                ];
+                for hex in t.palette.iter().take(6) {
+                    if let Some((r, g, b)) = parse_hex_rgb(hex) {
+                        spans.push(Span::styled("● ", Style::default().fg(Color::Rgb(r, g, b))));
+                    }
+                }
+                spans.push(Span::styled(format!("  bg={}  accent={}", t.bg, t.accent), Style::default().fg(self.theme.muted)));
+                let item = ListItem::new(Line::from(spans));
+                if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
+            })
+            .collect();
+        f.render_widget(List::new(items).style(Style::default().bg(self.theme.surface_focus_bg)), parts[0]);
+        let dir_hint = Paragraph::new(Line::from(vec![
+            Span::styled("Custom themes folder: ", Style::default().fg(self.theme.muted)),
+            Span::styled(themes_dir().display().to_string(), Style::default().fg(self.theme.fg)),
+        ]))
+        .style(Style::default().bg(self.theme.surface_focus_bg));
+        f.render_widget(dir_hint, parts[1]);
+    }
+
     fn draw_info(&self, f: &mut Frame, area: Rect, title: &str, lines: &[String]) {
         let block = Block::default()
             .title(Span::styled(format!("  {title} (Esc back)  "), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
@@ -2613,7 +2726,7 @@ mod tests {
     #[test]
     fn responsive_layout_and_grid_navigation() {
         assert_eq!(LayoutSpec::compute(160), LayoutSpec { sidebar_w: 30, grid_cols: 2 });
-        assert_eq!(LayoutSpec::compute(110), LayoutSpec { sidebar_w: 28, grid_cols: 1 });
+        assert_eq!(LayoutSpec::compute(96), LayoutSpec { sidebar_w: 26, grid_cols: 1 });
         assert_eq!(LayoutSpec::compute(80), LayoutSpec { sidebar_w: 0, grid_cols: 1 });
 
         assert_eq!(grid_move(Focus::Sidebar, 0, 4, 2, NavDir::Right), (Focus::Grid, 0));
@@ -2631,14 +2744,41 @@ mod tests {
         assert!(!rect_contains(r, 30, 5));
         assert!(!rect_contains(r, 10, 13));
 
-        let tc = ThemeColors::from_theme(&get_theme("paper"), false);
-        assert_eq!(tc.fg, Color::Rgb(230, 237, 243));
-        assert_ne!(tc.canvas_bg, tc.surface_bg);
-        assert_ne!(tc.surface_bg, tc.surface_focus_bg);
-        assert_eq!(tc.accent, Color::Rgb(96, 165, 250));
+        let paper = ThemeColors::from_theme(&get_theme("paper"), false);
+        let midnight = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let nord = ThemeColors::from_theme(&get_theme("nord"), false);
+        let gruvbox = ThemeColors::from_theme(&get_theme("gruvbox"), false);
+        assert_ne!(paper.canvas_bg, midnight.canvas_bg);
+        assert_ne!(midnight.canvas_bg, nord.canvas_bg);
+        assert_ne!(nord.canvas_bg, gruvbox.canvas_bg);
+        assert_ne!(paper.canvas_bg, paper.surface_bg);
+        assert_ne!(paper.surface_bg, paper.surface_focus_bg);
+        assert_eq!(paper.fg, Color::Rgb(62, 73, 82));
+        assert_eq!(paper.accent, Color::Rgb(37, 99, 235));
 
         let series = vec![("exp-01".to_string(), vec![(0.0, 2.5), (50.0, 1.1), (100.0, 0.4)])];
         let svg = render_plot_svg("train/loss", "step", &series, &get_theme("paper"));
         assert!(svg.starts_with("<svg ") && svg.contains("<polyline ") && svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
+    fn theme_autocomplete_selects_and_applies() {
+        let themes = vec!["paper".to_string(), "midnight".to_string(), "nord".to_string(), "gruvbox".to_string()];
+        let sugs = autocomplete("/theme ", &[], &[], &themes);
+        assert_eq!(sugs.len(), 4);
+        assert_eq!(sugs[2].text, "/theme nord");
+        assert_eq!(parse_slash_command(&sugs[2].text).unwrap(), SlashCmd::Theme(Some("nord".into())));
+
+        let dir = env::temp_dir().join(format!("tt-tui-theme-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        app.cmd_mode = true;
+        app.cmd_buf = "/theme ".into();
+        app.ac_idx = 2;
+        let expected = app.current_suggestions()[2].text.clone();
+        let expected_name = expected.strip_prefix("/theme ").unwrap().to_string();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.cmd_mode);
+        assert_eq!(app.theme.name.to_ascii_lowercase(), expected_name.to_ascii_lowercase());
     }
 }
