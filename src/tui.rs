@@ -5006,18 +5006,25 @@ impl App {
                     let h_rect = Rect { x: area.x, y, width: area.width, height: 1 };
                     let icon = if *folded { "+" } else { "−" };
                     let lbl = format!(" {icon} {section} ({count}) ");
-                    let rule_w = (area.width as usize).saturating_sub(lbl.chars().count());
+                    let hint = if *folded { " click / [z] unfold " } else { " click / [z] fold " };
+                    let lbl_w = lbl.chars().count();
+                    let hint_w = hint.chars().count();
+                    let avail = area.width as usize;
                     let lbl_st = if *folded {
                         Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
                     };
+                    let mut spans = vec![Span::styled(lbl, lbl_st)];
+                    if avail > lbl_w + hint_w + 2 {
+                        let rule_w = avail - lbl_w - hint_w;
+                        spans.push(Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border)));
+                        spans.push(Span::styled(hint, Style::default().fg(self.theme.muted)));
+                    } else if avail > lbl_w {
+                        spans.push(Span::styled("─".repeat(avail - lbl_w), Style::default().fg(self.theme.border)));
+                    }
                     f.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(lbl, lbl_st),
-                            Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border)),
-                        ]))
-                        .style(Style::default().bg(self.theme.canvas_bg)),
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(self.theme.canvas_bg)),
                         h_rect,
                     );
                     self.hits.section_headers.push((section.clone(), h_rect));
@@ -6258,7 +6265,7 @@ impl App {
             ))
         } else {
             Line::from(Span::styled(
-                " ↑↓←→ navigate  click/scroll  Enter toggle/zoom  ← Home  / commands  q quit",
+                " ↑↓←→ navigate  [Enter] toggle/zoom  [z] fold  [f] search  [/] commands  [?] help",
                 Style::default().fg(self.theme.muted),
             ))
         };
