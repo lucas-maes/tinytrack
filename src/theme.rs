@@ -96,6 +96,8 @@ pub struct PalettePreset {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentSource {
+    #[serde(default)]
+    pub kind: Option<String>,
     pub dir: String,
     #[serde(default)]
     pub ssh: Option<String>,
@@ -133,16 +135,26 @@ impl Default for UserConfig {
     }
 }
 
-pub fn record_recent_source(cfg: &mut UserConfig, dir: String, ssh: Option<String>) {
+pub fn record_recent_entry(
+    cfg: &mut UserConfig,
+    kind: Option<String>,
+    dir: String,
+    ssh: Option<String>,
+) {
+    let kind = kind.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let dir = dir.trim().to_string();
     let ssh = ssh.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if dir.is_empty() && ssh.is_none() {
         return;
     }
-    let entry = RecentSource { dir, ssh };
+    let entry = RecentSource { kind, dir, ssh };
     cfg.recent_sources.retain(|r| r != &entry);
     cfg.recent_sources.insert(0, entry);
     cfg.recent_sources.truncate(8);
+}
+
+pub fn record_recent_source(cfg: &mut UserConfig, dir: String, ssh: Option<String>) {
+    record_recent_entry(cfg, None, dir, ssh);
 }
 
 fn mk_theme(

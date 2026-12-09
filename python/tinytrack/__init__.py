@@ -133,6 +133,35 @@ class Run:
             return
         self._writer.log_media(int(step), str(name), str(mime), bytes(data))
 
+    def log_video(
+        self,
+        name: str,
+        data_or_path: Any,
+        step: int,
+        mime: Optional[str] = None,
+    ) -> None:
+        if self._writer is None or self._finished:
+            return
+        inferred = mime
+        if isinstance(data_or_path, (bytes, bytearray, memoryview)):
+            raw = bytes(data_or_path)
+            inferred = inferred or "video/mp4"
+        elif isinstance(data_or_path, (str, os.PathLike)):
+            p = os.fspath(data_or_path)
+            if inferred is None:
+                lower = str(p).lower()
+                if lower.endswith(".gif"):
+                    inferred = "image/gif"
+                elif lower.endswith(".webm"):
+                    inferred = "video/webm"
+                else:
+                    inferred = "video/mp4"
+            with builtins.open(p, "rb") as f:
+                raw = f.read()
+        else:
+            raise TypeError(f"unsupported video data type: {type(data_or_path).__name__}")
+        self._writer.log_media(int(step), str(name), str(inferred), raw)
+
     def summary(self, metrics: Mapping[str, Any]) -> None:
         if self._writer is None or self._finished:
             return

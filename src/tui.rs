@@ -1,17 +1,18 @@
 use crate::cli::{
     check_newer_release, flatten_json, fmt_age, fmt_num, parse_rate_secs, resolve_run,
-    run_update_silent, sparkline, truncate, PALETTE,
+    run_update_with_progress, sparkline, truncate, PALETTE,
 };
 use crate::crypto::MasterKey;
 use crate::import::{
     convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb,
     RemoteRef,
 };
-use crate::reader::{Point, RunInfo, Store};
+use crate::reader::{MediaItem, Point, RunInfo, Store};
 use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
-    builtin_palettes, get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source,
-    resolve_palette, save_config, themes_dir, LineStyle, RecentSource, Theme, UserConfig,
+    builtin_palettes, get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_entry,
+    record_recent_source, resolve_palette, save_config, themes_dir, LineStyle, RecentSource, Theme,
+    UserConfig,
 };
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -69,6 +70,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/fold", "Fold plot section: /fold [section|all]"),
     ("/unfold", "Unfold plot section: /unfold [section|all]"),
     ("/diff", "Compare selected runs"),
+    ("/media", "Browse logged images & videos (Kitty + OS viewer)"),
     ("/ema", "Set EMA smoothing: /ema <0.0..0.99>"),
     ("/preempted", "Toggle preempted tails"),
     ("/render", "Plot renderer: /render <auto|kitty|braille|halfblock>"),
@@ -493,6 +495,7 @@ pub(crate) enum SlashCmd {
     Fold(Option<String>),
     Unfold(Option<String>),
     Diff,
+    Media,
     Ema(f64),
     Preempted,
     Render(RenderMode),
@@ -573,6 +576,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "fold" => Ok(SlashCmd::Fold(if rest.is_empty() { None } else { Some(rest.into()) })),
         "unfold" => Ok(SlashCmd::Unfold(if rest.is_empty() { None } else { Some(rest.into()) })),
         "diff" => Ok(SlashCmd::Diff),
+        "media" | "images" | "videos" => Ok(SlashCmd::Media),
         "ema" => {
             let v: f64 = rest.parse().map_err(|_| "usage: /ema <0.0..0.99>".to_string())?;
             if !(0.0..1.0).contains(&v) {
@@ -967,7 +971,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             v
         }
         CmdContext::WorkspaceSidebar => vec![
-            "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/fold", "/unfold",
+            "/filter", "/table", "/show", "/plot", "/diff", "/media", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
             "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette", "/vim",
             "/config", "/set", "/mouse", "/update", "/help", "/quit",
@@ -977,7 +981,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
-            "/quit", "/ls", "/plot", "/newplot", "/diff", "/show", "/config", "/set", "/dir",
+            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/set", "/dir",
             "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/update",
         ],
     };
@@ -1644,6 +1648,29 @@ pub(crate) fn kitty_transmit_rgba(
     out
 }
 
+pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String {
+    let b64 = base64_encode(png);
+    let bytes = b64.as_bytes();
+    let mut out = String::with_capacity(b64.len() + 128);
+    let mut offset = 0;
+    let mut first = true;
+    while offset < bytes.len() {
+        let end = (offset + 4096).min(bytes.len());
+        let more = usize::from(end < bytes.len());
+        let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap_or("");
+        if first {
+            out.push_str(&format!(
+                "\x1b_Ga=T,f=100,c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
+            ));
+            first = false;
+        } else {
+            out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
+        }
+        offset = end;
+    }
+    out
+}
+
 struct KittyPlot {
     rect: Rect,
     series: Vec<(String, Vec<(f64, f64)>)>,
@@ -1946,12 +1973,18 @@ pub(crate) enum ActionBtn {
     TableInspect,
     TableToggle,
     RunUpdate,
+    MediaPrevStep,
+    MediaNextStep,
+    MediaPlayPause,
+    MediaOpen,
+    MediaSave,
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct Hitboxes {
     pub(crate) recent_list: Option<Rect>,
     pub(crate) theme_list: Option<Rect>,
+    pub(crate) media_list: Option<Rect>,
     pub(crate) runs_list: Option<Rect>,
     pub(crate) runs_offset: usize,
     pub(crate) table_rows: Option<Rect>,
@@ -2008,6 +2041,7 @@ enum Mode {
     ConfigTable { row: usize, col_scroll: usize, diff_only: bool },
     RunDetail { run_dir: String, scroll: usize, from_table: bool },
     Diff { scroll: usize },
+    Media,
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
     ErrorModal { scroll: usize },
@@ -2037,8 +2071,50 @@ pub(crate) fn is_secret_prompt(prompt: &str, lines: &[String]) -> bool {
     }
 }
 
+struct MediaGroup {
+    run_dir: String,
+    run_id: String,
+    metric: String,
+    items: Vec<MediaItem>,
+}
+
+struct MediaState {
+    tag_idx: usize,
+    step_idx: usize,
+    list_scroll: usize,
+    playing: bool,
+    frame_idx: usize,
+    last_frame: Instant,
+    loaded_key: Option<(String, String, u64)>,
+    preview_png: Option<Vec<u8>>,
+    video_frames: Vec<Vec<u8>>,
+    video_loading: bool,
+    video_rx: Option<Receiver<((String, String, u64), Result<Vec<Vec<u8>>, String>)>>,
+    preview_note: Option<String>,
+}
+
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            tag_idx: 0,
+            step_idx: 0,
+            list_scroll: 0,
+            playing: false,
+            frame_idx: 0,
+            last_frame: Instant::now(),
+            loaded_key: None,
+            preview_png: None,
+            video_frames: Vec::new(),
+            video_loading: false,
+            video_rx: None,
+            preview_note: None,
+        }
+    }
+}
+
 struct PullResult {
     provider: &'static str,
+    spec: String,
     focus_single: bool,
     remote_pull: Option<(RemoteRef, PathBuf)>,
     outcome: Result<Vec<String>, String>,
@@ -2088,6 +2164,8 @@ struct App {
     render_mode: RenderMode,
     kitty_supported: bool,
     kitty_plots: Vec<KittyPlot>,
+    kitty_media: Option<(Rect, Vec<u8>)>,
+    media: MediaState,
     cmd_mode: bool,
     cmd_buf: String,
     ac_idx: usize,
@@ -2112,6 +2190,7 @@ struct App {
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
     updating: bool,
+    update_progress: Arc<Mutex<(u8, String)>>,
     update_rx: Option<Receiver<Result<String, String>>>,
     should_exec_restart: bool,
     mouse_capture: bool,
@@ -2140,11 +2219,16 @@ impl App {
             ));
         }
         for src in self.config.recent_sources.iter().take(4) {
-            let lbl = match &src.ssh {
-                Some(s) if !s.is_empty() => format!("ssh {}", truncate(s, 26)),
-                _ => format!("local {}", truncate(&src.dir, 26)),
+            let (lbl, desc) = match src.kind.as_deref() {
+                Some("wandb") => (format!("wandb {}", truncate(&src.dir, 26)), "reopen W&B project"),
+                Some("swanlab") => (format!("swanlab {}", truncate(&src.dir, 26)), "reopen SwanLab project"),
+                Some("tensorboard") => (format!("tb {}", truncate(&src.dir, 28)), "reopen TensorBoard logs"),
+                _ => match &src.ssh {
+                    Some(s) if !s.is_empty() => (format!("ssh {}", truncate(s, 26)), "reopen recent project"),
+                    _ => (format!("local {}", truncate(&src.dir, 26)), "reopen recent project"),
+                },
             };
-            items.push((lbl, "reopen recent project", HomeAction::OpenRecent(src.clone())));
+            items.push((lbl, desc, HomeAction::OpenRecent(src.clone())));
         }
         items.push(("/dir ./runs".into(), "open local runs folder", HomeAction::Prewrite("/dir ")));
         items.push(("/ssh user@cluster:/path".into(), "stream remote cluster live", HomeAction::Prewrite("/ssh ")));
@@ -2214,6 +2298,8 @@ impl App {
             render_mode: RenderMode::Auto,
             kitty_supported: detect_kitty_graphics(),
             kitty_plots: Vec::new(),
+            kitty_media: None,
+            media: MediaState::default(),
             cmd_mode: false,
             cmd_buf: String::new(),
             ac_idx: 0,
@@ -2238,6 +2324,7 @@ impl App {
             available_update: None,
             update_check_rx: None,
             updating: false,
+            update_progress: Arc::new(Mutex::new((0, String::new()))),
             update_rx: None,
             should_exec_restart: false,
             mouse_capture: true,
@@ -2260,11 +2347,20 @@ impl App {
             return;
         }
         self.updating = true;
+        if let Ok(mut p) = self.update_progress.lock() {
+            *p = (2, "starting".into());
+        }
         self.pulling_label = Some("Updating tinytrack...".into());
+        let prog = Arc::clone(&self.update_progress);
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         thread::spawn(move || {
-            let res = run_update_silent().map_err(|e| e.to_string());
+            let res = run_update_with_progress(false, false, |pct, stage| {
+                if let Ok(mut p) = prog.lock() {
+                    *p = (pct, stage.to_string());
+                }
+            })
+            .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
     }
@@ -2408,7 +2504,7 @@ impl App {
             } else {
                 None
             };
-            let _ = tx.send(PullResult { provider, focus_single, remote_pull, outcome, runs });
+            let _ = tx.send(PullResult { provider, spec, focus_single, remote_pull, outcome, runs });
         });
     }
 
@@ -2462,6 +2558,21 @@ impl App {
 
     fn open_recent(&mut self, src: RecentSource) {
         self.stop_remote_pull();
+        match src.kind.as_deref() {
+            Some("wandb") => {
+                self.start_pull("wandb", src.dir);
+                return;
+            }
+            Some("swanlab") => {
+                self.start_pull("swanlab", src.dir);
+                return;
+            }
+            Some("tensorboard") => {
+                self.start_pull("tensorboard", src.dir);
+                return;
+            }
+            _ => {}
+        }
         if let Some(ssh) = src.ssh.filter(|s| !s.trim().is_empty()) {
             self.begin_ssh_connect(ssh, src.dir);
             return;
@@ -2630,6 +2741,13 @@ impl App {
                         self.sync_plots();
                         self.mode = Mode::Workspace;
                         self.focus = Focus::Sidebar;
+                        record_recent_entry(
+                            &mut self.config,
+                            Some(res.provider.to_string()),
+                            res.spec,
+                            None,
+                        );
+                        let _ = save_config(&self.config);
                         if let Some((remote, out_dir)) = res.remote_pull {
                             self.start_remote_pull_loop(res.provider, remote, out_dir);
                             let secs = self.source.sync_secs;
@@ -2687,8 +2805,41 @@ impl App {
                 self.trigger_refresh();
             }
         }
+        if let Some(rx) = &self.media.video_rx {
+            if let Ok((key, res)) = rx.try_recv() {
+                self.media.video_rx = None;
+                self.media.video_loading = false;
+                if self.media.loaded_key.as_ref() == Some(&key) {
+                    match res {
+                        Ok(frames) if !frames.is_empty() => {
+                            self.media.video_frames = frames;
+                            self.media.frame_idx = 0;
+                            self.media.playing = true;
+                            self.media.last_frame = Instant::now();
+                            self.media.preview_note = None;
+                        }
+                        Ok(_) => {
+                            self.media.preview_note = Some("No frames extracted; press [o] Open to play in OS viewer".into());
+                        }
+                        Err(e) => {
+                            self.media.preview_note = Some(format!("{e}  (press [o] Open to play in OS viewer)"));
+                        }
+                    }
+                }
+                dirty = true;
+            }
+        }
+        if self.mode == Mode::Media
+            && self.media.playing
+            && !self.media.video_frames.is_empty()
+            && self.media.last_frame.elapsed() >= Duration::from_millis(125)
+        {
+            self.media.frame_idx = (self.media.frame_idx + 1) % self.media.video_frames.len();
+            self.media.last_frame = Instant::now();
+            dirty = true;
+        }
         let busy = self.is_busy();
-        let live_anim = matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_));
+        let live_anim = matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_) | Mode::Media);
         if busy || live_anim {
             self.tick = self.tick.wrapping_add(1);
             dirty = true;
@@ -2701,6 +2852,7 @@ impl App {
         self.refreshing.load(Ordering::Relaxed)
             || self.source.status().syncing
             || self.active_remote_pull.as_ref().map_or(false, |p| p.syncing.load(Ordering::Relaxed))
+            || self.media.video_loading
             || self.spinner_hold > 0
             || self.pulling_label.is_some()
     }
@@ -3258,6 +3410,237 @@ impl App {
         self.set_toast(format!("✓ Deleted pane \"{title}\""), false);
     }
 
+    fn media_groups(&self) -> Vec<MediaGroup> {
+        let active_runs: Vec<&RunInfo> = if !self.selected.is_empty() {
+            self.runs.iter().filter(|r| self.selected.contains(&r.run_dir)).collect()
+        } else {
+            self.runs.iter().collect()
+        };
+        let mut by_key: BTreeMap<(String, String, String), Vec<MediaItem>> = BTreeMap::new();
+        for r in active_runs {
+            for m in &r.media {
+                by_key
+                    .entry((r.id.clone(), m.metric.clone(), r.run_dir.clone()))
+                    .or_default()
+                    .push(m.clone());
+            }
+        }
+        by_key
+            .into_iter()
+            .map(|((run_id, metric, run_dir), mut items)| {
+                items.sort_by_key(|m| (m.step, m.wall_ms));
+                MediaGroup { run_dir, run_id, metric, items }
+            })
+            .collect()
+    }
+
+    fn current_media_entry(&mut self) -> Option<(String, String, MediaItem, usize)> {
+        let groups = self.media_groups();
+        if groups.is_empty() {
+            self.media.tag_idx = 0;
+            self.media.step_idx = 0;
+            return None;
+        }
+        if self.media.tag_idx >= groups.len() {
+            self.media.tag_idx = groups.len() - 1;
+        }
+        let g = &groups[self.media.tag_idx];
+        if g.items.is_empty() {
+            return None;
+        }
+        if self.media.step_idx >= g.items.len() {
+            self.media.step_idx = g.items.len() - 1;
+        }
+        Some((g.run_dir.clone(), g.run_id.clone(), g.items[self.media.step_idx].clone(), g.items.len()))
+    }
+
+    fn ensure_media_loaded(&mut self) {
+        let Some((run_dir, _run_id, item, _total)) = self.current_media_entry() else {
+            self.media.loaded_key = None;
+            self.media.preview_png = None;
+            self.media.video_frames.clear();
+            self.media.playing = false;
+            return;
+        };
+        let key = (run_dir.clone(), item.rel_path.clone(), item.step);
+        if self.media.loaded_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.media.loaded_key = Some(key.clone());
+        self.media.preview_png = None;
+        self.media.video_frames.clear();
+        self.media.frame_idx = 0;
+        self.media.playing = false;
+        self.media.video_loading = false;
+        self.media.video_rx = None;
+        self.media.preview_note = None;
+
+        let raw = self
+            .source
+            .store()
+            .lock()
+            .ok()
+            .and_then(|s| s.read_media(&run_dir, &item.rel_path).ok());
+        let Some(bytes) = raw else {
+            self.media.preview_note = Some("Could not read/decrypt media file".into());
+            return;
+        };
+        let mime = item.mime.to_ascii_lowercase();
+        if mime == "image/png" {
+            self.media.preview_png = Some(bytes);
+        } else if mime == "image/jpeg" || mime == "image/jpg" || mime == "image/webp" {
+            let ext = mime_to_ext(&mime);
+            let h = stable_hash_hex(&format!("{run_dir}:{}:{}", item.rel_path, item.step));
+            let dir = env::temp_dir().join(format!("tt-img-{h}"));
+            let _ = fs::create_dir_all(&dir);
+            let src = dir.join(format!("src.{ext}"));
+            let dst = dir.join("out.png");
+            if fs::write(&src, &bytes).is_ok() {
+                let ok_sips = Command::new("sips")
+                    .args(["-s", "format", "png"])
+                    .arg(&src)
+                    .arg("--out")
+                    .arg(&dst)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                let ok = if ok_sips {
+                    true
+                } else {
+                    Command::new("ffmpeg")
+                        .args(["-v", "error", "-y", "-i"])
+                        .arg(&src)
+                        .arg(&dst)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                };
+                if ok {
+                    if let Ok(png) = fs::read(&dst) {
+                        self.media.preview_png = Some(png);
+                        return;
+                    }
+                }
+            }
+            self.media.preview_note = Some("Install ffmpeg/sips for inline preview, or press [o] Open".into());
+        } else if mime.starts_with("video/") || mime == "image/gif" {
+            let ext = mime_to_ext(&mime);
+            let h = stable_hash_hex(&format!("{run_dir}:{}:{}", item.rel_path, item.step));
+            let dir = env::temp_dir().join(format!("tt-vid-{h}"));
+            let (tx, rx) = mpsc::channel();
+            self.media.video_loading = true;
+            self.media.video_rx = Some(rx);
+            thread::spawn(move || {
+                let res = (|| -> Result<Vec<Vec<u8>>, String> {
+                    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let src = dir.join(format!("src.{ext}"));
+                    fs::write(&src, &bytes).map_err(|e| e.to_string())?;
+                    let pat = dir.join("f_%04d.png");
+                    let status = Command::new("ffmpeg")
+                        .args(["-v", "error", "-y", "-i"])
+                        .arg(&src)
+                        .args(["-vf", "fps=8,scale='min(960,iw)':-2", "-frames:v", "48"])
+                        .arg(&pat)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map_err(|_| "ffmpeg not found".to_string())?;
+                    if !status.success() {
+                        return Err("ffmpeg could not decode video".into());
+                    }
+                    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+                        .map_err(|e| e.to_string())?
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map_or(false, |n| n.starts_with("f_") && n.ends_with(".png"))
+                        })
+                        .collect();
+                    paths.sort();
+                    let mut frames = Vec::with_capacity(paths.len());
+                    for p in paths {
+                        if let Ok(b) = fs::read(&p) {
+                            frames.push(b);
+                        }
+                    }
+                    Ok(frames)
+                })();
+                let _ = tx.send((key, res));
+            });
+        } else {
+            self.media.preview_note = Some(format!("Unsupported inline MIME '{mime}' — press [o] Open or [s] Save"));
+        }
+    }
+
+    fn media_open_external(&mut self) {
+        let Some((run_dir, run_id, item, _)) = self.current_media_entry() else {
+            self.set_toast("No media selected", true);
+            return;
+        };
+        let bytes = match self.source.store().lock().ok().and_then(|s| s.read_media(&run_dir, &item.rel_path).ok()) {
+            Some(b) => b,
+            None => {
+                self.set_toast("Could not read media file", true);
+                return;
+            }
+        };
+        let ext = mime_to_ext(&item.mime);
+        let fname = format!(
+            "tt-media-{}-{}-s{}.{ext}",
+            sanitize_filename(&run_id),
+            sanitize_filename(&item.metric),
+            item.step
+        );
+        let path = env::temp_dir().join(fname);
+        if let Err(e) = fs::write(&path, &bytes) {
+            self.set_toast(format!("open failed: {e}"), true);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        match Command::new(opener)
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.set_toast(format!("✓ Opened {} in OS viewer", path.display()), false),
+            Err(e) => self.set_toast(format!("{opener} failed: {e}"), true),
+        }
+    }
+
+    fn media_save_file(&mut self) {
+        let Some((run_dir, run_id, item, _)) = self.current_media_entry() else {
+            self.set_toast("No media selected", true);
+            return;
+        };
+        let bytes = match self.source.store().lock().ok().and_then(|s| s.read_media(&run_dir, &item.rel_path).ok()) {
+            Some(b) => b,
+            None => {
+                self.set_toast("Could not read media file", true);
+                return;
+            }
+        };
+        let ext = mime_to_ext(&item.mime);
+        let fname = format!(
+            "./{}_{}_step{}.{ext}",
+            sanitize_filename(&run_id),
+            sanitize_filename(&item.metric),
+            item.step
+        );
+        match fs::write(&fname, &bytes) {
+            Ok(()) => self.set_toast(format!("✓ Saved {fname} ({} bytes)", bytes.len()), false),
+            Err(e) => self.set_toast(format!("save failed: {e}"), true),
+        }
+    }
+
     fn open_error_modal(&mut self) {
         self.mode = Mode::ErrorModal { scroll: 0 };
     }
@@ -3341,6 +3724,26 @@ impl App {
                 }
             }
             ActionBtn::RunUpdate => self.start_silent_update(),
+            ActionBtn::MediaPrevStep => {
+                self.media.step_idx = self.media.step_idx.saturating_sub(1);
+                self.ensure_media_loaded();
+            }
+            ActionBtn::MediaNextStep => {
+                if let Some((_, _, _, total)) = self.current_media_entry() {
+                    if total > 0 {
+                        self.media.step_idx = (self.media.step_idx + 1).min(total - 1);
+                        self.ensure_media_loaded();
+                    }
+                }
+            }
+            ActionBtn::MediaPlayPause => {
+                if !self.media.video_frames.is_empty() {
+                    self.media.playing = !self.media.playing;
+                    self.media.last_frame = Instant::now();
+                }
+            }
+            ActionBtn::MediaOpen => self.media_open_external(),
+            ActionBtn::MediaSave => self.media_save_file(),
         }
         // Record flash timestamp AFTER synchronous actions (e.g. Copy/PNG export) finish
         self.flash_btn = Some((btn, Instant::now()));
@@ -3361,6 +3764,7 @@ impl App {
                     | SlashCmd::Unfold(_)
                     | SlashCmd::Delete
                     | SlashCmd::Diff
+                    | SlashCmd::Media
                     | SlashCmd::Ema(_)
                     | SlashCmd::Preempted
                     | SlashCmd::Render(_)
@@ -3578,6 +3982,14 @@ impl App {
                     self.set_toast("Need at least 2 runs to diff", true);
                 } else {
                     self.mode = Mode::Diff { scroll: 0 };
+                }
+            }
+            Ok(SlashCmd::Media) => {
+                if self.runs.is_empty() {
+                    self.set_toast("No runs loaded", true);
+                } else {
+                    self.mode = Mode::Media;
+                    self.ensure_media_loaded();
                 }
             }
             Ok(SlashCmd::Ema(v)) => { self.ema = v; self.set_toast(format!("✓ EMA → {v:.2}"), false); }
@@ -3876,6 +4288,18 @@ impl App {
                         return;
                     }
                 }
+                if let Some(ml) = self.hits.media_list {
+                    if rect_contains(ml, x, y) {
+                        let clicked = self.media.list_scroll + (y - ml.y) as usize;
+                        let groups = self.media_groups();
+                        if clicked < groups.len() {
+                            self.media.tag_idx = clicked;
+                            self.media.step_idx = groups[clicked].items.len().saturating_sub(1);
+                            self.ensure_media_loaded();
+                        }
+                        return;
+                    }
+                }
                 if let Some(rec) = self.hits.recent_list {
                     if rect_contains(rec, x, y) {
                         let idx = (y - rec.y) as usize;
@@ -3971,6 +4395,12 @@ impl App {
                     }
                 } else if let Mode::ErrorModal { scroll } = self.mode {
                     self.mode = Mode::ErrorModal { scroll: scroll.saturating_sub(3) };
+                } else if self.mode == Mode::Media {
+                    if self.media.tag_idx > 0 {
+                        self.media.tag_idx -= 1;
+                        self.media.step_idx = 0;
+                        self.ensure_media_loaded();
+                    }
                 } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
@@ -4015,6 +4445,13 @@ impl App {
                     }
                 } else if let Mode::ErrorModal { scroll } = self.mode {
                     self.mode = Mode::ErrorModal { scroll: scroll.saturating_add(3) };
+                } else if self.mode == Mode::Media {
+                    let count = self.media_groups().len();
+                    if count > 0 && self.media.tag_idx + 1 < count {
+                        self.media.tag_idx += 1;
+                        self.media.step_idx = 0;
+                        self.ensure_media_loaded();
+                    }
                 } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
@@ -4711,6 +5148,48 @@ impl App {
                 _ if ctrl_d => self.mode = Mode::Diff { scroll: scroll.saturating_add(6) },
                 _ => {}
             },
+            Mode::Media => match key.code {
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') => {
+                    self.media.playing = false;
+                    self.mode = Mode::Workspace;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.media.tag_idx > 0 {
+                        self.media.tag_idx -= 1;
+                        self.media.step_idx = 0;
+                        self.ensure_media_loaded();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let count = self.media_groups().len();
+                    if count > 0 && self.media.tag_idx + 1 < count {
+                        self.media.tag_idx += 1;
+                        self.media.step_idx = 0;
+                        self.ensure_media_loaded();
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.media.step_idx = self.media.step_idx.saturating_sub(1);
+                    self.ensure_media_loaded();
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some((_, _, _, total)) = self.current_media_entry() {
+                        if total > 0 {
+                            self.media.step_idx = (self.media.step_idx + 1).min(total - 1);
+                            self.ensure_media_loaded();
+                        }
+                    }
+                }
+                KeyCode::Char(' ') => {
+                    if !self.media.video_frames.is_empty() {
+                        self.media.playing = !self.media.playing;
+                        self.media.last_frame = Instant::now();
+                    }
+                }
+                KeyCode::Char('o') => self.media_open_external(),
+                KeyCode::Char('s') => self.media_save_file(),
+                _ => {}
+            },
             Mode::ThemePicker { themes, idx, prev } => match key.code {
                 KeyCode::Up => {
                     let next = idx.saturating_sub(1);
@@ -4829,7 +5308,11 @@ impl App {
             && !self.help_open
             && !matches!(
                 self.mode,
-                Mode::SshAuth | Mode::ErrorModal { .. } | Mode::ConfigTable { .. } | Mode::RunDetail { .. }
+                Mode::SshAuth
+                    | Mode::ErrorModal { .. }
+                    | Mode::ConfigTable { .. }
+                    | Mode::RunDetail { .. }
+                    | Mode::Media
             )
             && !self.selected.is_empty()
             && match self.render_mode {
@@ -4844,6 +5327,7 @@ impl App {
         self.last_cols = area.width;
         self.hits = Hitboxes::default();
         self.kitty_plots.clear();
+        self.kitty_media = None;
 
         // Fill root canvas background cleanly
         f.render_widget(
@@ -4884,6 +5368,7 @@ impl App {
                     self.draw_run_detail(f, body_area, &run_dir, scroll, from_table);
                 }
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
+                Mode::Media => self.draw_media(f, body_area),
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
                 Mode::ErrorModal { scroll } => self.draw_error_modal(f, body_area, scroll),
@@ -5067,7 +5552,14 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        let right = if self.is_busy() {
+        let right = if self.updating {
+            let sp = SPINNER[self.tick % SPINNER.len()];
+            let pct = self.update_progress.lock().map(|p| p.0).unwrap_or(0);
+            Some(Span::styled(
+                format!("{sp} Updating {pct:3}%  "),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+        } else if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
             let remote_syncing = self
                 .active_remote_pull
@@ -6383,6 +6875,231 @@ impl App {
         }
     }
 
+    fn draw_media(&mut self, f: &mut Frame, area: Rect) {
+        self.ensure_media_loaded();
+        let groups = self.media_groups();
+        if groups.is_empty() {
+            let block = Block::default()
+                .title(Span::styled(
+                    " Media Viewer  (Esc back) ",
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(self.theme.border))
+                .padding(Padding::new(2, 2, 1, 1))
+                .style(Style::default().bg(self.theme.surface_bg));
+            let msg = vec![
+                Line::from(Span::styled(
+                    "No logged images or videos found in the selected runs.",
+                    Style::default().fg(self.theme.fg),
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    "Log images with run.log_image(...) / wandb.Image or videos with run.log_video(...) / wandb.Video.",
+                    Style::default().fg(self.theme.muted),
+                )),
+            ];
+            f.render_widget(Paragraph::new(msg).block(block), area);
+            return;
+        }
+
+        let left_w = ((area.width as usize * 32) / 100).max(24).min(42) as u16;
+        let panes = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(left_w), Constraint::Min(30)])
+            .split(area);
+
+        let left_block = Block::default()
+            .title(Span::styled(
+                format!(" Media ({}) ", groups.len()),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.border_focus))
+            .padding(Padding::new(1, 1, 0, 0))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let left_inner = left_block.inner(panes[0]);
+        f.render_widget(left_block, panes[0]);
+        self.hits.media_list = Some(left_inner);
+
+        let vis_h = left_inner.height as usize;
+        self.media.list_scroll = clamp_scroll(self.media.tag_idx, self.media.list_scroll, groups.len(), vis_h);
+        let name_w = left_inner.width.saturating_sub(11) as usize;
+        let list_items: Vec<ListItem> = groups
+            .iter()
+            .enumerate()
+            .skip(self.media.list_scroll)
+            .take(vis_h.max(1))
+            .map(|(i, g)| {
+                let sel = i == self.media.tag_idx;
+                let ptr = if sel { "▎ " } else { "  " };
+                let is_vid = g
+                    .items
+                    .first()
+                    .map_or(false, |m| m.mime.starts_with("video/") || m.mime == "image/gif");
+                let badge = if is_vid { "vid" } else { "img" };
+                let label = format!("{} / {}", g.run_id, g.metric);
+                let line = Line::from(vec![
+                    Span::styled(ptr, Style::default().fg(self.theme.accent)),
+                    Span::styled(
+                        format!("{:<width$}", truncate(&label, name_w), width = name_w),
+                        if sel {
+                            Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(self.theme.fg)
+                        },
+                    ),
+                    Span::styled(
+                        format!(" {badge} {:>2}", g.items.len()),
+                        Style::default().fg(self.theme.muted),
+                    ),
+                ]);
+                let item = ListItem::new(line);
+                if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
+            })
+            .collect();
+        f.render_widget(List::new(list_items).style(Style::default().bg(self.theme.surface_bg)), left_inner);
+
+        let g = &groups[self.media.tag_idx.min(groups.len() - 1)];
+        let item = &g.items[self.media.step_idx.min(g.items.len() - 1)];
+        let is_video = item.mime.starts_with("video/") || item.mime == "image/gif";
+        let right_block = Block::default()
+            .title(Span::styled(
+                format!(
+                    " {} / {}   step {} ({}/{}) ",
+                    g.run_id,
+                    g.metric,
+                    item.step,
+                    self.media.step_idx + 1,
+                    g.items.len()
+                ),
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .padding(Padding::new(1, 1, 0, 0))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let right_inner = right_block.inner(panes[1]);
+        f.render_widget(right_block, panes[1]);
+
+        let rparts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(right_inner);
+
+        let state_str = if is_video {
+            if self.media.video_loading {
+                format!("{} extracting frames...", SPINNER[self.tick % SPINNER.len()])
+            } else if !self.media.video_frames.is_empty() {
+                format!(
+                    "{} frame {}/{}",
+                    if self.media.playing { "▶ playing" } else { "⏸ paused" },
+                    self.media.frame_idx + 1,
+                    self.media.video_frames.len()
+                )
+            } else {
+                "video".into()
+            }
+        } else {
+            item.mime.clone()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{}  ", item.rel_path), Style::default().fg(self.theme.muted)),
+                Span::styled(state_str, Style::default().fg(self.theme.accent)),
+            ]))
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            rparts[0],
+        );
+
+        let png_bytes: Option<Vec<u8>> = if is_video {
+            self.media.video_frames.get(self.media.frame_idx).cloned()
+        } else {
+            self.media.preview_png.clone()
+        };
+        let kitty_ok = !self.theme.no_color && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
+        if kitty_ok {
+            if let Some(png) = png_bytes {
+                self.kitty_media = Some((rparts[1], png));
+            } else {
+                let note = self
+                    .media
+                    .preview_note
+                    .as_deref()
+                    .unwrap_or(if self.media.video_loading {
+                        "Extracting video frames via ffmpeg..."
+                    } else {
+                        "Press [o] Open to view in native OS viewer or [s] Save."
+                    });
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::default(),
+                        Line::from(Span::styled(note, Style::default().fg(self.theme.muted))),
+                    ])
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(self.theme.surface_focus_bg)),
+                    rparts[1],
+                );
+            }
+        } else {
+            let note = self
+                .media
+                .preview_note
+                .as_deref()
+                .unwrap_or("Terminal does not advertise Kitty graphics — press [o] Open to view or [s] Save.");
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::default(),
+                    Line::from(Span::styled(
+                        format!("{}  ({})  step {}", g.metric, item.mime, item.step),
+                        Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::default(),
+                    Line::from(Span::styled(note, Style::default().fg(self.theme.muted))),
+                ])
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(self.theme.surface_focus_bg)),
+                rparts[1],
+            );
+        }
+
+        let mut pill_defs: Vec<(ActionBtn, String, bool)> = vec![
+            (ActionBtn::MediaPrevStep, " [←] Prev ".into(), false),
+            (ActionBtn::MediaNextStep, " [→] Next ".into(), false),
+        ];
+        if is_video {
+            pill_defs.push((
+                ActionBtn::MediaPlayPause,
+                if self.media.playing { " [Space] Pause ".into() } else { " [Space] Play ".into() },
+                self.media.playing,
+            ));
+        }
+        pill_defs.push((ActionBtn::MediaOpen, " [o] Open ".into(), false));
+        pill_defs.push((ActionBtn::MediaSave, " [s] Save ".into(), false));
+        pill_defs.push((ActionBtn::Back, " [Esc] Back ".into(), false));
+
+        let pills = layout_action_pills(rparts[2], &pill_defs);
+        for (act, lbl, active, r) in pills {
+            self.hits.buttons.push((act, r));
+            let st = if active {
+                Style::default()
+                    .fg(self.theme.surface_focus_bg)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.fg).bg(self.theme.row_hi_bg)
+            };
+            f.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), r);
+        }
+    }
+
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
         let runs = self.active_runs(4);
         let block = Block::default()
@@ -6877,6 +7594,7 @@ impl App {
                     ("/filter", "/filter [expr|reset]", "Filter runs by name, tag, config, status, regex", "/filter name:llama  /filter reset"),
                     ("/show", "/show <run>", "Inspect run config, summary & metrics", "/show exp-01"),
                     ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
+                    ("/media", "/media", "Browse logged images & videos (Kitty + OS viewer)", "/media"),
                     ("/plot", "/plot <metric>", "Open a metric fullscreen", "/plot train/loss"),
                     ("/newplot", "/newplot <y> [x]", "Add custom X/Y plot pane", "/newplot train/loss train/tokens"),
                     ("/fold", "/fold [section|all]", "Fold a plot section (or press z / Z)", "/fold sys"),
@@ -7031,7 +7749,24 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
-        let line = if self.delete_mode {
+        let line = if self.updating {
+            let sp = SPINNER[self.tick % SPINNER.len()];
+            let (pct, stage) = self
+                .update_progress
+                .lock()
+                .map(|p| p.clone())
+                .unwrap_or_else(|_| (0, "updating".into()));
+            let bar_w = 20usize;
+            let filled = ((pct as usize).min(100) * bar_w) / 100;
+            let empty = bar_w.saturating_sub(filled);
+            Line::from(vec![
+                Span::styled(format!(" {sp} Updating tinytrack  "), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled("█".repeat(filled), Style::default().fg(self.theme.accent)),
+                Span::styled("░".repeat(empty), Style::default().fg(self.theme.muted)),
+                Span::styled(format!("  {pct:3}%  "), Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
+                Span::styled(stage, Style::default().fg(self.theme.muted)),
+            ])
+        } else if self.delete_mode {
             Line::from(Span::styled(
                 " Delete mode  arrows select pane  Enter or click to delete  Esc cancel",
                 Style::default().fg(Color::Rgb(239, 68, 68)).add_modifier(Modifier::BOLD),
@@ -7094,6 +7829,28 @@ fn wrapped_visual_lines(lines: &[Line<'_>], width: u16) -> usize {
         }
     }
     total
+}
+
+fn mime_to_ext(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        _ => "bin",
+    }
+}
+
+fn stable_hash_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 fn sanitize_filename(s: &str) -> String {
@@ -7195,6 +7952,19 @@ pub fn run_tui(
                         kp.rect.width as usize,
                         kp.rect.height as usize,
                     ));
+                }
+                if let Some((rect, ref png)) = app.kitty_media {
+                    if rect.width >= 6
+                        && rect.height >= 3
+                        && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
+                    {
+                        kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
+                        kbuf.push_str(&kitty_transmit_png(
+                            png,
+                            rect.width as usize,
+                            rect.height as usize,
+                        ));
+                    }
                 }
                 if app.cmd_mode {
                     if let Some(ib) = app.hits.input_box {
@@ -7317,6 +8087,11 @@ mod tests {
         assert!(cmd_takes_args("/wandb"));
         assert!(!cmd_takes_args("/ls"));
         assert!(!cmd_takes_args("/diff"));
+        assert_eq!(parse_slash_command("/media").unwrap(), SlashCmd::Media);
+        assert_eq!(parse_slash_command("/images").unwrap(), SlashCmd::Media);
+        assert_eq!(parse_slash_command("/videos").unwrap(), SlashCmd::Media);
+        let kpng = kitty_transmit_png(b"\x89PNG\r\n\x1a\n", 40, 12);
+        assert!(kpng.contains("a=T,f=100,c=40,r=12,q=2,C=1"));
         assert!(!cmd_takes_args("/quit"));
     }
 

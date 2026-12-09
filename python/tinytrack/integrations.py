@@ -13,7 +13,7 @@ try:
 except Exception:
     _TrainerCallbackBase = object
 
-__all__ = ["SummaryWriter", "TinyTrackCallback", "VerlLogger", "wandb"]
+__all__ = ["SummaryWriter", "TinyTrackCallback", "VerlLogger", "Video", "wandb"]
 
 
 class TinyTrackCallback(_TrainerCallbackBase):
@@ -153,6 +153,27 @@ class _WandbImage:
             raise TypeError(f"unsupported wandb.Image data type: {type(data).__name__}")
 
 
+class Video:
+    """Drop-in replacement for `wandb.Video` (accepts bytes or file path)."""
+
+    def __init__(
+        self,
+        data_or_path: Any,
+        caption: Optional[str] = None,
+        format: Optional[str] = None,
+        mime: Optional[str] = None,
+    ) -> None:
+        self.caption = caption
+        self.data_or_path = data_or_path
+        if mime is not None:
+            self.mime: Optional[str] = mime
+        elif format is not None:
+            fmt = format.lower().lstrip(".")
+            self.mime = "image/gif" if fmt == "gif" else f"video/{fmt}"
+        else:
+            self.mime = None
+
+
 class _WandbRun:
     """Drop-in run handle returned by `from tinytrack import wandb; wandb.init(...)`."""
 
@@ -186,6 +207,8 @@ class _WandbRun:
         for k, v in data.items():
             if isinstance(v, _WandbImage):
                 self._run.log_image(str(k), v.data, step=cur_step, mime=v.mime)
+            elif isinstance(v, Video):
+                self._run.log_video(str(k), v.data_or_path, step=cur_step, mime=v.mime)
             else:
                 scalars[k] = v
         if scalars:
@@ -211,6 +234,7 @@ class _WandbShim:
     """1-line W&B drop-in: replace `import wandb` with `from tinytrack import wandb`."""
 
     Image = _WandbImage
+    Video = Video
 
     def __init__(self) -> None:
         self.run: Optional[_WandbRun] = None

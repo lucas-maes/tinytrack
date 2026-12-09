@@ -1545,9 +1545,16 @@ pub fn check_newer_release() -> Option<String> {
     is_newer_version(&tag, env!("CARGO_PKG_VERSION")).then_some(tag)
 }
 
-fn run_update_opts(use_main: bool, verbose: bool) -> std::io::Result<String> {
+/// Update `tinytrack` & `tt` from GitHub while reporting smooth `(pct, stage)` progress
+/// without printing raw compiler logs (unless `verbose == true`).
+pub fn run_update_with_progress<F: FnMut(u8, &str)>(
+    main_branch: bool,
+    verbose: bool,
+    mut on_progress: F,
+) -> std::io::Result<String> {
     let mut args: Vec<String> = vec!["install".into(), "--git".into(), GITHUB_REPO_URL.into()];
-    let label = if use_main {
+    on_progress(5, "checking release");
+    let label = if main_branch {
         if verbose {
             println!("Updating tinytrack from main branch...");
         }
@@ -1585,36 +1592,69 @@ fn run_update_opts(use_main: bool, verbose: bool) -> std::io::Result<String> {
                 format!("cargo install failed ({status})"),
             ));
         }
-    } else {
-        args.push("--quiet".into());
-        let out = std::process::Command::new("cargo")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()?;
-        if !out.status.success() {
-            let err_line = String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("cargo install failed ({})", out.status));
-            return Err(std::io::Error::new(std::io::ErrorKind::Other, err_line));
+        on_progress(100, "done");
+        return Ok(label);
+    }
+
+    on_progress(10, "fetching repo");
+    let mut child = std::process::Command::new("cargo")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let mut pct: u8 = 10;
+    let mut compiling_n: u16 = 0;
+    let mut last_err_line: Option<String> = None;
+
+    if let Some(stderr) = child.stderr.take() {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            last_err_line = Some(trimmed.to_string());
+            if trimmed.starts_with("Updating") {
+                pct = pct.max(10);
+                on_progress(pct, "fetching repo");
+            } else if trimmed.starts_with("Downloading") || trimmed.starts_with("Downloaded") {
+                pct = pct.max(22);
+                on_progress(pct, "downloading crates");
+            } else if trimmed.starts_with("Compiling") {
+                compiling_n = compiling_n.saturating_add(1);
+                let comp_pct = 25 + ((compiling_n * 67) / 45).min(67) as u8;
+                pct = pct.max(comp_pct).min(92);
+                on_progress(pct, "compiling");
+            } else if trimmed.starts_with("Finished") {
+                pct = pct.max(95);
+                on_progress(pct, "finalizing");
+            } else if trimmed.starts_with("Installing") || trimmed.starts_with("Replacing") {
+                pct = pct.max(98);
+                on_progress(pct, "installing");
+            }
         }
     }
+
+    let status = child.wait()?;
+    if !status.success() {
+        let msg = last_err_line.unwrap_or_else(|| format!("cargo install failed ({status})"));
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, msg));
+    }
+    on_progress(100, "done");
     Ok(label)
 }
 
 /// Silently update `tinytrack` & `tt` to the latest stable GitHub release (hiding compiler output).
 pub fn run_update_silent() -> std::io::Result<String> {
-    run_update_opts(false, false)
+    run_update_with_progress(false, false, |_, _| {})
 }
 
 /// Update `tinytrack` & `tt` to the latest stable GitHub release silently by default.
 pub fn run_update() -> std::io::Result<String> {
-    let label = run_update_opts(false, false)?;
+    let label = run_update_silent()?;
     Ok(format!("Updated tinytrack to {label}"))
 }
 
@@ -1632,15 +1672,35 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    if !verbose {
-        println!(
-            "Updating tinytrack{}...",
-            if use_main { " (main)" } else { "" }
-        );
+    if verbose {
+        let label = run_update_with_progress(use_main, true, |_, _| {}).map_err(|e| e.to_string())?;
+        println!("✓ Updated tinytrack to {label}");
+        return Ok(());
     }
-    let label = run_update_opts(use_main, verbose).map_err(|e| e.to_string())?;
-    println!("✓ Updated tinytrack to {label}");
-    Ok(())
+
+    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let mut spin_idx = 0usize;
+    let res = run_update_with_progress(use_main, false, |pct, stage| {
+        let filled = ((pct as usize) * 20) / 100;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+        let sp = SPINNER[spin_idx % SPINNER.len()];
+        spin_idx = spin_idx.wrapping_add(1);
+        print!("\r\x1b[K{sp} Updating tinytrack  [{bar}] {:>3}%  {stage}", pct);
+        let _ = std::io::stdout().flush();
+    });
+    match res {
+        Ok(label) => {
+            println!(
+                "\r\x1b[K✓ Updated tinytrack to {label}  [{}] 100%",
+                "█".repeat(20)
+            );
+            Ok(())
+        }
+        Err(e) => {
+            println!();
+            Err(e.to_string())
+        }
+    }
 }
 
 fn cmd_theme(args: &[String]) -> Result<(), String> {
