@@ -4,8 +4,8 @@
 
 ## Built-in Themes
 
-- **`paper`** (default) — Warm paper white (`#fcfefb`), slate ink (`#3e4952`), hairline borders, editorial curve palette
-- **`midnight`** — Sleek dark slate (`#111318`)
+- **`midnight`** (default) — Matte-black (`#121212`), subtle `#2f2f2f` hairlines, crisp `#f0f0f0` ink, warm amber accents, vivid editorial curve palette
+- **`paper`** — Warm paper white (`#fcfefb`), slate ink (`#3e4952`), hairline borders (`/theme paper`)
 - **`terminal`** — High-contrast monochrome dark (`#0d0f12`)
 - **`nord`** — Arctic slate blue (`#2e3440`)
 - **`gruvbox`** — Warm retro dark (`#282828`)

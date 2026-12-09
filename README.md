@@ -26,12 +26,13 @@ with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 6
     run.summary({"best_val_loss": best_val})
 ```
 
-Launch the interactive terminal harness (`/` slash commands, live Braille plots, sparklines, themes, and W&B/SwanLab converters):
+Launch the interactive terminal harness (`/` slash commands with inline ghost-text autocomplete, smooth Kitty Graphics / Braille plots, `/select` filtering, themes, and W&B/SwanLab converters):
 
 ```bash
 tt                                                    # interactive TUI (local ./runs)
-tt --ssh user@cluster:/shared/runs                    # live remote cluster (keys stay local)
+tt ssh user@cluster:/shared/runs                      # live remote cluster (password & 2FA push supported)
 tt convert wandb entity/project/run_id                # pull & convert W&B / SwanLab runs
+tt update                                             # self-update tinytrack / tt
 ```
 
 Enable XChaCha20-Poly1305 encryption at rest (same env var for trainer, TUI, and Web UI):
@@ -55,12 +56,12 @@ tt ui --ssh user@cluster --dir /shared/runs
 
 ### Why tinytrack
 
-- **Terminal-first.** Interactive `tt` harness with live `/` slash-command autocomplete, 2×4 Braille curves, sparklines, and customizable JSON themes.
+- **Terminal-first.** Interactive `tt` harness with smooth 2px anti-aliased Kitty Graphics plots (auto-enabled on Ghostty/Kitty/WezTerm, Braille fallback), inline `/` ghost-text autocomplete, `/select` config/tag/regex filtering, and customizable JSON themes.
 - **Filesystem-simple, cluster-safe.** Append-only single-writer files — zero SQLite locks, safe on NFS, Lustre, GPFS, and local SSDs.
 - **Encrypted at rest.** Per-file XChaCha20-Poly1305 + keyed BLAKE3 folder hashing; torn writes from `SIGKILL` recover cleanly.
 - **No preemption sawtooths.** Resuming `id="exp-42"` appends a new attempt and stitches curves automatically (last-attempt-wins).
-- **Live SSH viewing.** Stream encrypted runs from any remote cluster via `--ssh` — zero remote install, keys never leave your laptop.
-- **Minimalist & hackable.** 4 core Rust crates, zero async/tokio, single embedded `ui/index.html`.
+- **Live SSH viewing.** Stream encrypted runs from any remote cluster via `tt ssh` (`ControlPersist=12h` supports password & Duo 2FA push clusters) — zero remote install, keys never leave your laptop.
+- **Agent-ready & hackable.** `tt query`, `tt export-plot`, `GET /api/export`, and `tinytrack.open()` Python read API; minimal Rust core, single embedded `ui/index.html`.
 
 ### Docs
 

@@ -77,7 +77,7 @@ tt ui --ssh "ssh -J bastion user@cluster" --dir /shared/runs
 CLI flags:
 - `--dir <path>` — Local runs directory or remote path when `--ssh` is set (default: `TINYTRACK_DIR` or `./runs`).
 - `--host <addr>` / `--port <u16>` — Bind address and port (default: `127.0.0.1:8080`).
-- `--ssh <spec>` — Optional remote SSH spec (`user@host:/remote/path`, `user@host` with `--dir`, or a full ssh command such as `"ssh -J bastion -i ~/.ssh/id user@host"`). Nothing needs to be installed on the remote cluster; encrypted files are incrementally synced to a local cache and decrypted strictly on your local machine.
+- `--ssh <spec>` — Optional remote SSH spec (`user@host:/remote/path`, `user@host` with `--dir`, or a full ssh command such as `"ssh -J bastion -i ~/.ssh/id user@host"`). Nothing needs to be installed on the remote cluster; interactive SSH `ControlMaster` (`ControlPersist=12h`) handles password & Duo 2FA push clusters once, and encrypted files are incrementally synced to a local cache and decrypted strictly on your local machine.
 - `--sync-secs <u64>` — Background SSH sync interval in seconds (default: `3`).
 - `--dev-ui <path>` — Serve an HTML file from disk on every request instead of the embedded UI.
 

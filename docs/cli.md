@@ -26,52 +26,59 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 
 ### Navigation
 
-- `↑` / `↓` or `j` / `k` — Navigate runs or metrics
-- `Space` — Toggle run selection for multi-run comparison / plots
-- `Enter` — Focus run (config, summary, and inline sparklines) or open a metric's Braille plot
-- `p` / `d` — Jump to Braille Plot or Config Diff view
+- `↑` / `↓` or `j` / `k` — Navigate runs, metrics, or plot grid (mouse wheel & `PgUp`/`PgDn` scroll lists)
+- `←` / `→` or `h` / `l` — Move between Left Runs sidebar and Right Plot Grid (`←` from Runs returns to Home Recent Projects)
+- `Space` — Toggle run selection for multi-run comparison / plots (`a` selects all, `c` clears all, or click `[a] all` `[c] none`)
+- `Enter` — Focus a single run or zoom the focused plot card to fullscreen
+- `p` / `d` — Jump to Plot or Config Diff view
 - `Esc` — Return to previous view or cancel command prompt
-- `/` — Focus the bottom slash-command prompt (`Tab` autocompletes commands, runs, and metrics)
+- `/` — Focus the bottom slash-command prompt with **inline ghost-text autocomplete** (`Tab` or `→` accepts, live theme preview as you browse `/theme`)
 
 ### Slash Commands
 
 | Command | Description |
 | --- | --- |
 | `/ls` (or `/runs`) | Switch to the navigable Runs list |
+| `/select <expr>` | Multi-select runs by `all`, `none`, `tag:...`, `project:...`, `status:...`, config comparisons (`lr=3e-4`, `batch_size>=512`), glob/regex, or `+expr`/`-expr` deltas |
 | `/show <run>` | Inspect a single run's config, summary, and metric sparklines |
-| `/plot <metric>` | Open high-res 2×4 Unicode Braille multi-run chart (autocompletes metrics) |
+| `/plot <metric>` | Open high-res multi-run chart (autocompletes metrics) |
+| `/render <auto\|kitty\|braille\|halfblock>` | Choose plot renderer (smooth 2px anti-aliased Kitty Graphics auto-enabled on Ghostty/Kitty/WezTerm; Braille fallback) |
 | `/diff` | Side-by-side config & latest metric diff for selected runs |
 | `/ema <0.0..0.99>` | Adjust EMA smoothing factor live (hotkey: `e`) |
 | `/xaxis <step\|time\|metric>` | Switch X-axis on the focused plot (supports metric-vs-metric joined by step; hotkey: `x`) |
 | `/yaxis <metric>` | Switch Y-axis metric on the focused plot (hotkey: `y`) |
 | `/rename <title>` | Visually rename the focused plot pane (hotkey: `n`) |
 | `/preempted` | Toggle discarded preemption tails |
-| `/ssh <spec>` | Switch to live remote SSH sync (keys stay local) |
+| `/ssh <spec>` | Switch to live remote SSH sync (interactive `ControlMaster` with `ControlPersist=12h` supports password & Duo 2FA push clusters such as Mila; keys stay local) |
 | `/wandb <entity/project[/run] \| url>` | Pull W&B runs into the active directory and refresh live |
 | `/swanlab <user/project[/exp] \| url>` | Pull SwanLab runs into the active directory and refresh live |
-| `/theme [name]` | List or switch themes live (`Tab` autocompletes theme names) |
+| `/theme [name]` | List or switch themes live with real-time preview (`Tab`/`→` autocompletes) |
 | `/config` | View persisted options and custom themes directory |
 | `/set <key> <val>` | Persist `theme`, `ema`, `sync_secs`, or `show_preempted` |
 | `/dir <path>` | Switch local runs directory |
 | `/export <tsv\|png\|svg\|jsonl> [path]` | Export focused plot to a file (supports `~/` expansion and auto-creates parent directories; hotkeys: `t` TSV, `g` PNG/SVG) |
 | `/ui [port]` | Launch the local web dashboard on a background thread |
 | `/refresh` | Trigger an immediate refresh / SSH sync |
+| `/update` | Self-update `tinytrack` / `tt` in place |
 | `/help` | Toggle keybindings and slash-command help overlay |
 | `/quit` (or `/exit`) | Exit cleanly (always restores terminal state) |
 
 ---
 
-## Scriptable Subcommands
+## Scriptable Subcommands (1:1 Parity with TUI)
 
 All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 
-- **`tt ui`** (aliases `serve`, `server`) — Launch the web dashboard (`--dir`, `--port`, `--ssh`, `--sync-secs`, `--dev-ui`). See [API Reference](api.md#viewer-server-cli--http-api).
+- **`tt ui`** (aliases `serve`, `server`) — Launch the web dashboard (`--dir`, `--port`, `--ssh`, `--sync-secs`, `--dev-ui`). Interactive SSH `ControlMaster` (`ControlPersist=12h`) handles password & Duo 2FA push clusters cleanly. See [API Reference](api.md#viewer-server-cli--http-api).
 - **`tt keygen [--out PATH]`** — Generate a 32-byte XChaCha20-Poly1305 hex key with `0600` permissions (defaults to `~/.tinytrack.key`).
-- **`tt ls [--dir PATH] [--project P] [--json]`** — List runs with status, attempts, metrics, summary, and updated age.
+- **`tt ls` / `tt runs [--dir PATH] [--project P] [--json]`** — List runs with status, attempts, metrics, summary, and updated age.
 - **`tt show <run> [--dir PATH] [--json]`** — Show run metadata, config, attempts, and metrics with `min`/`last`/`max` + 16-char Unicode sparklines.
 - **`tt plot <metric> [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]`** — Render a Unicode Braille multi-run plot (with optional live `--watch`).
 - **`tt diff <run1> <run2> ... [--all] [--json]`** — Side-by-side config diff and latest metric values.
 - **`tt export <run> <metric> [--format tsv|jsonl] [--show-preempted]`** — Stream stitched metric series to stdout.
 - **`tt query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]`** — Agent-friendly JSON query outputting `{ "metric": ..., "runs": { "<id>": [{ "step", "wall_ms", "value" }] } }` to stdout.
 - **`tt export-plot <metric> --out <path.svg|path.png> [--runs r1,r2] [--ema 0.0] [--title "..."] [--theme midnight] [--show-preempted] [--dir PATH]`** — Render a standalone themed SVG or PNG plot to disk (auto-creates parent dirs) and print JSON `{ "path": ..., "runs": ... }`.
-- **`tt pull <wandb|swanlab> <entity/project[/run_id] | url | local_wandb_dir> [--dir PATH]`** (aliases: `tt convert`, `tt import`) — Pull and convert remote W&B/SwanLab runs (or a local W&B run directory containing `files/wandb-history.jsonl`) into local `tinytrack` storage (also accepts `--entity`, `--project`, `--run`). Uses `WANDB_API_KEY` (fallback `~/.netrc`) or `SWANLAB_API_KEY` (fallback `~/.swanlab/.netrc`); credentials are passed via stdin and never exposed in CLI arguments.
+- **`tt pull` / `tt convert` / `tt import` `<wandb|swanlab> <spec|url|local_wandb_dir> [--dir PATH]`** — Pull and convert remote W&B/SwanLab runs (or a local W&B run directory) into local `tinytrack` storage. Shorthand aliases `tt wandb <spec>` and `tt swanlab <spec>` also work directly.
+- **`tt ssh <spec>` / `tt dir <path>`** — Launch the interactive TUI directly on a remote SSH cluster or local runs directory.
+- **`tt theme [name]` / `tt config` / `tt set <key> <val>`** — Inspect or persist themes and user options from the shell.
+- **`tt update`** — Pull and rebuild the latest `tinytrack` / `tt` release.
