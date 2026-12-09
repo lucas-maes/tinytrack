@@ -1436,7 +1436,55 @@ fn parse_latest_release_tag(json_bytes: &[u8]) -> Option<String> {
         .map(String::from)
 }
 
-fn fetch_latest_stable_tag() -> std::io::Result<Option<String>> {
+fn current_target_triple() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("x86_64-apple-darwin")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("aarch64-unknown-linux-gnu")
+    } else {
+        None
+    }
+}
+
+fn parse_release_asset_url(json: &str, target: &str) -> Option<(String, String)> {
+    let val: Value = serde_json::from_str(json).ok()?;
+    if val.get("draft").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if val.get("prerelease").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let tag = val
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let wanted = format!("tinytrack-{target}.tar.gz");
+    let url = val
+        .get("assets")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|a| {
+            let name = a.get("name").and_then(Value::as_str)?;
+            if name == wanted {
+                a.get("browser_download_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(String::from)
+            } else {
+                None
+            }
+        })?;
+    Some((tag, url))
+}
+
+fn fetch_latest_release_json() -> std::io::Result<Option<String>> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
         "-sSL",
@@ -1494,13 +1542,138 @@ fn fetch_latest_stable_tag() -> std::io::Result<Option<String>> {
     };
     let status_code: u16 = code_str.parse().unwrap_or(0);
     match status_code {
-        200 => Ok(parse_latest_release_tag(body.as_bytes())),
+        200 => Ok(Some(body.to_string())),
         404 => Ok(None),
         code => Err(std::io::Error::new(
             std::io::ErrorKind::Other,
             format!("GitHub releases API returned HTTP {code}"),
         )),
     }
+}
+
+fn install_prebuilt_release<F: FnMut(u8, &str)>(
+    url: &str,
+    verbose: bool,
+    on_progress: &mut F,
+) -> std::io::Result<()> {
+    on_progress(15, "fetching release");
+    let pid = std::process::id();
+    let tmp_dir = env::temp_dir().join(format!("tinytrack-upd-{pid}"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)?;
+    let tarball = tmp_dir.join("tinytrack.tar.gz");
+
+    let mut run = || -> std::io::Result<()> {
+        on_progress(40, "downloading binary");
+        let mut dl = std::process::Command::new("curl");
+        dl.args(["-fsSL", "-K", "-", "-o"])
+            .arg(&tarball)
+            .arg(url)
+            .stdin(std::process::Stdio::piped())
+            .stdout(if verbose {
+                std::process::Stdio::inherit()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stderr(if verbose {
+                std::process::Stdio::inherit()
+            } else {
+                std::process::Stdio::piped()
+            });
+        let mut child = dl.spawn().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("failed to launch curl: {e}"),
+            )
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Ok(tok) = env::var("GITHUB_TOKEN") {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    let esc = trimmed
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace(['\r', '\n'], "");
+                    let _ = writeln!(stdin, "header = \"Authorization: Bearer {esc}\"");
+                }
+            }
+        }
+        let dl_out = child.wait_with_output()?;
+        if !dl_out.status.success() {
+            let err = String::from_utf8_lossy(&dl_out.stderr).trim().to_string();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                if err.is_empty() {
+                    format!("curl download failed ({})", dl_out.status)
+                } else {
+                    err
+                },
+            ));
+        }
+
+        on_progress(75, "extracting");
+        let tar_out = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()?;
+        if !tar_out.status.success() {
+            let err = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                if err.is_empty() {
+                    format!("tar extract failed ({})", tar_out.status)
+                } else {
+                    err
+                },
+            ));
+        }
+
+        on_progress(92, "installing");
+        let install_dir = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| {
+                env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("bin"))
+                    .unwrap_or_else(|| PathBuf::from("/usr/local/bin"))
+            });
+        fs::create_dir_all(&install_dir)?;
+
+        let mut installed_any = false;
+        for bin in ["tinytrack", "tt"] {
+            let src = tmp_dir.join(bin);
+            if !src.exists() {
+                continue;
+            }
+            let tmp_dest = install_dir.join(format!(".{bin}.tmp.{pid}"));
+            fs::copy(&src, &tmp_dest)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+            }
+            fs::rename(&tmp_dest, install_dir.join(bin))?;
+            installed_any = true;
+        }
+        if !installed_any {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "release archive did not contain tinytrack or tt binary",
+            ));
+        }
+        on_progress(100, "done");
+        Ok(())
+    };
+
+    let res = run();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
@@ -1580,13 +1753,33 @@ pub fn run_update_with_progress<F: FnMut(u8, &str)>(
         args.extend(["--branch".into(), "main".into(), "--force".into()]);
         "main".to_string()
     } else {
-        match fetch_latest_stable_tag()? {
-            Some(tag) => {
-                if verbose {
-                    println!("Updating tinytrack to latest stable release {tag}...");
+        match fetch_latest_release_json()? {
+            Some(json) => {
+                if let Some(target) = current_target_triple() {
+                    if let Some((tag, url)) = parse_release_asset_url(&json, target) {
+                        if verbose {
+                            println!("Downloading prebuilt tinytrack {tag} ({target})...");
+                        }
+                        install_prebuilt_release(&url, verbose, &mut on_progress)?;
+                        return Ok(tag);
+                    }
                 }
-                args.extend(["--tag".into(), tag.clone(), "--force".into()]);
-                tag
+                match parse_latest_release_tag(json.as_bytes()) {
+                    Some(tag) => {
+                        if verbose {
+                            println!("Updating tinytrack to latest stable release {tag}...");
+                        }
+                        args.extend(["--tag".into(), tag.clone(), "--force".into()]);
+                        tag
+                    }
+                    None => {
+                        if verbose {
+                            println!("No stable GitHub release published yet; installing latest main...");
+                        }
+                        args.extend(["--branch".into(), "main".into(), "--force".into()]);
+                        "main".to_string()
+                    }
+                }
             }
             None => {
                 if verbose {
@@ -2160,6 +2353,42 @@ mod tests {
         assert_eq!(parse_rate_secs("off").unwrap(), 0);
         assert_eq!(parse_rate_secs("0").unwrap(), 0);
         assert!(parse_rate_secs("abc").is_err());
+    }
+
+    #[test]
+    fn parse_release_asset_url_matches_target() {
+        let json = r#"{
+            "tag_name": "v0.1.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "tinytrack-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": "https://github.com/lucas-maes/tinytrack/releases/download/v0.1.0/tinytrack-aarch64-apple-darwin.tar.gz"
+                },
+                {
+                    "name": "tinytrack-x86_64-unknown-linux-gnu.tar.gz",
+                    "browser_download_url": "https://github.com/lucas-maes/tinytrack/releases/download/v0.1.0/tinytrack-x86_64-unknown-linux-gnu.tar.gz"
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_release_asset_url(json, "aarch64-apple-darwin"),
+            Some((
+                "v0.1.0".to_string(),
+                "https://github.com/lucas-maes/tinytrack/releases/download/v0.1.0/tinytrack-aarch64-apple-darwin.tar.gz".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_release_asset_url(json, "x86_64-unknown-linux-gnu"),
+            Some((
+                "v0.1.0".to_string(),
+                "https://github.com/lucas-maes/tinytrack/releases/download/v0.1.0/tinytrack-x86_64-unknown-linux-gnu.tar.gz".to_string()
+            ))
+        );
+        assert_eq!(parse_release_asset_url(json, "riscv64-unknown-linux-gnu"), None);
+        let pre = r#"{"tag_name":"v0.2.0-rc1","draft":false,"prerelease":true,"assets":[{"name":"tinytrack-aarch64-apple-darwin.tar.gz","browser_download_url":"https://example.com/a.tar.gz"}]}"#;
+        assert_eq!(parse_release_asset_url(pre, "aarch64-apple-darwin"), None);
     }
 
     #[test]
