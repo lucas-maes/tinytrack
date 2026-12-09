@@ -691,6 +691,46 @@ pub(crate) fn apply_select_expr(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmdContext {
+    Home { has_runs: bool },
+    WorkspaceSidebar,
+    WorkspacePlot,
+    Fullscreen,
+}
+
+fn cmd_entry(name: &str) -> Option<(&'static str, &'static str)> {
+    COMMANDS.iter().copied().find(|(c, _)| *c == name)
+}
+
+pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static str)> {
+    let names: Vec<&'static str> = match ctx {
+        CmdContext::Home { has_runs } => {
+            let mut v = Vec::new();
+            if has_runs {
+                v.push("/ls");
+            }
+            v.extend([
+                "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set", "/ui",
+                "/update", "/help", "/quit",
+            ]);
+            v
+        }
+        CmdContext::WorkspaceSidebar => vec![
+            "/filter", "/show", "/plot", "/diff", "/newplot", "/ema", "/preempted", "/render",
+            "/refresh", "/ls", "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
+            "/ui", "/update", "/help", "/quit",
+        ],
+        CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
+        CmdContext::Fullscreen => vec![
+            "/ema", "/xaxis", "/yaxis", "/rename", "/export", "/preempted", "/render", "/filter",
+            "/refresh", "/theme", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show",
+            "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/ui", "/update",
+        ],
+    };
+    names.into_iter().filter_map(cmd_entry).collect()
+}
+
 #[cfg(test)]
 pub(crate) fn autocomplete(
     input: &str,
@@ -698,9 +738,10 @@ pub(crate) fn autocomplete(
     metrics: &[String],
     themes: &[String],
 ) -> Vec<Suggestion> {
-    autocomplete_with_meta(input, runs, metrics, themes, &[], &[], &[])
+    autocomplete_with_meta(input, runs, metrics, themes, &[], &[], &[], CmdContext::WorkspacePlot)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn autocomplete_with_meta(
     input: &str,
     runs: &[String],
@@ -709,24 +750,30 @@ pub(crate) fn autocomplete_with_meta(
     tags: &[String],
     projects: &[String],
     config_keys: &[String],
+    ctx: CmdContext,
 ) -> Vec<Suggestion> {
     let raw = input.trim_start();
     if !raw.starts_with('/') {
         return Vec::new();
     }
+    let allowed = allowed_commands(ctx);
     if !raw.contains(' ') {
         let lower = raw.to_ascii_lowercase();
-        return COMMANDS
-            .iter()
+        return allowed
+            .into_iter()
             .filter(|(c, _)| c.starts_with(&lower))
             .take(6)
-            .map(|(c, d)| Suggestion { text: (*c).into(), desc: (*d).into() })
+            .map(|(c, d)| Suggestion { text: c.into(), desc: d.into() })
             .collect();
     }
 
     let trailing_space = raw.ends_with(' ');
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let cmd = tokens[0].to_ascii_lowercase();
+    let check_cmd = if cmd == "/select" { "/filter" } else { cmd.as_str() };
+    if !allowed.iter().any(|(c, _)| *c == check_cmd) {
+        return Vec::new();
+    }
     let cur_arg = |pos: usize| if trailing_space { "" } else { tokens.get(pos).copied().unwrap_or("") };
 
     match cmd.as_str() {
@@ -1792,6 +1839,19 @@ impl App {
         if !checked.is_empty() { checked } else { self.runs.iter().take(max).collect() }
     }
 
+    fn cmd_context(&self) -> CmdContext {
+        if self.runs.is_empty() || self.mode == Mode::Home {
+            return CmdContext::Home { has_runs: !self.runs.is_empty() };
+        }
+        match self.mode {
+            Mode::Fullscreen(_) => CmdContext::Fullscreen,
+            Mode::Workspace if self.focus == Focus::Grid && !self.plots.is_empty() => {
+                CmdContext::WorkspacePlot
+            }
+            _ => CmdContext::WorkspaceSidebar,
+        }
+    }
+
     fn current_suggestions(&self) -> Vec<Suggestion> {
         if !self.cmd_mode { return Vec::new(); }
         autocomplete_with_meta(
@@ -1802,6 +1862,7 @@ impl App {
             &self.all_tags(),
             &self.all_projects(),
             &self.all_config_keys(),
+            self.cmd_context(),
         )
     }
 
@@ -2062,7 +2123,40 @@ impl App {
     }
 
     fn execute_slash(&mut self, input: &str) -> bool {
-        match parse_slash_command(input) {
+        let parsed = parse_slash_command(input);
+        if let Ok(ref cmd) = parsed {
+            let ctx = self.cmd_context();
+            let requires_workspace = matches!(
+                cmd,
+                SlashCmd::Select(_)
+                    | SlashCmd::Show(_)
+                    | SlashCmd::Plot(_)
+                    | SlashCmd::NewPlot { .. }
+                    | SlashCmd::Diff
+                    | SlashCmd::Ema(_)
+                    | SlashCmd::Preempted
+                    | SlashCmd::Render(_)
+                    | SlashCmd::Refresh
+                    | SlashCmd::ExportRun { .. }
+            );
+            let requires_plot = matches!(
+                cmd,
+                SlashCmd::XAxis(_) | SlashCmd::YAxis(_) | SlashCmd::Rename(_) | SlashCmd::ExportPlot { .. }
+            );
+            if matches!(cmd, SlashCmd::Ls) && matches!(ctx, CmdContext::Home { has_runs: false }) {
+                self.set_toast("Open a project first (/dir or /ssh)", true);
+                return false;
+            }
+            if (requires_workspace || requires_plot) && matches!(ctx, CmdContext::Home { .. }) {
+                self.set_toast("Open a project first (/dir or /ssh)", true);
+                return false;
+            }
+            if requires_plot && ctx == CmdContext::WorkspaceSidebar {
+                self.set_toast("Focus or zoom a plot pane first", true);
+                return false;
+            }
+        }
+        match parsed {
             Ok(SlashCmd::Ls) => { self.mode = Mode::Workspace; self.focus = Focus::Sidebar; }
             Ok(SlashCmd::Select(expr)) => {
                 self.focused_run = None;
@@ -4296,6 +4390,7 @@ mod tests {
             &["prod".into()],
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
+            CmdContext::WorkspaceSidebar,
         );
         assert!(sugs.iter().any(|s| s.text == "/filter all"));
         assert!(sugs.iter().any(|s| s.text == "/filter tag:prod"));
@@ -4307,7 +4402,44 @@ mod tests {
             &["prod".into()],
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
+            CmdContext::WorkspaceSidebar,
         );
         assert_eq!(cfg_sugs[0].text, "/filter lr=");
+    }
+
+    #[test]
+    fn context_aware_slash_commands() {
+        let home_empty = allowed_commands(CmdContext::Home { has_runs: false });
+        assert!(home_empty.iter().any(|(c, _)| *c == "/dir"));
+        assert!(home_empty.iter().any(|(c, _)| *c == "/ssh"));
+        assert!(!home_empty.iter().any(|(c, _)| *c == "/ls"));
+        assert!(!home_empty.iter().any(|(c, _)| *c == "/filter"));
+        assert!(!home_empty.iter().any(|(c, _)| *c == "/xaxis"));
+
+        let home_loaded = allowed_commands(CmdContext::Home { has_runs: true });
+        assert!(home_loaded.iter().any(|(c, _)| *c == "/ls"));
+        assert!(!home_loaded.iter().any(|(c, _)| *c == "/filter"));
+
+        let ws_runs = allowed_commands(CmdContext::WorkspaceSidebar);
+        assert!(ws_runs.iter().any(|(c, _)| *c == "/filter"));
+        assert!(ws_runs.iter().any(|(c, _)| *c == "/plot"));
+        assert!(!ws_runs.iter().any(|(c, _)| *c == "/xaxis"));
+        assert!(!ws_runs.iter().any(|(c, _)| *c == "/export"));
+
+        let ws_plot = allowed_commands(CmdContext::WorkspacePlot);
+        assert!(ws_plot.iter().any(|(c, _)| *c == "/xaxis"));
+        assert!(ws_plot.iter().any(|(c, _)| *c == "/export"));
+
+        let fs_sugs = autocomplete_with_meta("/", &[], &[], &[], &[], &[], &[], CmdContext::Fullscreen);
+        assert_eq!(fs_sugs[0].text, "/ema");
+        assert_eq!(fs_sugs[1].text, "/xaxis");
+        assert_eq!(fs_sugs[4].text, "/export");
+
+        // Locked command on Home produces helpful toast
+        let dir = env::temp_dir().join(format!("tt-tui-ctx-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        app.execute_slash("/xaxis time");
+        assert!(app.toast.as_ref().map(|(m, is_err, _)| *is_err && m.contains("Open a project first")).unwrap_or(false));
     }
 }
