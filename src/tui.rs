@@ -2275,6 +2275,7 @@ struct App {
     media_check_rx: Option<Receiver<(PendingMediaSource, bool)>>,
     media_prompt: Option<MediaPromptState>,
     active_remote_pull: Option<ActiveRemotePull>,
+    active_session: Option<RecentSource>,
     ssh_auth: Option<SshAuthModal>,
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
@@ -2309,7 +2310,8 @@ impl App {
             ));
         }
         for src in self.config.recent_sources.iter().take(6) {
-            let (lbl, desc) = match src.kind.as_deref() {
+            let warm = self.is_warm_session(src);
+            let (lbl, default_desc) = match src.kind.as_deref() {
                 Some("wandb") => (format!("wandb {}", truncate(&src.dir, 26)), "reopen W&B project"),
                 Some("swanlab") => (format!("swanlab {}", truncate(&src.dir, 26)), "reopen SwanLab project"),
                 Some("tensorboard") => (format!("tb {}", truncate(&src.dir, 28)), "reopen TensorBoard logs"),
@@ -2318,6 +2320,7 @@ impl App {
                     _ => (format!("local {}", truncate(&src.dir, 26)), "reopen recent project"),
                 },
             };
+            let desc = if warm { "open" } else { default_desc };
             items.push((lbl, desc, HomeAction::OpenRecent(src.clone())));
         }
         items.push(("/dir ./runs".into(), "open local runs folder", HomeAction::Prewrite("/dir ")));
@@ -2421,6 +2424,7 @@ impl App {
             media_check_rx: None,
             media_prompt: None,
             active_remote_pull: None,
+            active_session: None,
             ssh_auth: None,
             available_update: None,
             update_check_rx: None,
@@ -2734,7 +2738,17 @@ impl App {
         }
     }
 
+    fn is_warm_session(&self, target: &RecentSource) -> bool {
+        is_same_recent_session(self.active_session.as_ref(), target)
+    }
+
     fn open_recent(&mut self, src: RecentSource) {
+        if self.is_warm_session(&src) {
+            self.explicit_home = false;
+            self.mode = Mode::Workspace;
+            self.focus = Focus::Sidebar;
+            return;
+        }
         self.stop_remote_pull();
         match src.kind.as_deref() {
             Some("wandb") => {
@@ -2768,6 +2782,11 @@ impl App {
                 self.explicit_home = false;
                 self.mode = Mode::Workspace;
                 self.focus = Focus::Sidebar;
+                self.active_session = Some(RecentSource {
+                    kind: None,
+                    dir: src.dir.clone(),
+                    ssh: None,
+                });
                 self.spinner_hold = 3;
                 self.record_current_source();
                 self.trigger_refresh();
@@ -2799,7 +2818,7 @@ impl App {
         self.stop_remote_pull();
         self.source.set_include_media(include_media);
         let secs = self.source.sync_secs;
-        match self.source.switch(spec.clone(), dir, secs) {
+        match self.source.switch(spec.clone(), dir.clone(), secs) {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
@@ -2811,6 +2830,11 @@ impl App {
                 self.explicit_home = false;
                 self.mode = Mode::Workspace;
                 self.focus = Focus::Sidebar;
+                self.active_session = Some(RecentSource {
+                    kind: None,
+                    dir,
+                    ssh: Some(spec.clone()),
+                });
                 self.spinner_hold = 6;
                 self.record_current_source();
                 self.trigger_refresh();
@@ -2960,10 +2984,15 @@ impl App {
                         record_recent_entry(
                             &mut self.config,
                             Some(res.provider.to_string()),
-                            res.spec,
+                            res.spec.clone(),
                             None,
                         );
                         let _ = save_config(&self.config);
+                        self.active_session = Some(RecentSource {
+                            kind: Some(res.provider.to_string()),
+                            dir: res.spec,
+                            ssh: None,
+                        });
                         if let Some((remote, out_dir)) = res.remote_pull {
                             self.start_remote_pull_loop(res.provider, remote, out_dir, res.include_media);
                             let secs = self.source.sync_secs;
@@ -4444,6 +4473,11 @@ impl App {
                     Ok(_) => {
                         self.runs.clear(); self.selected.clear(); self.known_runs.clear(); self.user_cleared_all = false; self.active_filter = None; self.plots.clear();
                         self.focused_run = None; self.explicit_home = false; self.mode = Mode::Workspace;
+                        self.active_session = Some(RecentSource {
+                            kind: None,
+                            dir: path.clone(),
+                            ssh: None,
+                        });
                         self.spinner_hold = 3; self.record_current_source(); self.trigger_refresh();
                         self.set_toast(format!("✓ Dir → {path}"), false);
                     }
@@ -5078,16 +5112,32 @@ impl App {
                 KeyCode::Char('G') if vim => {
                     self.recent_cursor = self.home_items().len().saturating_sub(1);
                 }
-                KeyCode::Enter | KeyCode::Right => {
+                KeyCode::Enter => {
                     let items = self.home_items();
                     if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
                         return self.run_home_action(act);
                     }
                 }
+                KeyCode::Right => {
+                    if self.active_session.is_some() {
+                        self.explicit_home = false;
+                        self.mode = Mode::Workspace;
+                    } else {
+                        let items = self.home_items();
+                        if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
+                            return self.run_home_action(act);
+                        }
+                    }
+                }
                 KeyCode::Char('l') if vim => {
-                    let items = self.home_items();
-                    if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
-                        return self.run_home_action(act);
+                    if self.active_session.is_some() {
+                        self.explicit_home = false;
+                        self.mode = Mode::Workspace;
+                    } else {
+                        let items = self.home_items();
+                        if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
+                            return self.run_home_action(act);
+                        }
                     }
                 }
                 _ => {}
@@ -8669,6 +8719,30 @@ fn dim_backdrop(buf: &mut ratatui::buffer::Buffer, area: Rect, canvas_bg: Color)
     }
 }
 
+pub(crate) fn is_same_recent_session(
+    active: Option<&RecentSource>,
+    target: &RecentSource,
+) -> bool {
+    let Some(a) = active else {
+        return false;
+    };
+    if a.kind != target.kind {
+        return false;
+    }
+    let a_ssh = a.ssh.as_deref().unwrap_or("").trim();
+    let t_ssh = target.ssh.as_deref().unwrap_or("").trim();
+    if a_ssh != t_ssh {
+        return false;
+    }
+    if !a_ssh.is_empty() {
+        let a_dir = a.dir.trim();
+        let t_dir = target.dir.trim();
+        a_dir.is_empty() || t_dir.is_empty() || a_dir == t_dir
+    } else {
+        a.dir.trim() == target.dir.trim()
+    }
+}
+
 fn wrapped_visual_lines(lines: &[Line<'_>], width: u16) -> usize {
     let w = (width as usize).max(1);
     let mut total = 0usize;
@@ -8759,6 +8833,19 @@ pub fn run_tui(
         app.explicit_home = true;
         app.mode = Mode::Home;
         app.recent_cursor = 0;
+    } else if has_explicit_ssh && deferred_ssh.is_none() {
+        let snap = app.source.status();
+        app.active_session = Some(RecentSource {
+            kind: None,
+            dir: snap.dir,
+            ssh: Some(snap.ssh),
+        });
+    } else if let Some(ref d) = initial_dir {
+        app.active_session = Some(RecentSource {
+            kind: None,
+            dir: d.display().to_string(),
+            ssh: None,
+        });
     }
     if let Some((spec, dir_str)) = deferred_ssh {
         app.begin_ssh_connect(spec, dir_str);
@@ -8978,6 +9065,14 @@ mod tests {
         assert_eq!(tc.row_hi_bg, Color::Rgb(0x33, 0x44, 0x55));
         assert_eq!(tc.filter_accent, Color::Rgb(0xff, 0xaa, 0x00));
         assert_eq!(parse_slash_command("/media").unwrap(), SlashCmd::Media);
+        let wandb_src = RecentSource { kind: Some("wandb".into()), dir: "alice/llm".into(), ssh: None };
+        let other_wandb = RecentSource { kind: Some("wandb".into()), dir: "bob/rl".into(), ssh: None };
+        let ssh_a = RecentSource { kind: None, dir: String::new(), ssh: Some("mila:/scratch/runs".into()) };
+        let ssh_b = RecentSource { kind: None, dir: "/scratch/runs".into(), ssh: Some("mila:/scratch/runs".into()) };
+        assert!(is_same_recent_session(Some(&wandb_src), &wandb_src));
+        assert!(!is_same_recent_session(Some(&wandb_src), &other_wandb));
+        assert!(!is_same_recent_session(None, &wandb_src));
+        assert!(is_same_recent_session(Some(&ssh_a), &ssh_b));
         assert_eq!(parse_slash_command("/images").unwrap(), SlashCmd::Media);
         assert_eq!(parse_slash_command("/videos").unwrap(), SlashCmd::Media);
         let kpng = kitty_transmit_png(b"\x89PNG\r\n\x1a\n", 40, 12);
