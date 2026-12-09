@@ -390,14 +390,11 @@ fn ssh_sock_path(target: &SshTarget) -> PathBuf {
     PathBuf::from(format!("/tmp/tt-ssh-{}.sock", hex_encode(&h.as_bytes()[..8])))
 }
 
-/// Ensure an authenticated persistent SSH ControlMaster socket is open for `ssh_spec`.
-/// Allows interactive password, key passphrase, or Duo 2FA push approval in the terminal,
-/// keeping the master socket alive for 12h so background `rsync` calls run silently.
-pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String> {
+/// Check quietly whether an authenticated SSH ControlMaster socket is already open.
+pub fn ssh_master_alive(ssh_spec: &str, default_dir: &str) -> Result<bool, String> {
     let target = parse_ssh_spec(ssh_spec, default_dir)?;
     let sock = ssh_sock_path(&target);
     let sock_opt = format!("ControlPath={}", sock.display());
-
     let alive = Command::new("ssh")
         .args(&target.ssh_opts)
         .args(["-O", "check", "-o", &sock_opt, &target.host])
@@ -407,9 +404,19 @@ pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if alive {
+    Ok(alive)
+}
+
+/// Ensure an authenticated persistent SSH ControlMaster socket is open for `ssh_spec`.
+/// Allows interactive password, key passphrase, or Duo 2FA push approval in the terminal,
+/// keeping the master socket alive for 12h so background `rsync` calls run silently.
+pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String> {
+    if ssh_master_alive(ssh_spec, default_dir)? {
         return Ok(());
     }
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
 
     let _ = fs::remove_file(&sock);
     let status = Command::new("ssh")
@@ -435,6 +442,325 @@ pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String
     } else {
         Err(format!("ssh authentication failed ({status})"))
     }
+}
+
+#[derive(Default)]
+struct SshPtyState {
+    lines: Vec<String>,
+    current_prompt: String,
+    done: Option<Result<(), String>>,
+}
+
+fn strip_ansi_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn feed_pty_chunk(state: &mut SshPtyState, bytes: &[u8]) {
+    let text = strip_ansi_str(&String::from_utf8_lossy(bytes));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    state.current_prompt.clear();
+                }
+            }
+            '\n' => {
+                let line = state.current_prompt.trim_end().to_string();
+                state.current_prompt.clear();
+                if !line.trim().is_empty() {
+                    state.lines.push(line);
+                    if state.lines.len() > 32 {
+                        let excess = state.lines.len() - 32;
+                        state.lines.drain(0..excess);
+                    }
+                }
+            }
+            '\t' => state.current_prompt.push(' '),
+            c if c >= ' ' => state.current_prompt.push(c),
+            _ => {}
+        }
+    }
+}
+
+pub struct SshPtyAuth {
+    state: Arc<Mutex<SshPtyState>>,
+    #[cfg(unix)]
+    master_write: Mutex<Option<fs::File>>,
+    #[cfg(unix)]
+    child_pid: u32,
+    cancelled: AtomicBool,
+}
+
+impl SshPtyAuth {
+    pub fn snapshot(&self) -> (Vec<String>, String, Option<Result<(), String>>) {
+        let st = self.state.lock().unwrap();
+        (st.lines.clone(), st.current_prompt.clone(), st.done.clone())
+    }
+
+    pub fn send_line(&self, line: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut guard = self.master_write.lock().unwrap();
+            let f = guard
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ssh pty closed"))?;
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.flush()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = line;
+            Err(io::Error::new(io::ErrorKind::Unsupported, "PTY auth requires Unix"))
+        }
+    }
+
+    pub fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let done_already = self.state.lock().unwrap().done.is_some();
+            if !done_already && self.child_pid > 0 {
+                unsafe {
+                    kill(self.child_pid as i32, 15);
+                }
+            }
+            if let Ok(mut g) = self.master_write.lock() {
+                g.take();
+            }
+        }
+        if let Ok(mut st) = self.state.lock() {
+            if st.done.is_none() {
+                st.done = Some(Err("SSH authentication cancelled".to_string()));
+            }
+        }
+    }
+}
+
+impl Drop for SshPtyAuth {
+    fn drop(&mut self) {
+        let running = self.state.lock().map(|s| s.done.is_none()).unwrap_or(false);
+        if running {
+            self.cancel();
+        }
+    }
+}
+
+/// Start an interactive SSH ControlMaster handshake attached to a pseudo-terminal (PTY)
+/// so the TUI can display password / Duo 2FA / push prompts without leaving raw mode.
+#[cfg(unix)]
+pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyAuth, String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+    const O_RDWR_NOCTTY: i32 = 0x0002 | 0x20000;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+    const O_RDWR_NOCTTY: i32 = 0x0002 | 0x0100;
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+    const TIOCSCTTY: std::ffi::c_ulong = 0x2000_7461;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+    const TIOCSCTTY: std::ffi::c_ulong = 0x540E;
+
+    extern "C" {
+        fn posix_openpt(oflag: i32) -> i32;
+        fn grantpt(fd: i32) -> i32;
+        fn unlockpt(fd: i32) -> i32;
+        fn ptsname(fd: i32) -> *const std::ffi::c_char;
+        fn setsid() -> i32;
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+        fn close(fd: i32) -> i32;
+        fn dup(fd: i32) -> i32;
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
+    let _ = fs::remove_file(&sock);
+
+    let master_fd = unsafe { posix_openpt(O_RDWR_NOCTTY) };
+    if master_fd < 0 {
+        return Err(format!("posix_openpt failed: {}", io::Error::last_os_error()));
+    }
+    if unsafe { grantpt(master_fd) != 0 || unlockpt(master_fd) != 0 } {
+        let err = io::Error::last_os_error();
+        unsafe { close(master_fd) };
+        return Err(format!("grantpt/unlockpt failed: {err}"));
+    }
+    let slave_name = unsafe {
+        let ptr = ptsname(master_fd);
+        if ptr.is_null() {
+            let err = io::Error::last_os_error();
+            close(master_fd);
+            return Err(format!("ptsname failed: {err}"));
+        }
+        CStr::from_ptr(ptr).to_bytes().to_vec()
+    };
+    let slave_cstr = CString::new(slave_name).map_err(|e| format!("invalid ptsname: {e}"))?;
+    let slave_fd = unsafe { open(slave_cstr.as_ptr(), O_RDWR_NOCTTY) };
+    if slave_fd < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { close(master_fd) };
+        return Err(format!("open slave pty failed: {err}"));
+    }
+    let master_write_fd = unsafe { dup(master_fd) };
+    if master_write_fd < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(slave_fd);
+            close(master_fd);
+        }
+        return Err(format!("dup master pty failed: {err}"));
+    }
+
+    let mut cmd = Command::new("ssh");
+    cmd.args(&target.ssh_opts).args([
+        "-o",
+        "ControlMaster=yes",
+        "-o",
+        &sock_opt,
+        "-o",
+        "ControlPersist=12h",
+        &target.host,
+        "true",
+    ]);
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = ioctl(slave_fd, TIOCSCTTY, 0);
+            if dup2(slave_fd, 0) < 0 || dup2(slave_fd, 1) < 0 || dup2(slave_fd, 2) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if slave_fd > 2 {
+                close(slave_fd);
+            }
+            close(master_fd);
+            close(master_write_fd);
+            Ok(())
+        });
+    }
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                close(slave_fd);
+                close(master_fd);
+                close(master_write_fd);
+            }
+            return Err(format!("failed to spawn ssh: {e}"));
+        }
+    };
+    unsafe { close(slave_fd) };
+
+    let child_pid = child.id();
+    let mut master_read = unsafe { fs::File::from_raw_fd(master_fd) };
+    let master_write = unsafe { fs::File::from_raw_fd(master_write_fd) };
+    let state = Arc::new(Mutex::new(SshPtyState::default()));
+
+    let state_reader = Arc::clone(&state);
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        loop {
+            match master_read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut st) = state_reader.lock() {
+                        feed_pty_chunk(&mut st, &buf[..n]);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let state_waiter = Arc::clone(&state);
+    thread::spawn(move || {
+        let mut child = child;
+        let wait_res = child.wait();
+        thread::sleep(Duration::from_millis(40));
+        if let Ok(mut st) = state_waiter.lock() {
+            if st.done.is_none() {
+                st.done = Some(match wait_res {
+                    Ok(status) if status.success() => Ok(()),
+                    Ok(status) => {
+                        let detail = st
+                            .lines
+                            .last()
+                            .cloned()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                let p = st.current_prompt.trim();
+                                (!p.is_empty()).then(|| p.to_string())
+                            })
+                            .unwrap_or_else(|| format!("ssh exited with {status}"));
+                        Err(detail)
+                    }
+                    Err(e) => Err(format!("ssh wait error: {e}")),
+                });
+            }
+        }
+    });
+
+    Ok(SshPtyAuth {
+        state,
+        master_write: Mutex::new(Some(master_write)),
+        child_pid,
+        cancelled: AtomicBool::new(false),
+    })
+}
+
+#[cfg(not(unix))]
+pub fn start_ssh_master_pty(_ssh_spec: &str, _default_dir: &str) -> Result<SshPtyAuth, String> {
+    Err("in-TUI SSH PTY authentication is only supported on Unix".to_string())
 }
 
 fn build_ssh_transport(target: &SshTarget) -> String {
@@ -1199,5 +1525,19 @@ mod tests {
         let s = sock.to_string_lossy();
         assert!(s.starts_with("/tmp/tt-ssh-") && s.ends_with(".sock"));
         assert!(s.len() < 100, "socket path too long for macOS: {s}");
+    }
+
+    #[test]
+    fn pty_chunk_sanitization_and_prompts() {
+        let mut st = SshPtyState::default();
+        feed_pty_chunk(
+            &mut st,
+            b"\x1b[1mDuo two-factor login for lucas\x1b[0m\r\n1. Duo Push\r\n2. Phone call\r\nPasscode or option (1-2): ",
+        );
+        assert_eq!(
+            st.lines,
+            vec!["Duo two-factor login for lucas", "1. Duo Push", "2. Phone call"]
+        );
+        assert_eq!(st.current_prompt, "Passcode or option (1-2): ");
     }
 }

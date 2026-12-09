@@ -2,7 +2,9 @@ use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, run_update, sparkl
 use crate::crypto::MasterKey;
 use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
-use crate::server::{ensure_ssh_master, run_args as run_server_args, SourceManager};
+use crate::server::{
+    run_args as run_server_args, ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth,
+};
 use crate::theme::{
     get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source, save_config,
     themes_dir, RecentSource, Theme, UserConfig,
@@ -1541,6 +1543,28 @@ enum Mode {
     Diff { scroll: usize },
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
+    SshAuth,
+}
+
+struct SshAuthModal {
+    spec: String,
+    dir: String,
+    pty: SshPtyAuth,
+    input: String,
+    sent_notice: Option<String>,
+    prev_mode: Mode,
+}
+
+pub(crate) fn is_secret_prompt(prompt: &str, lines: &[String]) -> bool {
+    let check = |s: &str| {
+        let lc = s.to_ascii_lowercase();
+        lc.contains("password") || lc.contains("passphrase") || lc.contains("pin:")
+    };
+    if !prompt.trim().is_empty() {
+        check(prompt)
+    } else {
+        lines.last().map(|l| check(l)).unwrap_or(false)
+    }
 }
 
 struct PullResult {
@@ -1590,7 +1614,7 @@ struct App {
     refresh_rx: Option<Receiver<Vec<RunInfo>>>,
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
-    pending_ssh: Option<(String, String)>,
+    ssh_auth: Option<SshAuthModal>,
     pending_update: bool,
     last_refresh: Instant,
     hits: Hitboxes,
@@ -1686,7 +1710,7 @@ impl App {
             refresh_rx: None,
             pulling_label: None,
             pull_rx: None,
-            pending_ssh: None,
+            ssh_auth: None,
             pending_update: false,
             last_refresh: Instant::now(),
             hits: Hitboxes::default(),
@@ -1782,9 +1806,44 @@ impl App {
         let _ = save_config(&self.config);
     }
 
+    fn begin_ssh_connect(&mut self, spec: String, dir: String) {
+        match ssh_master_alive(&spec, &dir) {
+            Ok(true) => {
+                self.finish_ssh_switch(spec, dir, Ok(()));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.set_toast(format!("ssh error: {e}"), true);
+                return;
+            }
+        }
+        match start_ssh_master_pty(&spec, &dir) {
+            Ok(pty) => {
+                let prev_mode = if self.mode == Mode::SshAuth {
+                    Mode::Home
+                } else {
+                    self.mode.clone()
+                };
+                self.cmd_mode = false;
+                self.cmd_buf.clear();
+                self.ssh_auth = Some(SshAuthModal {
+                    spec,
+                    dir,
+                    pty,
+                    input: String::new(),
+                    sent_notice: None,
+                    prev_mode,
+                });
+                self.mode = Mode::SshAuth;
+            }
+            Err(e) => self.set_toast(format!("ssh auth failed: {e}"), true),
+        }
+    }
+
     fn open_recent(&mut self, src: RecentSource) {
         if let Some(ssh) = src.ssh.filter(|s| !s.trim().is_empty()) {
-            self.pending_ssh = Some((ssh, src.dir));
+            self.begin_ssh_connect(ssh, src.dir);
             return;
         }
         let secs = self.source.sync_secs;
@@ -1824,7 +1883,7 @@ impl App {
                 self.spinner_hold = 6;
                 self.record_current_source();
                 self.trigger_refresh();
-                self.set_toast(format!("Syncing ssh {spec}"), false);
+                self.set_toast(format!("✓ Connected to {} (12h session)", truncate(&spec, 28)), false);
             }
             Err(e) => self.set_toast(format!("ssh error: {e}"), true),
         }
@@ -1832,6 +1891,17 @@ impl App {
 
     fn poll_background(&mut self) -> bool {
         let mut dirty = false;
+        if let Some(ref modal) = self.ssh_auth {
+            let (_, _, done) = modal.pty.snapshot();
+            self.tick = self.tick.wrapping_add(1);
+            dirty = true;
+            if let Some(res) = done {
+                if let Some(finished) = self.ssh_auth.take() {
+                    self.mode = finished.prev_mode;
+                    self.finish_ssh_switch(finished.spec, finished.dir, res);
+                }
+            }
+        }
         if let Some((_, _, t)) = self.toast {
             if t.elapsed() >= Duration::from_secs(3) {
                 self.toast = None;
@@ -2479,7 +2549,7 @@ impl App {
             },
             Ok(SlashCmd::Ssh(spec)) => {
                 let fallback = self.source.dir.clone();
-                self.pending_ssh = Some((spec, fallback));
+                self.begin_ssh_connect(spec, fallback);
             }
             Ok(SlashCmd::Dir(path)) => {
                 let secs = self.source.sync_secs;
@@ -2548,6 +2618,13 @@ impl App {
         let cleaned = raw.replace("\r\n", " ").replace(['\r', '\n'], " ");
         let text = cleaned.trim();
         if text.is_empty() { return; }
+        if self.mode == Mode::SshAuth {
+            if let Some(ref mut modal) = self.ssh_auth {
+                modal.input.push_str(text);
+                modal.sent_notice = None;
+            }
+            return;
+        }
         self.help_open = false;
         if !self.cmd_mode {
             self.cmd_mode = true;
@@ -2737,6 +2814,37 @@ impl App {
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
         {
             return true;
+        }
+        if self.mode == Mode::SshAuth {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(m) = self.ssh_auth.take() {
+                        m.pty.cancel();
+                        self.mode = m.prev_mode;
+                        self.set_toast("SSH authentication cancelled", false);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(ref mut m) = self.ssh_auth {
+                        let line = std::mem::take(&mut m.input);
+                        let _ = m.pty.send_line(&line);
+                        m.sent_notice = Some("Sent — waiting for approval...".into());
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(ref mut m) = self.ssh_auth {
+                        m.input.pop();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(ref mut m) = self.ssh_auth {
+                        m.input.push(c);
+                        m.sent_notice = None;
+                    }
+                }
+                _ => {}
+            }
+            return false;
         }
         if self.help_open {
             match key.code {
@@ -3070,6 +3178,7 @@ impl App {
                     self.mode = Mode::Workspace;
                 }
             }
+            Mode::SshAuth => {}
         }
         false
     }
@@ -3077,6 +3186,7 @@ impl App {
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
             && !self.help_open
+            && self.mode != Mode::SshAuth
             && match self.render_mode {
                 RenderMode::Auto => self.kitty_supported,
                 RenderMode::Kitty => true,
@@ -3125,6 +3235,7 @@ impl App {
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
+                Mode::SshAuth => self.draw_ssh_auth(f, body_area),
             }
         }
 
@@ -3994,6 +4105,124 @@ impl App {
         f.render_widget(dir_hint, parts[1]);
     }
 
+    fn draw_ssh_auth(&self, f: &mut Frame, area: Rect) {
+        let Some(ref modal) = self.ssh_auth else {
+            return;
+        };
+        let (lines, prompt, _) = modal.pty.snapshot();
+        let box_w = area.width.min(72).max(36);
+        let box_h = area.height.min(18).max(10);
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" SSH authentication · {} ", truncate(&modal.spec, 36)),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border_focus))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(3),    // live SSH / Duo output
+                Constraint::Length(1), // active prompt
+                Constraint::Length(1), // input field
+                Constraint::Length(1), // spacer
+                Constraint::Length(1), // spinner + key hints
+            ])
+            .split(inner);
+
+        let max_lines = parts[0].height as usize;
+        let skip = lines.len().saturating_sub(max_lines);
+        let mut out_lines: Vec<Line> = lines
+            .iter()
+            .skip(skip)
+            .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(self.theme.fg))))
+            .collect();
+        if out_lines.is_empty() {
+            out_lines.push(Line::from(Span::styled(
+                "Connecting to remote SSH host...",
+                Style::default().fg(self.theme.muted),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(out_lines).style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[0],
+        );
+
+        let prompt_disp = if !prompt.trim().is_empty() {
+            prompt.clone()
+        } else if modal.sent_notice.is_some() {
+            "Waiting for remote authentication...".into()
+        } else {
+            "Response (password, Duo option, or OTP code):".into()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                prompt_disp,
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[1],
+        );
+
+        let secret = is_secret_prompt(&prompt, &lines);
+        let shown = if secret {
+            "•".repeat(modal.input.chars().count())
+        } else {
+            modal.input.clone()
+        };
+        let input_line = Line::from(vec![
+            Span::styled("› ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(shown.clone(), Style::default().fg(self.theme.fg)),
+        ]);
+        f.render_widget(
+            Paragraph::new(input_line).style(Style::default().bg(self.theme.row_hi_bg)),
+            parts[2],
+        );
+        let cx = (parts[2].x + 2 + shown.chars().count() as u16)
+            .min(parts[2].x + parts[2].width.saturating_sub(1));
+        f.set_cursor_position(Position::new(cx, parts[2].y));
+
+        let sp = SPINNER[self.tick % SPINNER.len()];
+        let status_txt = modal
+            .sent_notice
+            .as_deref()
+            .unwrap_or("Waiting for response / Duo Push approval...");
+        let footer_cols = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(24)])
+            .split(parts[4]);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("{sp} {status_txt}"),
+                Style::default().fg(self.theme.accent),
+            )))
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            footer_cols[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Enter send · Esc cancel",
+                Style::default().fg(self.theme.muted),
+            )))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            footer_cols[1],
+        );
+    }
+
     fn draw_info(&self, f: &mut Frame, area: Rect, title: &str, lines: &[String]) {
         let block = Block::default()
             .title(Span::styled(format!("  {title} (Esc back)  "), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
@@ -4240,14 +4469,17 @@ pub fn run_tui(
 ) -> io::Result<()> {
     let cfg = load_config();
     let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs.max(1) };
+    let mut deferred_ssh: Option<(String, String)> = None;
     let source = match initial_ssh {
         Some(spec) if !spec.trim().is_empty() => {
             let dir_str = initial_dir.display().to_string();
-            eprintln!("Connecting to {spec} (enter password or approve 2FA push if prompted)...");
-            ensure_ssh_master(&spec, &dir_str)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-            SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            if ssh_master_alive(&spec, &dir_str).unwrap_or(false) {
+                SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            } else {
+                deferred_ssh = Some((spec, dir_str));
+                SourceManager::new_local(initial_dir, key.clone(), effective_sync)
+            }
         }
         _ => SourceManager::new_local(initial_dir, key.clone(), effective_sync),
     };
@@ -4255,33 +4487,12 @@ pub fn run_tui(
     let _guard = TermGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::new(source, key, cfg);
+    if let Some((spec, dir_str)) = deferred_ssh {
+        app.begin_ssh_connect(spec, dir_str);
+    }
     let mut needs_draw = true;
 
     loop {
-        if let Some((spec, dir)) = app.pending_ssh.take() {
-            let mut stdout = io::stdout();
-            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
-            let _ = stdout.flush();
-            let _ = execute!(
-                stdout,
-                DisableMouseCapture,
-                DisableBracketedPaste,
-                LeaveAlternateScreen
-            );
-            let _ = disable_raw_mode();
-            eprintln!("Connecting to {spec} (enter password or approve 2FA push if prompted)...");
-            let auth_res = ensure_ssh_master(&spec, &dir);
-            let _ = enable_raw_mode();
-            let _ = execute!(
-                io::stdout(),
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableMouseCapture
-            );
-            let _ = terminal.clear();
-            app.finish_ssh_switch(spec, dir, auth_res);
-            needs_draw = true;
-        }
         if app.pending_update {
             app.pending_update = false;
             let mut stdout = io::stdout();
@@ -4745,5 +4956,14 @@ mod tests {
         assert!(!allowed_commands(CmdContext::WorkspaceSidebar).iter().any(|(c, _)| *c == "/copy"));
         assert!(allowed_commands(CmdContext::WorkspacePlot).iter().any(|(c, _)| *c == "/copy"));
         assert!(allowed_commands(CmdContext::Fullscreen).iter().any(|(c, _)| *c == "/copy"));
+    }
+
+    #[test]
+    fn ssh_auth_prompt_masking_classification() {
+        assert!(is_secret_prompt("user@mila's password: ", &[]));
+        assert!(is_secret_prompt("Enter passphrase for key '/Users/x/.ssh/id_ed25519': ", &[]));
+        assert!(is_secret_prompt("", &["Password:".into()]));
+        assert!(!is_secret_prompt("Passcode or option (1-2): ", &[]));
+        assert!(!is_secret_prompt("Are you sure you want to continue connecting (yes/no)? ", &[]));
     }
 }
