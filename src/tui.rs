@@ -1,14 +1,14 @@
 use crate::cli::{
-    flatten_json, fmt_age, fmt_num, parse_rate_secs, resolve_run, run_update, sparkline, truncate,
-    PALETTE,
+    check_newer_release, flatten_json, fmt_age, fmt_num, parse_rate_secs, resolve_run,
+    run_update_silent, sparkline, truncate, PALETTE,
 };
 use crate::crypto::MasterKey;
 use crate::import::{convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
 use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
-    get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source, save_config,
-    themes_dir, LineStyle, RecentSource, Theme, UserConfig,
+    builtin_palettes, get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_source,
+    resolve_palette, save_config, themes_dir, LineStyle, RecentSource, Theme, UserConfig,
 };
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -70,6 +70,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/preempted", "Toggle preempted tails"),
     ("/render", "Plot renderer: /render <auto|kitty|braille|halfblock>"),
     ("/theme", "List or switch theme: /theme [name]"),
+    ("/palette", "Plot line palette: /palette [name|theme]"),
+    ("/vim", "Toggle Vim keys (hjkl/G/Ctrl-d/u/:): /vim [on|off]"),
     ("/config", "Show persisted options & themes dir"),
     ("/set", "Persist option: /set <key> <val>"),
     ("/ssh", "Sync remote dir: /ssh <spec>"),
@@ -88,7 +90,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Exit tinytrack"),
 ];
 
-const CONFIG_KEYS: &[&str] = &["theme", "ema", "sync_secs", "show_preempted"];
+const CONFIG_KEYS: &[&str] = &["theme", "palette", "ema", "sync_secs", "show_preempted", "vim_keys"];
 
 const DARK_TERM_PALETTE: [(u8, u8, u8); 6] = [
     (96, 165, 250),  // #60a5fa bright cobalt
@@ -107,7 +109,9 @@ pub(crate) struct LayoutSpec {
 
 impl LayoutSpec {
     pub(crate) fn compute(cols: u16) -> Self {
-        if cols >= 100 {
+        if cols >= 170 {
+            Self { sidebar_w: 28, grid_cols: 3 }
+        } else if cols >= 100 {
             Self { sidebar_w: 26, grid_cols: 2 }
         } else if cols >= 80 {
             Self { sidebar_w: 24, grid_cols: 1 }
@@ -480,6 +484,8 @@ pub(crate) enum SlashCmd {
     Preempted,
     Render(RenderMode),
     Theme(Option<String>),
+    Palette(Option<String>),
+    Vim(Option<bool>),
     Config,
     Set { key: String, val: String },
     Ssh(String),
@@ -570,6 +576,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             _ => Err("usage: /render <auto|kitty|braille|halfblock>".into()),
         },
         "theme" => Ok(SlashCmd::Theme(if rest.is_empty() { None } else { Some(rest.into()) })),
+        "palette" => Ok(SlashCmd::Palette(if rest.is_empty() { None } else { Some(rest.into()) })),
+        "vim" => match rest.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Ok(SlashCmd::Vim(None)),
+            "on" | "true" | "1" => Ok(SlashCmd::Vim(Some(true))),
+            "off" | "false" | "0" => Ok(SlashCmd::Vim(Some(false))),
+            _ => Err("usage: /vim [on|off]".into()),
+        },
         "config" => Ok(SlashCmd::Config),
         "set" => {
             let mut it = rest.splitn(2, char::is_whitespace);
@@ -659,6 +672,7 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/ema"
             | "/render"
             | "/theme"
+            | "/palette"
             | "/set"
             | "/ssh"
             | "/dir"
@@ -932,24 +946,25 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
                 v.push("/ls");
             }
             v.extend([
-                "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/config", "/set",
-                "/rate", "/error", "/mouse", "/update", "/help", "/quit",
+                "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/palette",
+                "/vim", "/config", "/set", "/rate", "/error", "/mouse", "/update", "/help",
+                "/quit",
             ]);
             v
         }
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
-            "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/config", "/set",
-            "/mouse", "/update", "/help", "/quit",
+            "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/palette", "/vim",
+            "/config", "/set", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
-            "/refresh", "/rate", "/error", "/theme", "/mouse", "/help", "/quit", "/ls", "/plot",
-            "/newplot", "/diff", "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab",
-            "/tensorboard", "/update",
+            "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
+            "/quit", "/ls", "/plot", "/newplot", "/diff", "/show", "/config", "/set", "/dir",
+            "/ssh", "/wandb", "/swanlab", "/tensorboard", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1119,6 +1134,31 @@ pub(crate) fn autocomplete_with_meta(
                 .map(|t| Suggestion { text: format!("/theme {t}"), desc: "theme".into() })
                 .collect()
         }
+        "/palette" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            let mut opts: Vec<(String, String)> = builtin_palettes()
+                .into_iter()
+                .map(|bp| (bp.name.to_string(), bp.desc.to_string()))
+                .collect();
+            for t in themes {
+                if !opts.iter().any(|(n, _)| n.eq_ignore_ascii_case(t)) {
+                    opts.push((t.clone(), "theme palette".into()));
+                }
+            }
+            opts.into_iter()
+                .filter(|(n, _)| n.to_ascii_lowercase().contains(&p))
+                .take(6)
+                .map(|(n, d)| Suggestion { text: format!("/palette {n}"), desc: d })
+                .collect()
+        }
+        "/vim" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            [("on", "enable hjkl/G/Ctrl-d/u/:"), ("off", "arrows only (default)")]
+                .iter()
+                .filter(|(v, _)| v.starts_with(&p))
+                .map(|(v, d)| Suggestion { text: format!("/vim {v}"), desc: (*d).into() })
+                .collect()
+        }
         "/render" => {
             let p = cur_arg(1).to_ascii_lowercase();
             ["auto", "kitty", "braille", "halfblock"]
@@ -1280,7 +1320,12 @@ fn sink_rgb((r, g, b): (u8, u8, u8), dr: u8, dg: u8, db: u8) -> Color {
 }
 
 impl ThemeColors {
+    #[cfg(test)]
     fn from_theme(t: &Theme, no_color: bool) -> Self {
+        Self::from_theme_and_palette(t, None, no_color)
+    }
+
+    fn from_theme_and_palette(t: &Theme, palette_override: Option<&str>, no_color: bool) -> Self {
         if no_color {
             return Self {
                 name: t.name.clone(),
@@ -1311,7 +1356,8 @@ impl ThemeColors {
             let (r, g, b) = parse_hex_rgb(hex).unwrap_or(fb);
             Color::Rgb(r, g, b)
         };
-        let parsed_rgb: Vec<(u8, u8, u8)> = t.palette.iter().filter_map(|h| parse_hex_rgb(h)).collect();
+        let resolved_hex = resolve_palette(t, palette_override);
+        let parsed_rgb: Vec<(u8, u8, u8)> = resolved_hex.iter().filter_map(|h| parse_hex_rgb(h)).collect();
         let palette_rgb = if !parsed_rgb.is_empty() {
             parsed_rgb
         } else if is_light {
@@ -1885,6 +1931,7 @@ pub(crate) enum ActionBtn {
     TablePlots,
     TableInspect,
     TableToggle,
+    RunUpdate,
 }
 
 #[derive(Default, Clone)]
@@ -2019,6 +2066,8 @@ struct App {
     cmd_buf: String,
     ac_idx: usize,
     theme_preview_backup: Option<String>,
+    active_palette: Option<String>,
+    palette_preview_backup: Option<Option<String>>,
     help_open: bool,
     help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
@@ -2033,7 +2082,11 @@ struct App {
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
     ssh_auth: Option<SshAuthModal>,
-    pending_update: bool,
+    available_update: Option<String>,
+    update_check_rx: Option<Receiver<Option<String>>>,
+    updating: bool,
+    update_rx: Option<Receiver<Result<String, String>>>,
+    should_exec_restart: bool,
     mouse_capture: bool,
     pending_mouse_toggle: Option<bool>,
     last_refresh: Instant,
@@ -2043,6 +2096,7 @@ struct App {
 
 #[derive(Clone)]
 enum HomeAction {
+    RunUpdate,
     OpenRecent(RecentSource),
     Prewrite(&'static str),
     OpenThemes,
@@ -2051,6 +2105,13 @@ enum HomeAction {
 impl App {
     fn home_items(&self) -> Vec<(String, &'static str, HomeAction)> {
         let mut items = Vec::new();
+        if let Some(ref tag) = self.available_update {
+            items.push((
+                format!("↑ Update: v{} -> {tag}", env!("CARGO_PKG_VERSION")),
+                "Enter to update & restart",
+                HomeAction::RunUpdate,
+            ));
+        }
         for src in self.config.recent_sources.iter().take(4) {
             let lbl = match &src.ssh {
                 Some(s) if !s.is_empty() => format!("ssh {}", truncate(s, 26)),
@@ -2068,6 +2129,7 @@ impl App {
 
     fn run_home_action(&mut self, action: HomeAction) -> bool {
         match action {
+            HomeAction::RunUpdate => self.start_silent_update(),
             HomeAction::OpenRecent(src) => self.open_recent(src),
             HomeAction::Prewrite(prefix) => {
                 self.cmd_mode = true;
@@ -2087,7 +2149,8 @@ impl App {
         let encrypted = key.is_some();
         let no_color = env::var("NO_COLOR").map(|v| !v.is_empty()).unwrap_or(false);
         let raw_theme = get_theme(&config.theme);
-        let theme = ThemeColors::from_theme(&raw_theme, no_color);
+        let active_palette = config.palette.clone();
+        let theme = ThemeColors::from_theme_and_palette(&raw_theme, active_palette.as_deref(), no_color);
         let ema = config.ema.clamp(0.0, 0.99);
         let show_preempted = config.show_preempted;
         let mut app = Self {
@@ -2127,6 +2190,8 @@ impl App {
             cmd_buf: String::new(),
             ac_idx: 0,
             theme_preview_backup: None,
+            active_palette,
+            palette_preview_backup: None,
             help_open: false,
             help_scroll: 0,
             toast: None,
@@ -2141,7 +2206,11 @@ impl App {
             pulling_label: None,
             pull_rx: None,
             ssh_auth: None,
-            pending_update: false,
+            available_update: None,
+            update_check_rx: None,
+            updating: false,
+            update_rx: None,
+            should_exec_restart: false,
             mouse_capture: true,
             pending_mouse_toggle: None,
             last_refresh: Instant::now(),
@@ -2149,7 +2218,26 @@ impl App {
             last_cols: 120,
         };
         app.trigger_refresh();
+        let (utx, urx) = mpsc::channel();
+        app.update_check_rx = Some(urx);
+        thread::spawn(move || {
+            let _ = utx.send(check_newer_release());
+        });
         app
+    }
+
+    fn start_silent_update(&mut self) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        self.pulling_label = Some("Updating tinytrack...".into());
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        thread::spawn(move || {
+            let res = run_update_silent().map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -2439,6 +2527,27 @@ impl App {
                 dirty = true;
             }
         }
+        if let Some(rx) = &self.update_check_rx {
+            if let Ok(opt) = rx.try_recv() {
+                self.update_check_rx = None;
+                if let Some(tag) = opt {
+                    self.available_update = Some(tag);
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_rx = None;
+                self.updating = false;
+                self.pulling_label = None;
+                match res {
+                    Ok(_) => self.should_exec_restart = true,
+                    Err(e) => self.set_toast(format!("update failed: {e}"), true),
+                }
+                dirty = true;
+            }
+        }
         if self.source.sync_secs > 0 {
             let interval = Duration::from_secs(self.source.sync_secs.max(2));
             if self.last_refresh.elapsed() >= interval && !self.refreshing.load(Ordering::Relaxed) {
@@ -2678,9 +2787,16 @@ impl App {
         out
     }
 
+    fn effective_svg_theme(&self) -> Theme {
+        let mut t = self.raw_theme.clone();
+        t.palette = resolve_palette(&self.raw_theme, self.active_palette.as_deref());
+        t
+    }
+
     fn write_plot_png(&self, pane: &PlotPane, series: &[(String, Vec<(f64, f64)>)], png_path: &Path) -> io::Result<()> {
         let svg_path = png_path.with_extension("svg");
-        let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), series, &self.raw_theme);
+        let svg_theme = self.effective_svg_theme();
+        let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), series, &svg_theme);
         if fs::write(&svg_path, &svg).is_ok() {
             let converted = Command::new("rsvg-convert")
                 .arg("-o")
@@ -2786,7 +2902,8 @@ impl App {
                 }
             }
             "svg" => {
-                let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), &series, &self.raw_theme);
+                let svg_theme = self.effective_svg_theme();
+                let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), &series, &svg_theme);
                 match fs::write(&out_path, &svg) {
                     Ok(()) => self.set_toast(format!("✓ Saved {}", out_path.display()), false),
                     Err(e) => self.set_toast(format!("export failed: {e}"), true),
@@ -2801,8 +2918,17 @@ impl App {
     }
 
     fn preview_theme(&mut self, t: &Theme) {
-        self.theme = ThemeColors::from_theme(t, self.theme.no_color);
+        self.theme = ThemeColors::from_theme_and_palette(t, self.active_palette.as_deref(), self.theme.no_color);
         self.raw_theme = t.clone();
+    }
+
+    fn preview_palette(&mut self, name: Option<&str>) {
+        self.active_palette = name.map(String::from);
+        self.theme = ThemeColors::from_theme_and_palette(
+            &self.raw_theme,
+            self.active_palette.as_deref(),
+            self.theme.no_color,
+        );
     }
 
     fn restore_theme_preview(&mut self) {
@@ -2810,11 +2936,14 @@ impl App {
             let t = get_theme(&prev);
             self.preview_theme(&t);
         }
+        if let Some(prev_pal) = self.palette_preview_backup.take() {
+            self.preview_palette(prev_pal.as_deref());
+        }
     }
 
     fn sync_ac_theme_preview(&mut self) {
         let sugs = self.current_suggestions();
-        let target_name = sugs.get(self.ac_idx).and_then(|s| {
+        let target_theme = sugs.get(self.ac_idx).and_then(|s| {
             s.text
                 .strip_prefix("/theme ")
                 .or_else(|| s.text.strip_prefix("/set theme "))
@@ -2822,15 +2951,57 @@ impl App {
                 .filter(|n| !n.is_empty())
                 .map(String::from)
         });
-        if let Some(name) = target_name {
+        if let Some(name) = target_theme {
             if self.theme_preview_backup.is_none() {
                 self.theme_preview_backup = Some(self.theme.name.clone());
             }
             let t = get_theme(&name);
             self.preview_theme(&t);
+            return;
+        }
+        let target_pal = sugs.get(self.ac_idx).and_then(|s| {
+            s.text
+                .strip_prefix("/palette ")
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+        });
+        if let Some(name) = target_pal {
+            if self.palette_preview_backup.is_none() {
+                self.palette_preview_backup = Some(self.active_palette.clone());
+            }
+            let ov = if name.eq_ignore_ascii_case("theme") { None } else { Some(name.as_str()) };
+            self.preview_palette(ov);
         } else {
             self.restore_theme_preview();
         }
+    }
+
+    fn apply_palette_by_name(&mut self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("theme") || trimmed.eq_ignore_ascii_case("default") {
+            self.palette_preview_backup = None;
+            self.config.palette = None;
+            self.preview_palette(None);
+            let note = if save_config(&self.config).is_ok() { "saved" } else { "session" };
+            return Ok(format!("✓ Palette → theme default ({note})"));
+        }
+        let matched = builtin_palettes()
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .map(|p| p.name.to_string())
+            .or_else(|| {
+                load_all_themes()
+                    .into_iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+                    .map(|t| t.name)
+            })
+            .ok_or_else(|| format!("unknown palette '{trimmed}' (run /palette to list)"))?;
+        self.palette_preview_backup = None;
+        self.config.palette = Some(matched.clone());
+        self.preview_palette(Some(&matched));
+        let note = if save_config(&self.config).is_ok() { "saved" } else { "session" };
+        Ok(format!("✓ Palette → {matched} ({note})"))
     }
 
     fn apply_theme_by_name(&mut self, name: &str) -> Result<String, String> {
@@ -3059,6 +3230,7 @@ impl App {
                     }
                 }
             }
+            ActionBtn::RunUpdate => self.start_silent_update(),
         }
         // Record flash timestamp AFTER synchronous actions (e.g. Copy/PNG export) finish
         self.flash_btn = Some((btn, Instant::now()));
@@ -3328,12 +3500,41 @@ impl App {
                 Ok(msg) => self.set_toast(msg, false),
                 Err(e) => self.set_toast(e, true),
             },
+            Ok(SlashCmd::Palette(None)) => {
+                let active = self.config.palette.as_deref().unwrap_or("theme");
+                let mut rows = vec![format!("Active palette: {active}"), String::new()];
+                for p in builtin_palettes() {
+                    let mark = if active.eq_ignore_ascii_case(p.name) { "▎ " } else { "  " };
+                    rows.push(format!("{mark}{:<14} {}", p.name, p.desc));
+                }
+                rows.push(String::new());
+                rows.push("Tip: use /palette <preset|theme_name> (live preview on ↑↓ in autocomplete)".into());
+                self.mode = Mode::Info { title: "Plot Line Palettes".into(), lines: rows };
+            }
+            Ok(SlashCmd::Palette(Some(name))) => match self.apply_palette_by_name(&name) {
+                Ok(msg) => self.set_toast(msg, false),
+                Err(e) => self.set_toast(e, true),
+            },
+            Ok(SlashCmd::Vim(target)) => {
+                let next = target.unwrap_or(!self.config.vim_keys);
+                self.config.vim_keys = next;
+                let note = if save_config(&self.config).is_ok() { "saved" } else { "session" };
+                self.set_toast(
+                    format!(
+                        "✓ Vim keybindings {} ({note})",
+                        if next { "ON (hjkl / G / Ctrl+d/u / :)" } else { "OFF (arrows)" }
+                    ),
+                    false,
+                );
+            }
             Ok(SlashCmd::Config) => {
                 let rows = vec![
                     format!("{:<18} {}", "theme", self.config.theme),
+                    format!("{:<18} {}", "palette", self.config.palette.as_deref().unwrap_or("theme")),
                     format!("{:<18} {:.2}", "ema", self.config.ema),
                     format!("{:<18} {}s", "sync_secs", self.config.sync_secs),
                     format!("{:<18} {}", "show_preempted", self.config.show_preempted),
+                    format!("{:<18} {}", "vim_keys", self.config.vim_keys),
                     String::new(),
                     format!("{:<18} {}", "themes_dir", themes_dir().display()),
                 ];
@@ -3343,6 +3544,23 @@ impl App {
                 "theme" => match self.apply_theme_by_name(&val) {
                     Ok(msg) => self.set_toast(msg, false),
                     Err(e) => self.set_toast(e, true),
+                },
+                "palette" => match self.apply_palette_by_name(&val) {
+                    Ok(msg) => self.set_toast(msg, false),
+                    Err(e) => self.set_toast(e, true),
+                },
+                "vim_keys" | "vim" => match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" | "yes" => {
+                        self.config.vim_keys = true;
+                        let _ = save_config(&self.config);
+                        self.set_toast("✓ Saved vim_keys=true", false);
+                    }
+                    "false" | "0" | "off" | "no" => {
+                        self.config.vim_keys = false;
+                        let _ = save_config(&self.config);
+                        self.set_toast("✓ Saved vim_keys=false", false);
+                    }
+                    _ => self.set_toast("vim_keys expects true or false", true),
                 },
                 "ema" => match val.parse::<f64>() {
                     Ok(v) if (0.0..1.0).contains(&v) => {
@@ -3428,9 +3646,7 @@ impl App {
             }
             Ok(SlashCmd::Error) => self.open_error_modal(),
             Ok(SlashCmd::Mouse(target)) => self.toggle_mouse_capture(target),
-            Ok(SlashCmd::Update) => {
-                self.pending_update = true;
-            }
+            Ok(SlashCmd::Update) => self.start_silent_update(),
             Ok(SlashCmd::Help) => {
                 self.help_open = !self.help_open;
                 self.help_scroll = 0;
@@ -3772,24 +3988,24 @@ impl App {
             }
             return false;
         }
+        let vim = self.config.vim_keys;
+        let ctrl_d = vim && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d');
+        let ctrl_u = vim && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u');
         if self.help_open {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
                     self.help_open = false;
                     self.help_scroll = 0;
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.help_scroll = self.help_scroll.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.help_scroll = self.help_scroll.saturating_add(1);
-                }
-                KeyCode::PageUp => {
-                    self.help_scroll = self.help_scroll.saturating_sub(10);
-                }
-                KeyCode::PageDown => {
-                    self.help_scroll = self.help_scroll.saturating_add(10);
-                }
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Char('k') if vim => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Char('j') if vim => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                _ if ctrl_u => self.help_scroll = self.help_scroll.saturating_sub(8),
+                _ if ctrl_d => self.help_scroll = self.help_scroll.saturating_add(8),
+                KeyCode::Char('G') if vim => self.help_scroll = usize::MAX,
                 KeyCode::Home => self.help_scroll = 0,
                 _ => {}
             }
@@ -3915,6 +4131,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('/') => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
+            KeyCode::Char(':') if vim => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
             KeyCode::Char('f') if matches!(self.mode, Mode::Workspace | Mode::ConfigTable { .. }) => {
                 self.search_mode = true;
                 self.cmd_mode = false;
@@ -3935,14 +4152,30 @@ impl App {
         let spec = LayoutSpec::compute(self.last_cols);
         match self.mode.clone() {
             Mode::Home => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => self.recent_cursor = self.recent_cursor.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Up => self.recent_cursor = self.recent_cursor.saturating_sub(1),
+                KeyCode::Char('k') if vim => self.recent_cursor = self.recent_cursor.saturating_sub(1),
+                KeyCode::Down => {
                     let len = self.home_items().len();
                     if len > 0 {
                         self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
                     }
                 }
-                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                KeyCode::Char('j') if vim => {
+                    let len = self.home_items().len();
+                    if len > 0 {
+                        self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
+                    }
+                }
+                KeyCode::Char('G') if vim => {
+                    self.recent_cursor = self.home_items().len().saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Right => {
+                    let items = self.home_items();
+                    if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
+                        return self.run_home_action(act);
+                    }
+                }
+                KeyCode::Char('l') if vim => {
                     let items = self.home_items();
                     if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
                         return self.run_home_action(act);
@@ -3952,16 +4185,31 @@ impl App {
             },
             Mode::Workspace => match self.focus {
                 Focus::Sidebar => match key.code {
-                    KeyCode::Left | KeyCode::Char('h') => {
+                    KeyCode::Left => {
                         self.explicit_home = true;
                         self.logo_anim_start = Some(Instant::now());
                         self.mode = Mode::Home;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Char('h') if vim => {
+                        self.explicit_home = true;
+                        self.logo_anim_start = Some(Instant::now());
+                        self.mode = Mode::Home;
+                    }
+                    KeyCode::Up => {
                         self.run_cursor = self.run_cursor.saturating_sub(1);
                         self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Char('k') if vim => {
+                        self.run_cursor = self.run_cursor.saturating_sub(1);
+                        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                    }
+                    KeyCode::Down => {
+                        if !self.runs.is_empty() {
+                            self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1);
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
+                    }
+                    KeyCode::Char('j') if vim => {
                         if !self.runs.is_empty() {
                             self.run_cursor = (self.run_cursor + 1).min(self.runs.len() - 1);
                             self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
@@ -3977,6 +4225,16 @@ impl App {
                             self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
                         }
                     }
+                    _ if ctrl_u => {
+                        self.run_cursor = self.run_cursor.saturating_sub((self.runs_visible / 2).max(1));
+                        self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                    }
+                    _ if ctrl_d => {
+                        if !self.runs.is_empty() {
+                            self.run_cursor = (self.run_cursor + (self.runs_visible / 2).max(1)).min(self.runs.len() - 1);
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
+                    }
                     KeyCode::Home => {
                         self.run_cursor = 0;
                         self.run_scroll = 0;
@@ -3987,7 +4245,25 @@ impl App {
                             self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
                         }
                     }
-                    KeyCode::Right | KeyCode::Char('l') => {
+                    KeyCode::Char('G') if vim => {
+                        if !self.runs.is_empty() {
+                            self.run_cursor = self.runs.len() - 1;
+                            self.run_scroll = clamp_scroll(self.run_cursor, self.run_scroll, self.runs.len(), self.runs_visible);
+                        }
+                    }
+                    KeyCode::Right => {
+                        if self.selected.is_empty() && self.focused_run.is_none() {
+                            self.mode = Mode::ConfigTable {
+                                row: self.run_cursor,
+                                col_scroll: 0,
+                                diff_only: false,
+                            };
+                        } else {
+                            let (nf, ni) = grid_move(Focus::Sidebar, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
+                            self.focus = nf; self.plot_idx = ni;
+                        }
+                    }
+                    KeyCode::Char('l') if vim => {
                         if self.selected.is_empty() && self.focused_run.is_none() {
                             self.mode = Mode::ConfigTable {
                                 row: self.run_cursor,
@@ -4020,29 +4296,48 @@ impl App {
                     _ => {}
                 },
                 Focus::Grid => match key.code {
-                    KeyCode::Left | KeyCode::Char('h') => {
+                    KeyCode::Left => {
                         let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Left);
                         self.focus = nf; self.plot_idx = ni;
                     }
-                    KeyCode::Right | KeyCode::Char('l') => {
+                    KeyCode::Char('h') if vim => {
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Left);
+                        self.focus = nf; self.plot_idx = ni;
+                    }
+                    KeyCode::Right => {
                         let (nf, ni, hit_right) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Right);
                         if hit_right {
-                            self.mode = Mode::ConfigTable {
-                                row: self.run_cursor,
-                                col_scroll: 0,
-                                diff_only: false,
-                            };
+                            self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
                         } else {
                             self.focus = nf; self.plot_idx = ni;
                         }
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Char('l') if vim => {
+                        let (nf, ni, hit_right) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Right);
+                        if hit_right {
+                            self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
+                        } else {
+                            self.focus = nf; self.plot_idx = ni;
+                        }
+                    }
+                    KeyCode::Up => {
                         let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Up);
                         self.focus = nf; self.plot_idx = ni;
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Char('k') if vim => {
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Up);
+                        self.focus = nf; self.plot_idx = ni;
+                    }
+                    KeyCode::Down => {
                         let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Down);
                         self.focus = nf; self.plot_idx = ni;
+                    }
+                    KeyCode::Char('j') if vim => {
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Down);
+                        self.focus = nf; self.plot_idx = ni;
+                    }
+                    KeyCode::Char('G') if vim && !self.plots.is_empty() => {
+                        self.plot_idx = self.plots.len() - 1;
                     }
                     KeyCode::Char('z') => {
                         if let Some(p) = self.plots.get(self.plot_idx) {
@@ -4114,11 +4409,19 @@ impl App {
                 self.plot_idx = idx.min(self.plots.len().saturating_sub(1));
                 match key.code {
                     KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter => self.trigger_action(ActionBtn::Back),
-                    KeyCode::Left | KeyCode::Char('h') if !self.plots.is_empty() => {
+                    KeyCode::Left if !self.plots.is_empty() => {
                         self.plot_idx = if self.plot_idx == 0 { self.plots.len() - 1 } else { self.plot_idx - 1 };
                         self.mode = Mode::Fullscreen(self.plot_idx);
                     }
-                    KeyCode::Right | KeyCode::Char('l') if !self.plots.is_empty() => {
+                    KeyCode::Char('h') if vim && !self.plots.is_empty() => {
+                        self.plot_idx = if self.plot_idx == 0 { self.plots.len() - 1 } else { self.plot_idx - 1 };
+                        self.mode = Mode::Fullscreen(self.plot_idx);
+                    }
+                    KeyCode::Right if !self.plots.is_empty() => {
+                        self.plot_idx = (self.plot_idx + 1) % self.plots.len();
+                        self.mode = Mode::Fullscreen(self.plot_idx);
+                    }
+                    KeyCode::Char('l') if vim && !self.plots.is_empty() => {
                         self.plot_idx = (self.plot_idx + 1) % self.plots.len();
                         self.mode = Mode::Fullscreen(self.plot_idx);
                     }
@@ -4137,12 +4440,22 @@ impl App {
             }
             Mode::ConfigTable { row, col_scroll, diff_only } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace => self.trigger_action(ActionBtn::Back),
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     let nr = row.saturating_sub(1);
                     self.run_cursor = nr;
                     self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if vim => {
+                    let nr = row.saturating_sub(1);
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Down => {
+                    let nr = if self.runs.is_empty() { 0 } else { (row + 1).min(self.runs.len() - 1) };
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Char('j') if vim => {
                     let nr = if self.runs.is_empty() { 0 } else { (row + 1).min(self.runs.len() - 1) };
                     self.run_cursor = nr;
                     self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
@@ -4157,14 +4470,39 @@ impl App {
                     self.run_cursor = nr;
                     self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
                 }
-                KeyCode::Left | KeyCode::Char('h') => {
+                _ if ctrl_u => {
+                    let nr = row.saturating_sub(6);
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                _ if ctrl_d => {
+                    let nr = if self.runs.is_empty() { 0 } else { (row + 6).min(self.runs.len() - 1) };
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Char('G') if vim => {
+                    let nr = self.runs.len().saturating_sub(1);
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Left => {
                     if col_scroll == 0 {
                         self.trigger_action(ActionBtn::TablePlots);
                     } else {
                         self.mode = Mode::ConfigTable { row, col_scroll: col_scroll - 1, diff_only };
                     }
                 }
-                KeyCode::Right | KeyCode::Char('l') => {
+                KeyCode::Char('h') if vim => {
+                    if col_scroll == 0 {
+                        self.trigger_action(ActionBtn::TablePlots);
+                    } else {
+                        self.mode = Mode::ConfigTable { row, col_scroll: col_scroll - 1, diff_only };
+                    }
+                }
+                KeyCode::Right => {
+                    self.mode = Mode::ConfigTable { row, col_scroll: col_scroll + 1, diff_only };
+                }
+                KeyCode::Char('l') if vim => {
                     self.mode = Mode::ConfigTable { row, col_scroll: col_scroll + 1, diff_only };
                 }
                 KeyCode::Char(' ') => self.trigger_action(ActionBtn::TableToggle),
@@ -4176,10 +4514,16 @@ impl App {
             },
             Mode::RunDetail { run_dir, scroll, from_table } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace => self.trigger_action(ActionBtn::Back),
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(1), from_table };
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if vim => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(1), from_table };
+                }
+                KeyCode::Down => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(1), from_table };
+                }
+                KeyCode::Char('j') if vim => {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(1), from_table };
                 }
                 KeyCode::PageUp => {
@@ -4188,6 +4532,15 @@ impl App {
                 KeyCode::PageDown => {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(10), from_table };
                 }
+                _ if ctrl_u => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(6), from_table };
+                }
+                _ if ctrl_d => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(6), from_table };
+                }
+                KeyCode::Char('G') if vim => {
+                    self.mode = Mode::RunDetail { run_dir, scroll: usize::MAX, from_table };
+                }
                 KeyCode::Home => {
                     self.mode = Mode::RunDetail { run_dir, scroll: 0, from_table };
                 }
@@ -4195,18 +4548,47 @@ impl App {
             },
             Mode::Diff { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace => self.mode = Mode::Workspace,
-                KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) },
-                KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Diff { scroll: scroll + 1 },
+                KeyCode::Up => self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) },
+                KeyCode::Char('k') if vim => self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) },
+                KeyCode::Down => self.mode = Mode::Diff { scroll: scroll + 1 },
+                KeyCode::Char('j') if vim => self.mode = Mode::Diff { scroll: scroll + 1 },
+                _ if ctrl_u => self.mode = Mode::Diff { scroll: scroll.saturating_sub(6) },
+                _ if ctrl_d => self.mode = Mode::Diff { scroll: scroll.saturating_add(6) },
                 _ => {}
             },
             Mode::ThemePicker { themes, idx, prev } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     let next = idx.saturating_sub(1);
                     if let Some(t) = themes.get(next) { self.preview_theme(t); }
                     self.mode = Mode::ThemePicker { themes, idx: next, prev };
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if vim => {
+                    let next = idx.saturating_sub(1);
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                KeyCode::Down => {
                     let next = if themes.is_empty() { 0 } else { (idx + 1).min(themes.len() - 1) };
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                KeyCode::Char('j') if vim => {
+                    let next = if themes.is_empty() { 0 } else { (idx + 1).min(themes.len() - 1) };
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                _ if ctrl_u => {
+                    let next = idx.saturating_sub(6);
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                _ if ctrl_d => {
+                    let next = if themes.is_empty() { 0 } else { (idx + 6).min(themes.len() - 1) };
+                    if let Some(t) = themes.get(next) { self.preview_theme(t); }
+                    self.mode = Mode::ThemePicker { themes, idx: next, prev };
+                }
+                KeyCode::Char('G') if vim => {
+                    let next = themes.len().saturating_sub(1);
                     if let Some(t) = themes.get(next) { self.preview_theme(t); }
                     self.mode = Mode::ThemePicker { themes, idx: next, prev };
                 }
@@ -4446,6 +4828,29 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if let Some(ref tag) = self.available_update {
+            if !self.updating {
+                let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+                let chip = format!("[↑ update {tag}]");
+                let chip_x = cols[0].x.saturating_add((prefix_w + 3) as u16);
+                let chip_w = chip.chars().count() as u16;
+                if chip_x.saturating_add(chip_w) <= cols[0].x.saturating_add(cols[0].width) {
+                    self.hits.buttons.push((
+                        ActionBtn::RunUpdate,
+                        Rect { x: chip_x, y: cols[0].y, width: chip_w, height: 1 },
+                    ));
+                }
+                let amber = if self.theme.no_color { Color::Reset } else { Color::Rgb(229, 165, 75) };
+                left.push(Span::raw("   "));
+                left.push(Span::styled(
+                    chip,
+                    Style::default()
+                        .fg(amber)
+                        .bg(self.theme.surface_focus_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         if snap.last_error.is_some() {
             let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
             let chip = "[sync error]";
@@ -4542,14 +4947,20 @@ impl App {
             .collect();
         f.render_widget(Paragraph::new(logo_lines), vchunks[1]);
 
+        let (sub_text, sub_style) = if let Some(ref tag) = self.available_update {
+            let amber = if self.theme.no_color { Color::Reset } else { Color::Rgb(229, 165, 75) };
+            (
+                format!("↑ update available: v{} -> {tag}  press Enter to update", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(amber).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "minimal experiment tracker for ML runs  v0.1".to_string(),
+                Style::default().fg(self.theme.muted),
+            )
+        };
         f.render_widget(
-            Paragraph::new(
-                Line::from(Span::styled(
-                    "encrypted, cluster-native experiment tracker  v0.1",
-                    Style::default().fg(self.theme.muted),
-                ))
-                .alignment(Alignment::Center),
-            ),
+            Paragraph::new(Line::from(Span::styled(sub_text, sub_style)).alignment(Alignment::Center)),
             vchunks[3],
         );
 
@@ -6081,6 +6492,8 @@ impl App {
                     ("/swanlab", "/swanlab <spec|url>", "Import & convert SwanLab runs", "/swanlab user/proj"),
                     ("/tensorboard", "/tensorboard <path>", "Import TensorBoard .tfevents (alias /tb)", "/tensorboard ./tb_logs"),
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
+                    ("/palette", "/palette [name|theme]", "Set standalone plot line palette (live preview)", "/palette viridis  /palette theme"),
+                    ("/vim", "/vim [on|off]", "Toggle optional Vim keybindings (hjkl/G/Ctrl-d/u/:)", "/vim on"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
                     ("/rate", "/rate <secs|off>", "Set cluster auto-sync rate or pause (alias /sync)", "/rate 15  /rate off"),
@@ -6352,9 +6765,22 @@ pub fn run_tui(
     if let Some((spec, dir_str)) = deferred_ssh {
         app.begin_ssh_connect(spec, dir_str);
     }
+    let mut last_term_size = crossterm::terminal::size().unwrap_or((120, 36));
     let mut needs_draw = true;
 
     loop {
+        if let Ok(sz) = crossterm::terminal::size() {
+            if sz != last_term_size {
+                last_term_size = sz;
+                let mut stdout = io::stdout();
+                let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                let _ = stdout.flush();
+                let _ = terminal.autoresize();
+                let _ = terminal.clear();
+                app.last_cols = sz.0;
+                needs_draw = true;
+            }
+        }
         if let Some(enable) = app.pending_mouse_toggle.take() {
             if enable {
                 let _ = execute!(io::stdout(), EnableMouseCapture);
@@ -6363,36 +6789,11 @@ pub fn run_tui(
             }
             needs_draw = true;
         }
-        if app.pending_update {
-            app.pending_update = false;
-            let mut stdout = io::stdout();
-            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
-            let _ = stdout.flush();
-            let _ = execute!(
-                stdout,
-                DisableMouseCapture,
-                DisableBracketedPaste,
-                LeaveAlternateScreen
-            );
-            let _ = disable_raw_mode();
-            eprintln!("Updating tinytrack...");
-            let res = run_update();
-            let _ = enable_raw_mode();
-            let _ = execute!(
-                io::stdout(),
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-                EnableMouseCapture
-            );
-            let _ = terminal.clear();
-            match res {
-                Ok(_) => app.set_toast("✓ Updated! Restart tt to use the new binary.", false),
-                Err(e) => app.set_toast(format!("update failed: {e}"), true),
-            }
-            needs_draw = true;
-        }
         if app.poll_background() {
             needs_draw = true;
+        }
+        if app.should_exec_restart {
+            break;
         }
         if needs_draw {
             terminal.draw(|f| app.draw(f))?;
@@ -6444,10 +6845,30 @@ pub fn run_tui(
                     app.handle_mouse(m);
                     needs_draw = true;
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(w, h) => {
+                    last_term_size = (w, h);
+                    let mut stdout = io::stdout();
+                    let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                    let _ = stdout.flush();
+                    let _ = terminal.autoresize();
+                    let _ = terminal.clear();
+                    app.last_cols = w;
                     needs_draw = true;
                 }
                 _ => {}
+            }
+        }
+    }
+    let restart = app.should_exec_restart;
+    drop(terminal);
+    drop(_guard);
+    if restart {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if let Ok(exe) = env::current_exe() {
+                let err = Command::new(exe).args(env::args().skip(1)).exec();
+                return Err(err);
             }
         }
     }
@@ -7142,5 +7563,8 @@ mod tests {
         assert_eq!(parse_slash_command("/unfold all").unwrap(), SlashCmd::Unfold(Some("all".into())));
         assert_eq!(parse_slash_command("/tensorboard ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
         assert_eq!(parse_slash_command("/tb ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
+        assert_eq!(parse_slash_command("/palette viridis").unwrap(), SlashCmd::Palette(Some("viridis".into())));
+        assert_eq!(parse_slash_command("/vim on").unwrap(), SlashCmd::Vim(Some(true)));
+        assert_eq!(parse_slash_command("/vim off").unwrap(), SlashCmd::Vim(Some(false)));
     }
 }

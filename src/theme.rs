@@ -15,7 +15,13 @@ fn default_radius() -> u8 {
 }
 
 fn default_palette() -> Vec<String> {
-    PAL_DARK_VIVID.iter().map(|s| (*s).to_string()).collect()
+    [
+        "#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6",
+        "#4ade80", "#f87171", "#38bdf8", "#a3e635", "#e879f9", "#fbbf24",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
 }
 
 fn default_theme_name() -> String {
@@ -25,36 +31,6 @@ fn default_theme_name() -> String {
 fn default_sync_secs() -> u64 {
     3
 }
-
-const PAL_DARK_VIVID: [&str; 12] = [
-    "#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6",
-    "#4ade80", "#f87171", "#38bdf8", "#a3e635", "#e879f9", "#fbbf24",
-];
-
-const PAL_LIGHT_EDITORIAL: [&str; 12] = [
-    "#2563eb", "#d95f36", "#0d9488", "#7c3aed", "#ca8a04", "#be185d",
-    "#15803d", "#dc2626", "#0284c7", "#65a30d", "#9333ea", "#c2410c",
-];
-
-const PAL_CVD_DARK: [&str; 12] = [
-    "#56b4e9", "#e69f00", "#009e73", "#f0e442", "#cc79a7", "#d55e00",
-    "#88c0d0", "#ffb347", "#66c2a5", "#a6d854", "#e78ac3", "#fc8d62",
-];
-
-const PAL_CVD_LIGHT: [&str; 12] = [
-    "#0072b2", "#d55e00", "#009e73", "#cc79a7", "#e69f00", "#56b4e9",
-    "#332288", "#882255", "#117733", "#999933", "#44aa99", "#aa4499",
-];
-
-const PAL_ANSI_DARK: [&str; 12] = [
-    "#5c9cff", "#ff875f", "#5fd7af", "#af87ff", "#ffd75f", "#ff5faf",
-    "#87ff87", "#ff5f5f", "#5fd7ff", "#d7ff5f", "#d787ff", "#ffaf5f",
-];
-
-const PAL_ANSI_LIGHT: [&str; 12] = [
-    "#005fd7", "#d75f00", "#00875f", "#8700af", "#af8700", "#af005f",
-    "#008700", "#d70000", "#0087af", "#5f8700", "#5f00af", "#af5f00",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineStyle {
@@ -111,6 +87,13 @@ pub struct Theme {
     pub palette: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PalettePreset {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub colors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentSource {
     pub dir: String,
@@ -123,11 +106,15 @@ pub struct UserConfig {
     #[serde(default = "default_theme_name")]
     pub theme: String,
     #[serde(default)]
+    pub palette: Option<String>,
+    #[serde(default)]
     pub ema: f64,
     #[serde(default = "default_sync_secs")]
     pub sync_secs: u64,
     #[serde(default)]
     pub show_preempted: bool,
+    #[serde(default)]
+    pub vim_keys: bool,
     #[serde(default)]
     pub recent_sources: Vec<RecentSource>,
 }
@@ -136,9 +123,11 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             theme: default_theme_name(),
+            palette: None,
             ema: 0.0,
             sync_secs: default_sync_secs(),
             show_preempted: false,
+            vim_keys: false,
             recent_sources: Vec::new(),
         }
     }
@@ -163,7 +152,7 @@ fn mk_theme(
     muted: &str,
     border: &str,
     accent: &str,
-    pal: &[&str; 12],
+    pal: [&str; 12],
 ) -> Theme {
     Theme {
         name: name.into(),
@@ -179,68 +168,220 @@ fn mk_theme(
     }
 }
 
+fn mk_pal(name: &'static str, desc: &'static str, colors: &[&str]) -> PalettePreset {
+    PalettePreset {
+        name,
+        desc,
+        colors: colors.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+pub fn builtin_palettes() -> Vec<PalettePreset> {
+    vec![
+        mk_pal("theme", "Use active theme's own palette", &[]),
+        mk_pal("okabe-ito", "Colorblind-safe Okabe-Ito", &[
+            "#56b4e9", "#e69f00", "#009e73", "#f0e442", "#cc79a7", "#d55e00",
+            "#0072b2", "#88c0d0", "#66c2a5", "#fc8d62", "#8da0cb", "#e78ac3",
+        ]),
+        mk_pal("viridis", "Perceptually uniform Viridis", &[
+            "#fde725", "#b5de2b", "#6ece58", "#35b779", "#1f9e89", "#26828e",
+            "#31688e", "#3e4989", "#482878", "#440154", "#90d743", "#21918c",
+        ]),
+        mk_pal("plasma", "High-contrast Plasma", &[
+            "#f0f921", "#fca636", "#e16462", "#b12a90", "#6a00a8", "#0d0887",
+            "#fdc527", "#f2844b", "#cc4778", "#9c179e", "#46039f", "#f89540",
+        ]),
+        mk_pal("tableau", "Classic Tableau 12", &[
+            "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948",
+            "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac", "#1f77b4", "#17becf",
+        ]),
+        mk_pal("pastel", "Soft editorial pastel", &[
+            "#93c5fd", "#fdba74", "#5eead4", "#d8b4fe", "#fde047", "#f9a8d4",
+            "#86efac", "#fca5a5", "#7dd3fc", "#bef264", "#f0abfc", "#fcd34d",
+        ]),
+        mk_pal("neon", "Vivid synth / neon", &[
+            "#00f5ff", "#ff2a85", "#39ff14", "#bf00ff", "#ffee00", "#ff6b00",
+            "#00ffaa", "#ff0055", "#4d79ff", "#ccff00", "#ff44cc", "#00c8ff",
+        ]),
+        mk_pal("earth", "Warm muted earth tones", &[
+            "#c27d38", "#6b8e6b", "#a65c47", "#4f7c8a", "#c9a648", "#8b6b8f",
+            "#7a9a58", "#b86b52", "#5d8799", "#b5915a", "#9e6f7e", "#768948",
+        ]),
+        mk_pal("mono", "Crisp grayscale steps + dash styles", &[
+            "#f8fafc", "#cbd5e1", "#94a3b8", "#64748b", "#e2e8f0", "#a1a1aa",
+            "#71717a", "#d4d4d8", "#f1f5f9", "#b4bcc8", "#828c99", "#52525b",
+        ]),
+    ]
+}
+
+pub fn resolve_palette(theme: &Theme, override_name: Option<&str>) -> Vec<String> {
+    let Some(name) = override_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return theme.palette.clone();
+    };
+    if name.eq_ignore_ascii_case("theme") {
+        return theme.palette.clone();
+    }
+    if let Some(preset) = builtin_palettes()
+        .into_iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name) && !p.colors.is_empty())
+    {
+        return preset.colors;
+    }
+    if let Some(other_theme) = load_all_themes()
+        .into_iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+    {
+        return other_theme.palette;
+    }
+    theme.palette.clone()
+}
+
 pub fn builtin_themes() -> Vec<Theme> {
     vec![
-        // Core & Grok CLI themes
-        mk_theme("midnight", "#111318", "#e4e7ec", "#8b95a5", "#232730", "#60a5fa", &PAL_DARK_VIVID),
-        mk_theme("grok-night", "#0d1117", "#e6edf3", "#8b949e", "#21262d", "#58a6ff", &PAL_DARK_VIVID),
-        mk_theme("grok-day", "#ffffff", "#1f2328", "#656d76", "#d0d7de", "#0969da", &PAL_LIGHT_EDITORIAL),
-        mk_theme("tokyo-night", "#1a1b26", "#c0caf5", "#7aa2f7", "#292e42", "#7aa2f7", &[
-            "#7aa2f7", "#ff9e64", "#73daca", "#bb9af7", "#e0af68", "#f7768e",
-            "#9ece6a", "#2ac3de", "#b4f9f8", "#c0caf5", "#db4b4b", "#1abc9c",
+        // Core & Grok CLI
+        mk_theme("midnight", "#111318", "#e4e7ec", "#8b95a5", "#232730", "#60a5fa", [
+            "#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6",
+            "#4ade80", "#f87171", "#38bdf8", "#a3e635", "#e879f9", "#fbbf24",
         ]),
-        mk_theme("rose-pine-moon", "#232136", "#e0def4", "#908caa", "#393552", "#c4a7e7", &[
+        mk_theme("grok-night", "#0d1117", "#e6edf3", "#8b949e", "#21262d", "#58a6ff", [
+            "#58a6ff", "#f78166", "#3fb950", "#d2a8ff", "#d29922", "#ff7b72",
+            "#39c5cf", "#a5d6ff", "#ffa657", "#56d364", "#bc8cff", "#e3b341",
+        ]),
+        mk_theme("grok-day", "#ffffff", "#1f2328", "#656d76", "#d0d7de", "#0969da", [
+            "#0969da", "#cf222e", "#1a7f37", "#8250df", "#9a6700", "#bf3989",
+            "#0550ae", "#bc4c00", "#116329", "#6639ba", "#7d4e00", "#99286e",
+        ]),
+        mk_theme("tokyo-night", "#1a1b26", "#c0caf5", "#7aa2f7", "#292e42", "#7aa2f7", [
+            "#7aa2f7", "#ff9e64", "#73daca", "#bb9af7", "#e0af68", "#f7768e",
+            "#9ece6a", "#2ac3de", "#b4f9f8", "#9d7cd8", "#db4b4b", "#1abc9c",
+        ]),
+        mk_theme("tokyo-night-light", "#d5d6db", "#343b58", "#6c6e75", "#b4b5b9", "#34548a", [
+            "#34548a", "#965027", "#166775", "#5a4a78", "#8f5e15", "#8c4351",
+            "#485e30", "#0f4b6e", "#634f30", "#7847bd", "#b83b5e", "#1b7a78",
+        ]),
+        mk_theme("rose-pine-moon", "#232136", "#e0def4", "#908caa", "#393552", "#c4a7e7", [
             "#9ccfd8", "#ea9a97", "#3e8fb0", "#c4a7e7", "#f6c177", "#eb6f92",
             "#a3be8c", "#f28fad", "#89dceb", "#cba6f7", "#fab387", "#94e2d5",
         ]),
-        mk_theme("oscura-midnight", "#0b0d12", "#e2e6ef", "#7b8496", "#1d222d", "#818cf8", &PAL_DARK_VIVID),
-        // Claude Code themes (including Okabe-Ito CVD-safe & ANSI)
-        mk_theme("claude-dark", "#1c1917", "#f5f5f4", "#a8a29e", "#2e2926", "#d97757", &[
+        mk_theme("rose-pine-dawn", "#faf4ed", "#575279", "#797593", "#dfdad9", "#907aa9", [
+            "#286983", "#d7827e", "#56949f", "#907aa9", "#ea9d34", "#b4637a",
+            "#4f7a65", "#c85a6e", "#3d8599", "#7d6499", "#c97a2e", "#3b7d72",
+        ]),
+        mk_theme("oscura-midnight", "#0b0d12", "#e2e6ef", "#7b8496", "#1d222d", "#818cf8", [
+            "#818cf8", "#f59e0b", "#34d399", "#f472b6", "#38bdf8", "#fb7185",
+            "#a78bfa", "#2dd4bf", "#facc15", "#60a5fa", "#fb923c", "#4ade80",
+        ]),
+        // Claude Code
+        mk_theme("claude-dark", "#1c1917", "#f5f5f4", "#a8a29e", "#2e2926", "#d97757", [
             "#d97757", "#60a5fa", "#34d399", "#c084fc", "#fbbf24", "#f472b6",
             "#38bdf8", "#a3e635", "#fb923c", "#2dd4bf", "#f87171", "#e879f9",
         ]),
-        mk_theme("claude-light", "#faf8f5", "#1c1917", "#78716c", "#e7e2da", "#c96442", &[
+        mk_theme("claude-light", "#faf8f5", "#1c1917", "#78716c", "#e7e2da", "#c96442", [
             "#c96442", "#2563eb", "#0d9488", "#7c3aed", "#ca8a04", "#be185d",
             "#15803d", "#dc2626", "#0284c7", "#65a30d", "#9333ea", "#ea580c",
         ]),
-        mk_theme("dark-daltonized", "#12141a", "#edf2f7", "#9aa5b1", "#2a2f3a", "#56b4e9", &PAL_CVD_DARK),
-        mk_theme("light-daltonized", "#fafafa", "#1a202c", "#64748b", "#e2e8f0", "#0072b2", &PAL_CVD_LIGHT),
-        mk_theme("dark-ansi", "#0f1115", "#e5e7eb", "#9ca3af", "#262a33", "#5c9cff", &PAL_ANSI_DARK),
-        mk_theme("light-ansi", "#fcfcfc", "#111827", "#6b7280", "#d1d5db", "#005fd7", &PAL_ANSI_LIGHT),
-        // Codex & classic developer themes
-        mk_theme("catppuccin-mocha", "#1e1e2e", "#cdd6f4", "#a6adc8", "#313244", "#89b4fa", &[
+        mk_theme("dark-daltonized", "#12141a", "#edf2f7", "#9aa5b1", "#2a2f3a", "#56b4e9", [
+            "#56b4e9", "#e69f00", "#009e73", "#f0e442", "#cc79a7", "#d55e00",
+            "#88c0d0", "#ffb347", "#66c2a5", "#a6d854", "#e78ac3", "#fc8d62",
+        ]),
+        mk_theme("light-daltonized", "#fafafa", "#1a202c", "#64748b", "#e2e8f0", "#0072b2", [
+            "#0072b2", "#d55e00", "#009e73", "#cc79a7", "#e69f00", "#56b4e9",
+            "#332288", "#882255", "#117733", "#999933", "#44aa99", "#aa4499",
+        ]),
+        mk_theme("dark-ansi", "#0f1115", "#e5e7eb", "#9ca3af", "#262a33", "#5c9cff", [
+            "#5c9cff", "#ff875f", "#5fd7af", "#af87ff", "#ffd75f", "#ff5faf",
+            "#87ff87", "#ff5f5f", "#5fd7ff", "#d7ff5f", "#d787ff", "#ffaf5f",
+        ]),
+        mk_theme("light-ansi", "#fcfcfc", "#111827", "#6b7280", "#d1d5db", "#005fd7", [
+            "#005fd7", "#d75f00", "#00875f", "#8700af", "#af8700", "#af005f",
+            "#008700", "#d70000", "#0087af", "#5f8700", "#5f00af", "#af5f00",
+        ]),
+        // Catppuccin family
+        mk_theme("catppuccin-mocha", "#1e1e2e", "#cdd6f4", "#a6adc8", "#313244", "#89b4fa", [
             "#89b4fa", "#fab387", "#94e2d5", "#cba6f7", "#f9e2af", "#f38ba8",
             "#a6e3a1", "#89dceb", "#f5c2e7", "#74c7ec", "#eba0ac", "#b4befe",
         ]),
-        mk_theme("catppuccin-latte", "#eff1f5", "#4c4f69", "#6c6f85", "#ccd0da", "#1e66f5", &[
+        mk_theme("catppuccin-macchiato", "#24273a", "#cad3f5", "#a5adcb", "#363a4f", "#8aadf4", [
+            "#8aadf4", "#f5a97f", "#8bd5ca", "#c6a0f6", "#eed49f", "#ed8796",
+            "#a6da95", "#91d7e3", "#f5bde6", "#7dc4e4", "#ee99a0", "#b7bdf8",
+        ]),
+        mk_theme("catppuccin-frappe", "#303446", "#c6d0f5", "#a5adce", "#414559", "#8caaee", [
+            "#8caaee", "#ef9f76", "#81c8be", "#ca9ee6", "#e5c890", "#e78284",
+            "#a6d189", "#99d1db", "#f4b8e4", "#85c1dc", "#ea999c", "#babbf1",
+        ]),
+        mk_theme("catppuccin-latte", "#eff1f5", "#4c4f69", "#6c6f85", "#ccd0da", "#1e66f5", [
             "#1e66f5", "#fe640b", "#179299", "#8839ef", "#df8e1d", "#d20f39",
             "#40a02b", "#04a5e5", "#ea76cb", "#209fb5", "#e64553", "#7287fd",
         ]),
-        mk_theme("dracula", "#282a36", "#f8f8f2", "#6272a4", "#44475a", "#bd93f9", &[
+        // Iconic editor & terminal themes
+        mk_theme("kanagawa", "#1f1f28", "#dcd7ba", "#727169", "#2a2a37", "#7e9cd8", [
+            "#7e9cd8", "#ffa066", "#7aa89f", "#957fb8", "#e6c384", "#e46876",
+            "#98bb6c", "#7fb4ca", "#d27e99", "#c0a36e", "#ff5d62", "#6a9589",
+        ]),
+        mk_theme("everforest-dark", "#2d353b", "#d3c6aa", "#859289", "#3d484d", "#a7c080", [
+            "#a7c080", "#e69875", "#83c092", "#d699b6", "#dbbc7f", "#e67e80",
+            "#7fbbb3", "#b8cc92", "#e8a888", "#97cba4", "#dfb0c6", "#e2c896",
+        ]),
+        mk_theme("everforest-light", "#fdf6e3", "#5c6a72", "#939f91", "#e0dcc7", "#8da101", [
+            "#8da101", "#f57d26", "#35a77c", "#df69ba", "#dfa000", "#f85552",
+            "#3a94c5", "#6e8a1e", "#d6681e", "#2b8a66", "#ba5299", "#c28800",
+        ]),
+        mk_theme("one-dark", "#282c34", "#abb2bf", "#5c6370", "#3e4451", "#61afef", [
+            "#61afef", "#d19a66", "#56b6c2", "#c678dd", "#e5c07b", "#e06c75",
+            "#98c379", "#528bff", "#be5046", "#7ec699", "#d8a6ff", "#f0c674",
+        ]),
+        mk_theme("github-dark", "#0d1117", "#c9d1d9", "#8b949e", "#30363d", "#2f81f7", [
+            "#2f81f7", "#f0883e", "#3fb950", "#a371f7", "#d29922", "#f85149",
+            "#39c5cf", "#db61a2", "#79c0ff", "#56d364", "#ffa657", "#d2a8ff",
+        ]),
+        mk_theme("github-light", "#ffffff", "#24292f", "#57606a", "#d0d7de", "#0969da", [
+            "#0969da", "#bc4c00", "#1a7f37", "#8250df", "#9a6700", "#cf222e",
+            "#1b7c83", "#bf3989", "#218bff", "#2da44e", "#e16f24", "#a475f9",
+        ]),
+        mk_theme("ayu-dark", "#0b0e14", "#bfbdb6", "#636a72", "#1c212b", "#e6b450", [
+            "#39bae6", "#ff8f40", "#aad94c", "#d2a6ff", "#e6b450", "#f07178",
+            "#95e6cb", "#59c2ff", "#ffb454", "#7fd962", "#f26d78", "#ffee99",
+        ]),
+        mk_theme("ayu-mirage", "#1f2430", "#cccac2", "#707a8c", "#2d3444", "#ffcc66", [
+            "#73d0ff", "#ffad66", "#d5ff80", "#dfbfff", "#ffcc66", "#f28779",
+            "#95e6cb", "#5ccfe6", "#ffd173", "#bae67e", "#ff6666", "#f29e74",
+        ]),
+        mk_theme("dracula", "#282a36", "#f8f8f2", "#6272a4", "#44475a", "#bd93f9", [
             "#8be9fd", "#ffb86c", "#50fa7b", "#bd93f9", "#f1fa8c", "#ff79c6",
             "#ff5555", "#69ff94", "#a4ffff", "#d6acff", "#ffffa5", "#ff92df",
         ]),
-        mk_theme("monokai", "#272822", "#f8f8f2", "#75715e", "#3e3d32", "#a6e22e", &[
+        mk_theme("monokai", "#272822", "#f8f8f2", "#75715e", "#3e3d32", "#a6e22e", [
             "#66d9ef", "#fd971f", "#a6e22e", "#ae81ff", "#e6db74", "#f92672",
             "#38bdf8", "#fb7185", "#4ade80", "#c084fc", "#facc15", "#2dd4bf",
         ]),
-        mk_theme("solarized-dark", "#002b36", "#93a1a1", "#657b83", "#073642", "#268bd2", &[
+        mk_theme("solarized-dark", "#002b36", "#93a1a1", "#657b83", "#073642", "#268bd2", [
             "#268bd2", "#cb4b16", "#2aa198", "#6c71c4", "#b58900", "#d33682",
             "#859900", "#dc322f", "#58a6ff", "#f59e0b", "#2dd4bf", "#a78bfa",
         ]),
-        mk_theme("solarized-light", "#fdf6e3", "#586e75", "#93a1a1", "#eee8d5", "#268bd2", &[
+        mk_theme("solarized-light", "#fdf6e3", "#586e75", "#93a1a1", "#eee8d5", "#268bd2", [
             "#268bd2", "#cb4b16", "#2aa198", "#6c71c4", "#b58900", "#d33682",
             "#859900", "#dc322f", "#0284c7", "#c2410c", "#0f766e", "#7c3aed",
         ]),
-        mk_theme("nord", "#2e3440", "#eceff4", "#9aa5b8", "#3b4252", "#88c0d0", &[
+        mk_theme("nord", "#2e3440", "#eceff4", "#9aa5b8", "#3b4252", "#88c0d0", [
             "#88c0d0", "#d08770", "#a3be8c", "#b48ead", "#ebcb8b", "#bf616a",
             "#81a1c1", "#8fbcbb", "#5e81ac", "#e5c07b", "#98c379", "#c678dd",
         ]),
-        mk_theme("gruvbox", "#282828", "#ebdbb2", "#a89984", "#3c3836", "#fabd2f", &[
+        mk_theme("gruvbox", "#282828", "#ebdbb2", "#a89984", "#3c3836", "#fabd2f", [
             "#83a598", "#fe8019", "#b8bb26", "#d3869b", "#fabd2f", "#fb4934",
             "#8ec07c", "#458588", "#d65d0e", "#98971a", "#b16286", "#cc241d",
         ]),
-        mk_theme("paper", "#fcfefb", "#3e4952", "#64707a", "#e4e4e7", "#2563eb", &PAL_LIGHT_EDITORIAL),
+        mk_theme("synthwave", "#262335", "#ffffff", "#848bbd", "#34294f", "#ff7edb", [
+            "#36f9f6", "#ff7edb", "#72f1b8", "#fede5d", "#fe4450", "#b893ce",
+            "#03edf9", "#ff8b39", "#f97e72", "#a8ff60", "#e95678", "#c792ea",
+        ]),
+        mk_theme("vesper", "#101010", "#ffffff", "#a0a0a0", "#232323", "#ffc799", [
+            "#ffc799", "#99ffe4", "#ff8080", "#a0a0ff", "#ffe599", "#ff99cc",
+            "#80d4ff", "#b8ff99", "#ffb380", "#99d6c2", "#d499ff", "#e6e6e6",
+        ]),
+        mk_theme("paper", "#fcfefb", "#3e4952", "#64707a", "#e4e4e7", "#2563eb", [
+            "#2563eb", "#d95f36", "#0d9488", "#7c3aed", "#ca8a04", "#be185d",
+            "#15803d", "#dc2626", "#0284c7", "#65a30d", "#9333ea", "#c2410c",
+        ]),
         Theme {
             name: "terminal".into(),
             bg: "#0d0f12".into(),
@@ -251,7 +392,13 @@ pub fn builtin_themes() -> Vec<Theme> {
             font: "ui-monospace, SFMono-Regular, Menlo, monospace".into(),
             plot_font: default_plot_font(),
             radius_px: 4,
-            palette: PAL_DARK_VIVID.iter().map(|s| (*s).to_string()).collect(),
+            palette: [
+                "#e2e8f0", "#38bdf8", "#34d399", "#fbbf24", "#f87171", "#a78bfa",
+                "#22d3ee", "#fb923c", "#4ade80", "#f472b6", "#94a3b8", "#facc15",
+            ]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         },
     ]
 }
@@ -370,29 +517,58 @@ pub fn save_config(cfg: &UserConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn builtin_themes_present() {
+    fn builtin_themes_present_and_unique_palettes() {
         let themes = builtin_themes();
-        assert_eq!(themes.len(), 22);
+        assert_eq!(themes.len(), 36);
         assert_eq!(themes[0].name, "midnight");
         assert_eq!(UserConfig::default().theme, "midnight");
         assert_eq!(get_theme("nonexistent-theme").name, "midnight");
+
+        let mut unique_names = HashSet::new();
+        let mut unique_palettes = HashSet::new();
         for t in &themes {
+            assert!(unique_names.insert(t.name.clone()), "duplicate theme {}", t.name);
             assert!(
                 t.palette.len() >= 12,
                 "theme {} has only {} palette colors",
                 t.name,
                 t.palette.len()
             );
+            assert!(
+                unique_palettes.insert(t.palette.clone()),
+                "theme {} shares a duplicate palette",
+                t.name
+            );
             assert!(parse_hex_rgb(&t.bg).is_some(), "bad bg in {}", t.name);
             assert!(parse_hex_rgb(&t.fg).is_some(), "bad fg in {}", t.name);
+            for hex in &t.palette {
+                assert!(parse_hex_rgb(hex).is_some(), "bad palette hex {hex} in {}", t.name);
+            }
         }
+        assert_eq!(unique_palettes.len(), 36);
+
         assert_eq!(LineStyle::for_index(0, 12), LineStyle::Solid);
         assert_eq!(LineStyle::for_index(12, 12), LineStyle::Dashed);
         assert_eq!(LineStyle::for_index(24, 12), LineStyle::Dotted);
         assert_eq!(LineStyle::for_index(36, 12), LineStyle::DashDot);
         assert_eq!(LineStyle::Dashed.svg_dasharray(), Some("7,4"));
+    }
+
+    #[test]
+    fn standalone_palettes_and_resolution() {
+        let presets = builtin_palettes();
+        assert_eq!(presets.len(), 9);
+        let midnight = get_theme("midnight");
+        assert_eq!(resolve_palette(&midnight, None), midnight.palette);
+        assert_eq!(resolve_palette(&midnight, Some("theme")), midnight.palette);
+        let viridis = resolve_palette(&midnight, Some("viridis"));
+        assert_eq!(viridis.len(), 12);
+        assert_ne!(viridis, midnight.palette);
+        let nord = get_theme("nord");
+        assert_eq!(resolve_palette(&midnight, Some("nord")), nord.palette);
     }
 
     #[test]
@@ -421,7 +597,7 @@ mod tests {
         let paper = list.iter().find(|t| t.name == "paper").unwrap();
         assert_eq!(paper.bg, "#ffffff");
         assert_eq!(paper.fg, "#111111");
-        assert_eq!(list.len(), 22);
+        assert_eq!(list.len(), 36);
         let _ = fs::remove_dir_all(&dir);
     }
 

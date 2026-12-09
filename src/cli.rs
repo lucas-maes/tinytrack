@@ -1484,57 +1484,161 @@ fn fetch_latest_stable_tag() -> std::io::Result<Option<String>> {
     }
 }
 
-fn run_update_opts(use_main: bool) -> std::io::Result<String> {
+fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let core = s
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+/// Silently check GitHub `/releases/latest` and return `Some(tag)` only if strictly newer
+/// than the compiled `CARGO_PKG_VERSION`.
+pub fn check_newer_release() -> Option<String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "3",
+        "-K",
+        "-",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: tinytrack",
+        GITHUB_LATEST_RELEASE_API,
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Ok(tok) = env::var("GITHUB_TOKEN") {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                let esc = trimmed
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace(['\r', '\n'], "");
+                let _ = writeln!(stdin, "header = \"Authorization: Bearer {esc}\"");
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tag = parse_latest_release_tag(&out.stdout)?;
+    is_newer_version(&tag, env!("CARGO_PKG_VERSION")).then_some(tag)
+}
+
+fn run_update_opts(use_main: bool, verbose: bool) -> std::io::Result<String> {
     let mut args: Vec<String> = vec!["install".into(), "--git".into(), GITHUB_REPO_URL.into()];
     let label = if use_main {
-        println!("Updating tinytrack from main branch...");
+        if verbose {
+            println!("Updating tinytrack from main branch...");
+        }
         args.extend(["--branch".into(), "main".into(), "--force".into()]);
         "main".to_string()
     } else {
         match fetch_latest_stable_tag()? {
             Some(tag) => {
-                println!("Updating tinytrack to latest stable release {tag}...");
+                if verbose {
+                    println!("Updating tinytrack to latest stable release {tag}...");
+                }
                 args.extend(["--tag".into(), tag.clone(), "--force".into()]);
                 tag
             }
             None => {
-                println!("No stable GitHub release published yet; installing latest main...");
+                if verbose {
+                    println!("No stable GitHub release published yet; installing latest main...");
+                }
                 args.extend(["--branch".into(), "main".into(), "--force".into()]);
                 "main".to_string()
             }
         }
     };
 
-    let install = std::process::Command::new("cargo")
-        .args(&args)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()?;
-    if !install.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("cargo install failed ({install})"),
-        ));
+    if verbose {
+        let status = std::process::Command::new("cargo")
+            .args(&args)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("cargo install failed ({status})"),
+            ));
+        }
+    } else {
+        let out = std::process::Command::new("cargo")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()?;
+        if !out.status.success() {
+            let err_line = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("cargo install failed ({})", out.status));
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, err_line));
+        }
     }
-    Ok(format!("Updated tinytrack to {label}"))
+    Ok(label)
+}
+
+/// Silently update `tinytrack` & `tt` to the latest stable GitHub release (hiding compiler output).
+pub fn run_update_silent() -> std::io::Result<String> {
+    run_update_opts(false, false)
 }
 
 /// Update `tinytrack` & `tt` to the latest stable GitHub release (fallback to `main` if none published).
 pub fn run_update() -> std::io::Result<String> {
-    run_update_opts(false)
+    let label = run_update_opts(false, true)?;
+    Ok(format!("Updated tinytrack to {label}"))
 }
 
 fn cmd_update(args: &[String]) -> Result<(), String> {
     let mut use_main = false;
+    let mut verbose = false;
     for arg in args {
         match arg.as_str() {
             "--main" => use_main = true,
-            other => return Err(format!("unknown flag for update: {other} (supported: --main)")),
+            "--verbose" | "-v" => verbose = true,
+            other => {
+                return Err(format!(
+                    "unknown flag for update: {other} (supported: --main, --verbose)"
+                ));
+            }
         }
     }
-    let msg = run_update_opts(use_main).map_err(|e| e.to_string())?;
-    println!("{msg}");
+    if !verbose {
+        println!(
+            "Updating tinytrack{}...",
+            if use_main { " (main)" } else { "" }
+        );
+    }
+    let label = run_update_opts(use_main, verbose).map_err(|e| e.to_string())?;
+    println!("✓ Updated tinytrack to {label}");
     Ok(())
 }
 
@@ -1565,12 +1669,74 @@ fn cmd_theme(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_palette(args: &[String]) -> Result<(), String> {
+    let presets = crate::theme::builtin_palettes();
+    let themes = crate::theme::load_all_themes();
+    let mut cfg = crate::theme::load_config();
+    if let Some(name) = args.first() {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("theme") {
+            cfg.palette = None;
+            crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+            println!("Plot palette reset to active theme ({})", cfg.theme);
+            return Ok(());
+        }
+        let canonical = presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .map(|p| p.name.to_string())
+            .or_else(|| {
+                themes
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+                    .map(|t| t.name.clone())
+            })
+            .ok_or_else(|| {
+                let avail = presets
+                    .iter()
+                    .map(|p| p.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("unknown palette '{trimmed}' (presets: {avail}, or any theme name)")
+            })?;
+        cfg.palette = Some(canonical.clone());
+        crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+        println!("Plot palette set to {canonical}");
+        return Ok(());
+    }
+    let active = cfg.palette.as_deref().unwrap_or("theme");
+    for p in &presets {
+        let marker = if p.name.eq_ignore_ascii_case(active) { "*" } else { " " };
+        println!("{marker} {:<14} {}", p.name, p.desc);
+    }
+    if !presets.iter().any(|p| p.name.eq_ignore_ascii_case(active)) {
+        println!("* {:<14} (borrowed from theme)", active);
+    }
+    Ok(())
+}
+
+fn cmd_vim(args: &[String]) -> Result<(), String> {
+    let mut cfg = crate::theme::load_config();
+    let next = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => !cfg.vim_keys,
+        Some("on" | "1" | "true" | "yes") => true,
+        Some("off" | "0" | "false" | "no") => false,
+        Some(other) => return Err(format!("invalid vim flag '{other}' (expected on or off)")),
+    };
+    cfg.vim_keys = next;
+    crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+    println!("Vim keybindings: {}", if next { "on" } else { "off" });
+    Ok(())
+}
+
 fn cmd_config() -> Result<(), String> {
     let cfg = crate::theme::load_config();
     println!("theme          {}", cfg.theme);
+    println!("palette        {}", cfg.palette.as_deref().unwrap_or("theme"));
     println!("ema            {:.2}", cfg.ema);
     println!("sync_secs      {}", cfg.sync_secs);
     println!("show_preempted {}", cfg.show_preempted);
+    println!("vim_keys       {}", cfg.vim_keys);
     println!("themes_dir     {}", crate::theme::themes_dir().display());
     Ok(())
 }
@@ -1647,9 +1813,12 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
         "show_preempted" => {
             cfg.show_preempted = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
+        "vim_keys" => {
+            cfg.vim_keys = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
         other => {
             return Err(format!(
-                "unknown config key '{other}' (expected theme, ema, sync_secs, or show_preempted)"
+                "unknown config key '{other}' (expected theme, ema, sync_secs, show_preempted, or vim_keys)"
             ));
         }
     }
@@ -1739,8 +1908,8 @@ fn usage() {
            wandb|swanlab|tensorboard|tb <spec|url|local_path> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
-           theme [name] | config | set <key> <value> | rate <secs|off>\n\
-           update [--main] | keygen [--out PATH] [--force]\n\
+           theme [name] | palette [name] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
+           update [--main] [--verbose] | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
     );
@@ -1771,6 +1940,8 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("ssh") => cmd_ssh_shortcut(&args[2..]),
         Some("dir") => cmd_dir_shortcut(&args[2..]),
         Some("theme") => cmd_theme(&args[2..]),
+        Some("palette") => cmd_palette(&args[2..]),
+        Some("vim") => cmd_vim(&args[2..]),
         Some("config") => cmd_config(),
         Some("set") => cmd_set(&args[2..]),
         Some("rate") => cmd_rate(&args[2..]),
@@ -1864,5 +2035,15 @@ mod tests {
         assert_eq!(parse_rate_secs("off").unwrap(), 0);
         assert_eq!(parse_rate_secs("0").unwrap(), 0);
         assert!(parse_rate_secs("abc").is_err());
+    }
+
+    #[test]
+    fn semver_is_newer() {
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("v0.1.1", "0.1.0"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.1.0", "0.1.0"));
+        assert!(!is_newer_version("v0.0.9", "0.1.0"));
+        assert!(!is_newer_version("not-a-ver", "0.1.0"));
     }
 }

@@ -1,16 +1,28 @@
-# Themes & User Options
+# Themes & Plot Palettes
 
-`tinytrack` ships with **22 built-in themes** inspired by Grok CLI, Claude Code, and OpenAI Codex / classic developer palettes, and supports custom JSON themes — no rebuild required.
+`tinytrack` ships with **36 iconic built-in themes** — every theme has its own bespoke **12-color** plot line palette — plus **9 standalone plot palette presets** and 10-line custom JSON themes.
 
-## Built-in Themes (22)
+## Built-in Themes (36)
 
-- **Core & Grok CLI**: `midnight` *(default)*, `grok-night`, `grok-day`, `tokyo-night`, `rose-pine-moon`, `oscura-midnight`
+- **Core & Grok CLI**: `midnight` *(default)*, `grok-night`, `grok-day`, `tokyo-night`, `tokyo-night-light`, `rose-pine-moon`, `rose-pine-dawn`, `oscura-midnight`, `vesper`
 - **Claude Code**: `claude-dark`, `claude-light`, `dark-daltonized` *(Okabe-Ito CVD-safe)*, `light-daltonized` *(Okabe-Ito CVD-safe)*, `dark-ansi`, `light-ansi`
-- **Codex & Developer Classics**: `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `monokai`, `solarized-dark`, `solarized-light`, `nord`, `gruvbox`, `paper`, `terminal`
+- **Catppuccin**: `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `catppuccin-latte`
+- **Developer Classics**: `kanagawa`, `everforest-dark`, `everforest-light`, `one-dark`, `github-dark`, `github-light`, `ayu-dark`, `ayu-mirage`, `dracula`, `monokai`, `solarized-dark`, `solarized-light`, `synthwave`, `nord`, `gruvbox`, `paper`, `terminal`
 
-## Multi-Run Palette (48 Distinct Styles)
+## Plot Line Palettes (`/palette` & `tt palette`)
 
-Every built-in theme defines a curated **12-color** high-distinguishability `palette`. When plotting more than 12 runs simultaneously, `tinytrack` automatically cycles across **4 line dash styles** (both in Kitty Graphics terminal plots and standalone SVG/PNG exports), giving **12 colors × 4 styles = 48 distinct run styles**:
+Every theme starts with its own distinct 12-color curve palette, or you can override just the plot line colors independently with `/palette <name>` (live preview as you arrow through suggestions!) or `tt palette <name>`:
+
+- **`theme`** — use the active theme's own 12-color palette (clears override)
+- **`okabe-ito`** — Okabe-Ito colorblind-safe scientific palette
+- **`viridis`** / **`plasma`** — perceptually uniform scientific colormaps
+- **`tableau`** / **`pastel`** / **`neon`** / **`earth`** — curated editorial palettes
+- **`mono`** — crisp grayscale steps paired with dash styles
+- **Any theme name** — e.g. `/palette kanagawa` borrows Kanagawa's 12-color curve palette on top of your active theme
+
+## 48 Distinct Run Styles (12 Colors × 4 Dash Styles)
+
+When plotting more than 12 runs simultaneously, `tinytrack` automatically cycles across **4 line dash styles** (in Kitty Graphics terminal plots and standalone SVG/PNG exports):
 
 - Runs `1–12`: `━` Solid
 - Runs `13–24`: `┅` Dashed
@@ -38,11 +50,11 @@ Drop any `*.json` file into `~/.config/tinytrack/themes/` (or `./themes/` in you
 
 Any custom theme is discovered automatically on startup (a custom file with the same `name` overrides a built-in).
 
-## Switching Themes & Persisting Options
+## Switching Themes, Palettes & Options
 
 - **Terminal TUI (`tt`)**:
-  - `/theme` — open the scrollable live-preview Theme Picker (`↑`/`↓`/`PgUp`/`PgDn`/mouse wheel)
-  - `/theme <name>` — switch directly (`Tab` / `→` accepts ghost autocomplete)
-  - `/config` — view current persisted options and custom themes path
+  - `/theme [name]` — scrollable live-preview Theme Picker (`Tab`/`→` accepts ghost autocomplete)
+  - `/palette [name]` — live-preview plot curve palette switcher (`Esc` restores, `Enter` saves)
+  - `/config` — view persisted options and custom themes path
   - `/set <key> <val>` — persist `theme`, `ema`, `sync_secs`, or `show_preempted` to `~/.config/tinytrack/config.json`
-- **CLI**: `tt theme <name>`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`
+- **CLI**: `tt theme <name>`, `tt palette <name>`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`
