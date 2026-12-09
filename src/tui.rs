@@ -63,6 +63,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rename", "Rename focused plot: /rename <title>"),
     ("/dup", "Duplicate focused plot pane (alias /clone)"),
     ("/delete", "Delete a plot pane (red-border mode)"),
+    ("/fold", "Fold plot section: /fold [section|all]"),
+    ("/unfold", "Unfold plot section: /unfold [section|all]"),
     ("/diff", "Compare selected runs"),
     ("/ema", "Set EMA smoothing: /ema <0.0..0.99>"),
     ("/preempted", "Toggle preempted tails"),
@@ -140,6 +142,126 @@ pub(crate) fn clamp_scroll(cursor: usize, scroll: usize, total: usize, visible: 
         s = cursor + 1 - visible;
     }
     s.min(max_scroll)
+}
+
+pub(crate) fn plot_section_name(pane: &PlotPane) -> String {
+    if pane.x_axis != XAxis::Step
+        || pane.title.as_deref().map_or(false, |t| t.ends_with(" (copy)"))
+    {
+        return "custom".into();
+    }
+    if let Some((prefix, _)) = pane.y_metric.split_once('/') {
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    "metrics".into()
+}
+
+pub(crate) fn group_plot_sections(plots: &[PlotPane]) -> Vec<(String, Vec<usize>)> {
+    let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in plots.iter().enumerate() {
+        map.entry(plot_section_name(p)).or_default().push(idx);
+    }
+    let rank = |s: &str| -> u8 {
+        match s {
+            "custom" => 0,
+            "train" => 1,
+            "val" => 2,
+            "eval" => 3,
+            "sys" => 5,
+            _ => 4,
+        }
+    };
+    let mut out: Vec<(String, Vec<usize>)> = map.into_iter().collect();
+    out.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GridRow {
+    Header { section: String, count: usize, folded: bool },
+    Plots(Vec<usize>),
+}
+
+fn build_grid_rows(
+    plots: &[PlotPane],
+    collapsed: &BTreeSet<String>,
+    grid_cols: usize,
+) -> Vec<GridRow> {
+    let gc = grid_cols.max(1);
+    let mut rows = Vec::new();
+    for (section, indices) in group_plot_sections(plots) {
+        let folded = collapsed.contains(&section);
+        rows.push(GridRow::Header { section, count: indices.len(), folded });
+        if !folded {
+            for chunk in indices.chunks(gc) {
+                rows.push(GridRow::Plots(chunk.to_vec()));
+            }
+        }
+    }
+    rows
+}
+
+fn move_visible_plot(
+    plots: &[PlotPane],
+    collapsed: &BTreeSet<String>,
+    plot_idx: usize,
+    grid_cols: usize,
+    dir: NavDir,
+) -> (Focus, usize, bool) {
+    let plot_rows: Vec<Vec<usize>> = build_grid_rows(plots, collapsed, grid_cols)
+        .into_iter()
+        .filter_map(|r| match r {
+            GridRow::Plots(v) => Some(v),
+            GridRow::Header { .. } => None,
+        })
+        .collect();
+    if plot_rows.is_empty() {
+        return match dir {
+            NavDir::Left => (Focus::Sidebar, plot_idx, false),
+            NavDir::Right => (Focus::Grid, plot_idx, true),
+            _ => (Focus::Grid, plot_idx, false),
+        };
+    }
+    let pos = plot_rows
+        .iter()
+        .enumerate()
+        .find_map(|(r, row)| row.iter().position(|&id| id == plot_idx).map(|c| (r, c)))
+        .unwrap_or((0, 0));
+    let (r, c) = pos;
+    match dir {
+        NavDir::Left => {
+            if c == 0 {
+                (Focus::Sidebar, plot_rows[r][c], false)
+            } else {
+                (Focus::Grid, plot_rows[r][c - 1], false)
+            }
+        }
+        NavDir::Right => {
+            if c + 1 >= plot_rows[r].len() {
+                (Focus::Grid, plot_rows[r][c], true)
+            } else {
+                (Focus::Grid, plot_rows[r][c + 1], false)
+            }
+        }
+        NavDir::Up => {
+            if r == 0 {
+                (Focus::Grid, plot_rows[0][c.min(plot_rows[0].len() - 1)], false)
+            } else {
+                let nr = r - 1;
+                (Focus::Grid, plot_rows[nr][c.min(plot_rows[nr].len() - 1)], false)
+            }
+        }
+        NavDir::Down => {
+            if r + 1 >= plot_rows.len() {
+                (Focus::Grid, plot_rows[r][c], false)
+            } else {
+                let nr = r + 1;
+                (Focus::Grid, plot_rows[nr][c.min(plot_rows[nr].len() - 1)], false)
+            }
+        }
+    }
 }
 
 pub(crate) fn grid_move(
@@ -311,7 +433,7 @@ pub(crate) fn resolve_export_path(custom: Option<&str>, default_stem: &str, ext:
 }
 
 #[derive(Debug, Clone)]
-struct PlotPane {
+pub(crate) struct PlotPane {
     y_metric: String,
     x_axis: XAxis,
     title: Option<String>,
@@ -350,6 +472,8 @@ pub(crate) enum SlashCmd {
     Rename(String),
     Dup,
     Delete,
+    Fold(Option<String>),
+    Unfold(Option<String>),
     Diff,
     Ema(f64),
     Preempted,
@@ -425,6 +549,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         }
         "dup" | "clone" => Ok(SlashCmd::Dup),
         "delete" | "rm" => Ok(SlashCmd::Delete),
+        "fold" => Ok(SlashCmd::Fold(if rest.is_empty() { None } else { Some(rest.into()) })),
+        "unfold" => Ok(SlashCmd::Unfold(if rest.is_empty() { None } else { Some(rest.into()) })),
         "diff" => Ok(SlashCmd::Diff),
         "ema" => {
             let v: f64 = rest.parse().map_err(|_| "usage: /ema <0.0..0.99>".to_string())?;
@@ -802,17 +928,18 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             v
         }
         CmdContext::WorkspaceSidebar => vec![
-            "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/delete", "/ema",
-            "/preempted", "/render", "/refresh", "/rate", "/error", "/ls", "/dir", "/ssh",
-            "/wandb", "/swanlab", "/theme", "/config", "/set", "/mouse", "/update", "/help",
-            "/quit",
+            "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/fold", "/unfold",
+            "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
+            "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set", "/mouse",
+            "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
-            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/rate",
-            "/error", "/theme", "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff",
-            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
+            "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
+            "/refresh", "/rate", "/error", "/theme", "/mouse", "/help", "/quit", "/ls", "/plot",
+            "/newplot", "/diff", "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab",
+            "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -871,6 +998,26 @@ pub(crate) fn autocomplete_with_meta(
     let cur_arg = |pos: usize| if trailing_space { "" } else { tokens.get(pos).copied().unwrap_or("") };
 
     match cmd.as_str() {
+        "/fold" | "/unfold" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            let mut secs = BTreeSet::new();
+            for m in metrics {
+                if let Some((pref, _)) = m.split_once('/') {
+                    if !pref.is_empty() {
+                        secs.insert(pref.to_string());
+                    }
+                } else {
+                    secs.insert("metrics".to_string());
+                }
+            }
+            let mut opts: Vec<String> = vec!["all".into()];
+            opts.extend(secs);
+            opts.into_iter()
+                .filter(|s| s.to_ascii_lowercase().contains(&p))
+                .take(6)
+                .map(|s| Suggestion { text: format!("{cmd} {s}"), desc: "section".into() })
+                .collect()
+        }
         "/plot" | "/yaxis" | "/newplot" => {
             let p = cur_arg(1).to_ascii_lowercase();
             metrics
@@ -1736,6 +1883,7 @@ pub(crate) struct Hitboxes {
     pub(crate) search_clear: Option<Rect>,
     pub(crate) plot_grid: Option<Rect>,
     pub(crate) plot_cards: Vec<(usize, Rect)>,
+    pub(crate) section_headers: Vec<(String, Rect)>,
     pub(crate) input_box: Option<Rect>,
     pub(crate) ac_popup: Option<Rect>,
     pub(crate) buttons: Vec<(ActionBtn, Rect)>,
@@ -1843,6 +1991,7 @@ struct App {
     plot_idx: usize,
     plot_row_scroll: usize,
     plot_visible_rows: usize,
+    collapsed_sections: BTreeSet<String>,
     focus: Focus,
     mode: Mode,
     ema: f64,
@@ -1950,6 +2099,7 @@ impl App {
             plot_idx: 0,
             plot_row_scroll: 0,
             plot_visible_rows: 2,
+            collapsed_sections: BTreeSet::new(),
             focus: Focus::Sidebar,
             mode: Mode::Home,
             ema,
@@ -2738,6 +2888,28 @@ impl App {
         self.set_toast(format!("✓ Duplicated pane \"{}\"", orig.display_title()), false);
     }
 
+    fn toggle_section_fold(&mut self, section: &str, force: Option<bool>) {
+        let should_fold = force.unwrap_or_else(|| !self.collapsed_sections.contains(section));
+        if should_fold {
+            self.collapsed_sections.insert(section.to_string());
+        } else {
+            self.collapsed_sections.remove(section);
+        }
+        // If current plot is now inside a folded section, move focus to first visible plot
+        if let Some(cur) = self.plots.get(self.plot_idx) {
+            if self.collapsed_sections.contains(&plot_section_name(cur)) {
+                if let Some((ni, _)) = self
+                    .plots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| !self.collapsed_sections.contains(&plot_section_name(p)))
+                {
+                    self.plot_idx = ni;
+                }
+            }
+        }
+    }
+
     fn delete_pane(&mut self, idx: usize) {
         if idx >= self.plots.len() {
             self.delete_mode = false;
@@ -2852,6 +3024,8 @@ impl App {
                     | SlashCmd::Show(_)
                     | SlashCmd::Plot(_)
                     | SlashCmd::NewPlot { .. }
+                    | SlashCmd::Fold(_)
+                    | SlashCmd::Unfold(_)
                     | SlashCmd::Delete
                     | SlashCmd::Diff
                     | SlashCmd::Ema(_)
@@ -3013,6 +3187,47 @@ impl App {
                 }
             }
             Ok(SlashCmd::Dup) => self.duplicate_focused_pane(),
+            Ok(SlashCmd::Fold(target)) => {
+                let secs: Vec<String> = group_plot_sections(&self.plots).into_iter().map(|(s, _)| s).collect();
+                match target.as_deref() {
+                    Some("all") => {
+                        for s in &secs { self.collapsed_sections.insert(s.clone()); }
+                        self.set_toast("✓ Folded all plot sections", false);
+                    }
+                    Some(name) => {
+                        if let Some(found) = secs.iter().find(|s| s.eq_ignore_ascii_case(name)).cloned() {
+                            self.toggle_section_fold(&found, Some(true));
+                            self.set_toast(format!("✓ Folded section {found}"), false);
+                        } else {
+                            self.set_toast(format!("unknown section '{name}'"), true);
+                        }
+                    }
+                    None => {
+                        if let Some(p) = self.plots.get(self.plot_idx) {
+                            let sec = plot_section_name(p);
+                            self.toggle_section_fold(&sec, Some(true));
+                            self.set_toast(format!("✓ Folded section {sec}"), false);
+                        }
+                    }
+                }
+            }
+            Ok(SlashCmd::Unfold(target)) => {
+                let secs: Vec<String> = group_plot_sections(&self.plots).into_iter().map(|(s, _)| s).collect();
+                match target.as_deref() {
+                    None | Some("all") => {
+                        self.collapsed_sections.clear();
+                        self.set_toast("✓ Unfolded all plot sections", false);
+                    }
+                    Some(name) => {
+                        if let Some(found) = secs.iter().find(|s| s.eq_ignore_ascii_case(name)).cloned() {
+                            self.toggle_section_fold(&found, Some(false));
+                            self.set_toast(format!("✓ Unfolded section {found}"), false);
+                        } else {
+                            self.set_toast(format!("unknown section '{name}'"), true);
+                        }
+                    }
+                }
+            }
             Ok(SlashCmd::Delete) => {
                 if self.plots.is_empty() {
                     self.set_toast("No plot panes to delete", true);
@@ -3328,6 +3543,12 @@ impl App {
                                 self.user_cleared_all = true;
                             }
                         }
+                        return;
+                    }
+                }
+                for (sec, r) in self.hits.section_headers.clone() {
+                    if rect_contains(r, x, y) {
+                        self.toggle_section_fold(&sec, None);
                         return;
                     }
                 }
@@ -3748,47 +3969,44 @@ impl App {
                 },
                 Focus::Grid => match key.code {
                     KeyCode::Left | KeyCode::Char('h') => {
-                        let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Left);
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Left);
                         self.focus = nf; self.plot_idx = ni;
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        let gc = spec.grid_cols.max(1);
-                        let at_right_edge = self.plots.is_empty()
-                            || gc == 1
-                            || self.plot_idx % gc == gc - 1
-                            || self.plot_idx + 1 >= self.plots.len();
-                        if at_right_edge {
+                        let (nf, ni, hit_right) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Right);
+                        if hit_right {
                             self.mode = Mode::ConfigTable {
                                 row: self.run_cursor,
                                 col_scroll: 0,
                                 diff_only: false,
                             };
                         } else {
-                            let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
                             self.focus = nf; self.plot_idx = ni;
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Up);
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Up);
                         self.focus = nf; self.plot_idx = ni;
-                        let gc = spec.grid_cols.max(1);
-                        self.plot_row_scroll = clamp_scroll(
-                            self.plot_idx / gc,
-                            self.plot_row_scroll,
-                            self.plots.len().div_ceil(gc),
-                            self.plot_visible_rows,
-                        );
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Down);
+                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Down);
                         self.focus = nf; self.plot_idx = ni;
-                        let gc = spec.grid_cols.max(1);
-                        self.plot_row_scroll = clamp_scroll(
-                            self.plot_idx / gc,
-                            self.plot_row_scroll,
-                            self.plots.len().div_ceil(gc),
-                            self.plot_visible_rows,
-                        );
+                    }
+                    KeyCode::Char('z') => {
+                        if let Some(p) = self.plots.get(self.plot_idx) {
+                            let sec = plot_section_name(p);
+                            self.toggle_section_fold(&sec, None);
+                        }
+                    }
+                    KeyCode::Char('Z') => {
+                        let secs: Vec<String> = group_plot_sections(&self.plots).into_iter().map(|(s, _)| s).collect();
+                        if self.collapsed_sections.len() >= secs.len() {
+                            self.collapsed_sections.clear();
+                            self.set_toast("✓ Unfolded all plot sections", false);
+                        } else {
+                            for s in secs { self.collapsed_sections.insert(s); }
+                            self.set_toast("✓ Folded all plot sections", false);
+                        }
                     }
                     KeyCode::PageUp => {
                         let gc = spec.grid_cols.max(1);
@@ -4704,33 +4922,95 @@ impl App {
             return;
         }
         let gc = grid_cols.max(1);
-        let visible_rows = if area.height >= 24 { 2 } else { 1 };
-        self.plot_visible_rows = visible_rows;
-        let total_rows = self.plots.len().div_ceil(gc);
-        let focus_row = self.plot_idx / gc;
-        self.plot_row_scroll = clamp_scroll(focus_row, self.plot_row_scroll, total_rows, visible_rows);
-        let start_row = self.plot_row_scroll;
+        let rows = build_grid_rows(&self.plots, &self.collapsed_sections, gc);
+        let visible_card_rows = if area.height >= 26 { 2 } else { 1 };
+        self.plot_visible_rows = visible_card_rows;
+        let card_h: u16 = if visible_card_rows == 2 {
+            (area.height.saturating_sub(3) / 2).max(9)
+        } else {
+            area.height.saturating_sub(2).max(8)
+        };
 
-        let row_constraints = vec![Constraint::Ratio(1, visible_rows as u32); visible_rows];
-        let row_rects = RLayout::default()
-            .direction(Direction::Vertical)
-            .spacing(1)
-            .constraints(row_constraints)
-            .split(area);
+        // Find the GridRow index containing the focused plot_idx
+        let focus_grid_row = rows
+            .iter()
+            .position(|r| matches!(r, GridRow::Plots(ids) if ids.contains(&self.plot_idx)))
+            .unwrap_or(0);
+        // Ensure focused row (and its immediately preceding header if any) fits in viewport
+        let mut start = self.plot_row_scroll.min(rows.len().saturating_sub(1));
+        if focus_grid_row < start {
+            start = if focus_grid_row > 0 && matches!(rows[focus_grid_row - 1], GridRow::Header { .. }) {
+                focus_grid_row - 1
+            } else {
+                focus_grid_row
+            };
+        } else {
+            // Advance start until focus_grid_row fits within area.height
+            let row_height = |r: &GridRow| -> u16 {
+                match r {
+                    GridRow::Header { .. } => 1,
+                    GridRow::Plots(_) => card_h + 1,
+                }
+            };
+            loop {
+                let needed: u16 = rows[start..=focus_grid_row].iter().map(row_height).sum();
+                if needed <= area.height + 1 || start >= focus_grid_row {
+                    break;
+                }
+                start += 1;
+            }
+        }
+        self.plot_row_scroll = start;
 
-        for (rel_r, gr) in (start_row..(start_row + visible_rows)).enumerate() {
-            let col_constraints = vec![Constraint::Ratio(1, gc as u32); gc];
-            let col_rects = RLayout::default()
-                .direction(Direction::Horizontal)
-                .spacing(1)
-                .constraints(col_constraints)
-                .split(row_rects[rel_r]);
-            for col in 0..gc {
-                let idx = gr * gc + col;
-                if let Some(pane) = self.plots.get(idx).cloned() {
-                    let focused = self.focus == Focus::Grid && idx == self.plot_idx;
-                    self.hits.plot_cards.push((idx, col_rects[col]));
-                    self.draw_plot_card(f, col_rects[col], &pane, focused);
+        let mut y = area.y;
+        let bottom = area.y.saturating_add(area.height);
+        for row in &rows[start..] {
+            if y >= bottom {
+                break;
+            }
+            match row {
+                GridRow::Header { section, count, folded } => {
+                    let h_rect = Rect { x: area.x, y, width: area.width, height: 1 };
+                    let icon = if *folded { "+" } else { "−" };
+                    let lbl = format!(" {icon} {section} ({count}) ");
+                    let rule_w = (area.width as usize).saturating_sub(lbl.chars().count());
+                    let lbl_st = if *folded {
+                        Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
+                    };
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(lbl, lbl_st),
+                            Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border)),
+                        ]))
+                        .style(Style::default().bg(self.theme.canvas_bg)),
+                        h_rect,
+                    );
+                    self.hits.section_headers.push((section.clone(), h_rect));
+                    y = y.saturating_add(1);
+                }
+                GridRow::Plots(indices) => {
+                    let rem = bottom.saturating_sub(y);
+                    if rem < 6 {
+                        break;
+                    }
+                    let h = card_h.min(rem);
+                    let row_rect = Rect { x: area.x, y, width: area.width, height: h };
+                    let col_constraints = vec![Constraint::Ratio(1, gc as u32); gc];
+                    let col_rects = RLayout::default()
+                        .direction(Direction::Horizontal)
+                        .spacing(1)
+                        .constraints(col_constraints)
+                        .split(row_rect);
+                    for (col, &idx) in indices.iter().enumerate() {
+                        if let Some(pane) = self.plots.get(idx).cloned() {
+                            let focused = self.focus == Focus::Grid && idx == self.plot_idx;
+                            self.hits.plot_cards.push((idx, col_rects[col]));
+                            self.draw_plot_card(f, col_rects[col], &pane, focused);
+                        }
+                    }
+                    y = y.saturating_add(h + 1);
                 }
             }
         }
@@ -5767,6 +6047,8 @@ impl App {
                     ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
                     ("/plot", "/plot <metric>", "Open a metric fullscreen", "/plot train/loss"),
                     ("/newplot", "/newplot <y> [x]", "Add custom X/Y plot pane", "/newplot train/loss train/tokens"),
+                    ("/fold", "/fold [section|all]", "Fold a plot section (or press z / Z)", "/fold sys"),
+                    ("/unfold", "/unfold [section|all]", "Unfold a plot section or all", "/unfold all"),
                     ("/ema", "/ema <0..0.99>", "Set EMA curve smoothing", "/ema 0.85"),
                     ("/preempted", "/preempted", "Toggle masked preemption tails", "/preempted"),
                     ("/render", "/render <mode>", "Switch plot renderer (auto|kitty|braille|halfblock)", "/render kitty"),
@@ -6767,5 +7049,30 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(app.selected.contains("p/r1"));
+    }
+
+    #[test]
+    fn plot_sections_group_and_fold() {
+        let plots = vec![
+            PlotPane::new("sys/gpu_util".into(), XAxis::Step),
+            PlotPane::new("train/loss".into(), XAxis::Step),
+            PlotPane::new("train/lr".into(), XAxis::Step),
+            PlotPane::new("val/loss".into(), XAxis::Step),
+            PlotPane::new("loss".into(), XAxis::Step),
+            PlotPane::new("train/loss".into(), XAxis::Time),
+        ];
+        let groups = group_plot_sections(&plots);
+        let names: Vec<&str> = groups.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(names, vec!["custom", "train", "val", "metrics", "sys"]);
+        assert_eq!(groups[1].1, vec![1, 2]);
+
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("train".into());
+        let rows = build_grid_rows(&plots, &collapsed, 2);
+        assert!(rows.iter().any(|r| matches!(r, GridRow::Header { section, count: 2, folded: true } if section == "train")));
+        assert!(!rows.iter().any(|r| matches!(r, GridRow::Plots(ids) if ids.contains(&1))));
+
+        assert_eq!(parse_slash_command("/fold sys").unwrap(), SlashCmd::Fold(Some("sys".into())));
+        assert_eq!(parse_slash_command("/unfold all").unwrap(), SlashCmd::Unfold(Some("all".into())));
     }
 }
