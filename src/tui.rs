@@ -2192,11 +2192,11 @@ struct MediaPromptState {
 struct PullResult {
     provider: &'static str,
     spec: String,
+    out_dir: PathBuf,
     focus_single: bool,
     include_media: bool,
-    remote_pull: Option<(RemoteRef, PathBuf)>,
+    remote_pull: Option<RemoteRef>,
     outcome: Result<Vec<String>, String>,
-    runs: Option<Vec<RunInfo>>,
 }
 
 struct ActiveRemotePull {
@@ -2612,17 +2612,16 @@ impl App {
             return;
         }
         self.stop_remote_pull();
-        let snap = self.source.status();
-        let out_dir = snap.cache_dir.unwrap_or_else(|| PathBuf::from(&snap.dir));
+        let out_dir = import_cache_dir(provider, &spec);
+        let _ = fs::create_dir_all(&out_dir);
         let key = self.key.clone();
-        let store = self.source.store();
         let (tx, rx) = mpsc::channel();
         self.pulling_label = Some(format!("Pulling from {provider}..."));
         self.pull_rx = Some(rx);
 
         thread::spawn(move || {
             let mut focus_single = false;
-            let mut remote_pull: Option<(RemoteRef, PathBuf)> = None;
+            let mut remote_pull: Option<RemoteRef> = None;
             let expanded = expand_tilde_path(&spec);
             let outcome: Result<Vec<String>, String> =
                 if provider == "tensorboard" {
@@ -2639,26 +2638,21 @@ impl App {
                                 pull_swanlab(&remote, &out_dir, key)
                             };
                             if res.is_ok() {
-                                remote_pull = Some((remote, out_dir.clone()));
+                                remote_pull = Some(remote);
                             }
                             res.map_err(|e| e.to_string())
                         }
                         Err(e) => Err(e),
                     }
                 };
-            let runs = if outcome.is_ok() {
-                store.lock().ok().map(|mut s| { let _ = s.refresh(); s.list_runs() })
-            } else {
-                None
-            };
             let _ = tx.send(PullResult {
                 provider,
                 spec,
+                out_dir,
                 focus_single,
                 include_media,
                 remote_pull,
                 outcome,
-                runs,
             });
         });
     }
@@ -2784,7 +2778,12 @@ impl App {
                 self.known_runs.clear();
                 self.user_cleared_all = false;
                 self.active_filter = None;
+                self.search_query.clear();
+                self.search_mode = false;
                 self.plots.clear();
+                self.focused_section = None;
+                self.media_thumbs.clear();
+                self.media_thumb_loading.clear();
                 self.focused_run = None;
                 self.explicit_home = false;
                 self.mode = Mode::Workspace;
@@ -2832,7 +2831,12 @@ impl App {
                 self.known_runs.clear();
                 self.user_cleared_all = false;
                 self.active_filter = None;
+                self.search_query.clear();
+                self.search_mode = false;
                 self.plots.clear();
+                self.focused_section = None;
+                self.media_thumbs.clear();
+                self.media_thumb_loading.clear();
                 self.focused_run = None;
                 self.explicit_home = false;
                 self.mode = Mode::Workspace;
@@ -2960,22 +2964,36 @@ impl App {
             if let Ok(res) = rx.try_recv() {
                 self.pull_rx = None;
                 self.pulling_label = None;
-                if let Some(runs) = res.runs {
-                    self.runs = runs;
-                    self.auto_select_new_runs();
-                    if self.run_cursor >= self.runs.len() {
-                        self.run_cursor = self.runs.len().saturating_sub(1);
-                    }
-                }
                 match res.outcome {
                     Ok(ids) => {
                         let n = ids.len();
+                        let secs = self.source.sync_secs;
+                        let dir_str = res.out_dir.display().to_string();
+                        if let Err(e) = self.source.switch(String::new(), dir_str, secs) {
+                            self.set_toast(format!("{} switch error: {e}", res.provider), true);
+                            dirty = true;
+                            return dirty;
+                        }
+                        self.runs.clear();
+                        self.selected.clear();
+                        self.known_runs.clear();
+                        self.plots.clear();
+                        self.focused_section = None;
+                        self.media_thumbs.clear();
+                        self.media_thumb_loading.clear();
                         self.active_filter = None;
                         self.search_query.clear();
                         self.search_mode = false;
                         self.user_cleared_all = false;
                         self.explicit_home = false;
                         self.focused_run = None;
+                        self.run_cursor = 0;
+                        self.run_scroll = 0;
+                        if let Ok(mut s) = self.source.store().lock() {
+                            let _ = s.refresh();
+                            self.runs = s.list_runs();
+                        }
+                        self.auto_select_new_runs();
                         for id in &ids {
                             if let Ok(r) = resolve_run(&self.runs, id) {
                                 self.selected.insert(r.run_dir.clone());
@@ -3002,9 +3020,8 @@ impl App {
                             dir: res.spec,
                             ssh: None,
                         });
-                        if let Some((remote, out_dir)) = res.remote_pull {
-                            self.start_remote_pull_loop(res.provider, remote, out_dir, res.include_media);
-                            let secs = self.source.sync_secs;
+                        if let Some(remote) = res.remote_pull {
+                            self.start_remote_pull_loop(res.provider, remote, res.out_dir, res.include_media);
                             if secs == 0 {
                                 self.set_toast(
                                     format!("✓ Loaded {n} run(s) from {} (auto-sync paused)", res.provider),
@@ -4480,8 +4497,20 @@ impl App {
                 let secs = self.source.sync_secs;
                 match self.source.switch(String::new(), path.clone(), secs) {
                     Ok(_) => {
-                        self.runs.clear(); self.selected.clear(); self.known_runs.clear(); self.user_cleared_all = false; self.active_filter = None; self.plots.clear();
-                        self.focused_run = None; self.explicit_home = false; self.mode = Mode::Workspace;
+                        self.runs.clear();
+                        self.selected.clear();
+                        self.known_runs.clear();
+                        self.user_cleared_all = false;
+                        self.active_filter = None;
+                        self.search_query.clear();
+                        self.search_mode = false;
+                        self.plots.clear();
+                        self.focused_section = None;
+                        self.media_thumbs.clear();
+                        self.media_thumb_loading.clear();
+                        self.focused_run = None;
+                        self.explicit_home = false;
+                        self.mode = Mode::Workspace;
                         self.active_session = Some(RecentSource {
                             kind: None,
                             dir: path.clone(),
@@ -8784,6 +8813,15 @@ fn mime_to_ext(mime: &str) -> &'static str {
     }
 }
 
+pub(crate) fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
+    let key = format!("{provider}:{}", spec.trim());
+    let hex = stable_hash_hex(&key);
+    let base = env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("imports"))
+        .unwrap_or_else(|| env::temp_dir().join("tinytrack-imports"));
+    base.join(hex)
+}
+
 fn stable_hash_hex(s: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
@@ -9084,6 +9122,12 @@ mod tests {
         assert!(!is_same_recent_session(Some(&wandb_src), &other_wandb));
         assert!(!is_same_recent_session(None, &wandb_src));
         assert!(is_same_recent_session(Some(&ssh_a), &ssh_b));
+        let cache_a = import_cache_dir("wandb", "alice/proj-a");
+        let cache_b = import_cache_dir("wandb", "alice/proj-b");
+        let cache_c = import_cache_dir("swanlab", "alice/proj-a");
+        assert_ne!(cache_a, cache_b);
+        assert_ne!(cache_a, cache_c);
+        assert_eq!(cache_a, import_cache_dir("wandb", " alice/proj-a "));
         assert_eq!(parse_slash_command("/images").unwrap(), SlashCmd::Media);
         assert_eq!(parse_slash_command("/videos").unwrap(), SlashCmd::Media);
         let kpng = kitty_transmit_png(b"\x89PNG\r\n\x1a\n", 40, 12);
