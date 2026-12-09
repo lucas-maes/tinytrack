@@ -74,6 +74,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
     ("/refresh", "Refresh runs / SSH sync now"),
+    ("/error", "Show full sync / connection error details"),
     ("/mouse", "Toggle mouse capture for text selection (m)"),
     ("/update", "Update tinytrack to latest version"),
     ("/help", "Toggle keybindings & command help"),
@@ -360,6 +361,7 @@ pub(crate) enum SlashCmd {
     ExportRun { run: String, metric: String, fmt: String },
     Copy,
     Refresh,
+    Error,
     Mouse(Option<bool>),
     Update,
     Help,
@@ -486,6 +488,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         }
         "copy" => Ok(SlashCmd::Copy),
         "refresh" => Ok(SlashCmd::Refresh),
+        "error" | "errors" => Ok(SlashCmd::Error),
         "mouse" => match rest.to_ascii_lowercase().as_str() {
             "" | "toggle" => Ok(SlashCmd::Mouse(None)),
             "on" | "true" | "1" => Ok(SlashCmd::Mouse(Some(true))),
@@ -784,21 +787,21 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
-                "/mouse", "/update", "/help", "/quit",
+                "/error", "/mouse", "/update", "/help", "/quit",
             ]);
             v
         }
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/delete", "/ema",
-            "/preempted", "/render", "/refresh", "/ls", "/dir", "/ssh", "/wandb", "/swanlab",
-            "/theme", "/config", "/set", "/mouse", "/update", "/help", "/quit",
+            "/preempted", "/render", "/refresh", "/error", "/ls", "/dir", "/ssh", "/wandb",
+            "/swanlab", "/theme", "/config", "/set", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
-            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/theme",
-            "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show", "/config",
-            "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
+            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/error",
+            "/theme", "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show",
+            "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1622,6 +1625,7 @@ pub(crate) enum ActionBtn {
     SelectAll,
     SelectNone,
     ClearFilter,
+    ShowError,
 }
 
 #[derive(Default, Clone)]
@@ -1689,6 +1693,8 @@ struct SshAuthModal {
     pty: SshPtyAuth,
     input: String,
     sent_notice: Option<String>,
+    failed: Option<String>,
+    scroll: usize,
     prev_mode: Mode,
 }
 
@@ -1982,6 +1988,8 @@ impl App {
                     pty,
                     input: String::new(),
                     sent_notice: None,
+                    failed: None,
+                    scroll: 0,
                     prev_mode,
                 });
                 self.mode = Mode::SshAuth;
@@ -2046,15 +2054,26 @@ impl App {
 
     fn poll_background(&mut self) -> bool {
         let mut dirty = false;
-        if let Some(ref modal) = self.ssh_auth {
-            let (_, _, done) = modal.pty.snapshot();
-            self.tick = self.tick.wrapping_add(1);
-            dirty = true;
-            if let Some(res) = done {
-                if let Some(finished) = self.ssh_auth.take() {
-                    self.mode = finished.prev_mode;
-                    self.finish_ssh_switch(finished.spec, finished.dir, res);
+        let mut completed_ok = false;
+        if let Some(ref mut modal) = self.ssh_auth {
+            if modal.failed.is_none() {
+                let (_, _, done) = modal.pty.snapshot();
+                self.tick = self.tick.wrapping_add(1);
+                dirty = true;
+                match done {
+                    Some(Ok(())) => completed_ok = true,
+                    Some(Err(err)) => {
+                        modal.failed = Some(err);
+                        modal.scroll = usize::MAX;
+                    }
+                    None => {}
                 }
+            }
+        }
+        if completed_ok {
+            if let Some(finished) = self.ssh_auth.take() {
+                self.mode = finished.prev_mode;
+                self.finish_ssh_switch(finished.spec, finished.dir, Ok(()));
             }
         }
         if let Some((_, _, t)) = self.toast {
@@ -2550,6 +2569,34 @@ impl App {
         self.set_toast(format!("✓ Deleted pane \"{title}\""), false);
     }
 
+    fn open_error_modal(&mut self) {
+        let snap = self.source.status();
+        let mut lines = vec![
+            format!("Mode:   {}", snap.mode),
+            format!("Dir:    {}", snap.dir),
+        ];
+        if !snap.ssh.is_empty() {
+            lines.push(format!("SSH:    {}", snap.ssh));
+        }
+        if let Some(ref c) = snap.cache_dir {
+            lines.push(format!("Cache:  {}", c.display()));
+        }
+        lines.push(String::new());
+        if let Some(ref err) = snap.last_error {
+            lines.push("Last error:".into());
+            for raw_line in err.lines() {
+                for chunk in wrap_text(raw_line, 84) {
+                    lines.push(format!("  {chunk}"));
+                }
+            }
+        } else {
+            lines.push("No sync or connection errors reported.".into());
+        }
+        lines.push(String::new());
+        lines.push("Tip: press m to toggle mouse capture and drag-copy text, or /ssh to reconnect.".into());
+        self.mode = Mode::Info { title: "Sync & Connection Error Details".into(), lines };
+    }
+
     fn trigger_action(&mut self, btn: ActionBtn) {
         self.flash_btn = Some((btn, Instant::now()));
         match btn {
@@ -2576,6 +2623,7 @@ impl App {
                 self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
             }
             ActionBtn::ClearFilter => self.clear_filter(),
+            ActionBtn::ShowError => self.open_error_modal(),
         }
     }
 
@@ -2886,6 +2934,7 @@ impl App {
                 self.trigger_refresh();
                 self.set_toast("Refreshing...", false);
             }
+            Ok(SlashCmd::Error) => self.open_error_modal(),
             Ok(SlashCmd::Mouse(target)) => self.toggle_mouse_capture(target),
             Ok(SlashCmd::Update) => {
                 self.pending_update = true;
@@ -3096,6 +3145,45 @@ impl App {
             return true;
         }
         if self.mode == Mode::SshAuth {
+            let is_failed = self.ssh_auth.as_ref().map_or(false, |m| m.failed.is_some());
+            if is_failed {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(m) = self.ssh_auth.take() {
+                            self.mode = m.prev_mode;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(m) = self.ssh_auth.take() {
+                            self.mode = m.prev_mode;
+                            self.begin_ssh_connect(m.spec, m.dir);
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = m.scroll.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = m.scroll.saturating_add(1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = m.scroll.saturating_sub(8);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = m.scroll.saturating_add(8);
+                        }
+                    }
+                    KeyCode::Char('m') => self.toggle_mouse_capture(None),
+                    _ => {}
+                }
+                return false;
+            }
             match key.code {
                 KeyCode::Esc => {
                     if let Some(m) = self.ssh_auth.take() {
@@ -3727,6 +3815,26 @@ impl App {
                 Style::default()
                     .fg(self.theme.accent)
                     .bg(self.theme.surface_focus_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if snap.last_error.is_some() {
+            let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+            let chip = "[sync error]";
+            let chip_x = cols[0].x.saturating_add((prefix_w + 3) as u16);
+            let chip_w = chip.chars().count() as u16;
+            if chip_x.saturating_add(chip_w) <= cols[0].x.saturating_add(cols[0].width) {
+                self.hits.buttons.push((
+                    ActionBtn::ShowError,
+                    Rect { x: chip_x, y: cols[0].y, width: chip_w, height: 1 },
+                ));
+            }
+            left.push(Span::raw("   "));
+            left.push(Span::styled(
+                chip,
+                Style::default()
+                    .fg(Color::Rgb(255, 255, 255))
+                    .bg(Color::Rgb(239, 68, 68))
                     .add_modifier(Modifier::BOLD),
             ));
         }
@@ -4698,11 +4806,101 @@ impl App {
         f.render_widget(dir_hint, parts[1]);
     }
 
-    fn draw_ssh_auth(&self, f: &mut Frame, area: Rect) {
-        let Some(ref modal) = self.ssh_auth else {
+    fn draw_ssh_auth(&mut self, f: &mut Frame, area: Rect) {
+        let Some(ref mut modal) = self.ssh_auth else {
             return;
         };
         let (lines, prompt, _) = modal.pty.snapshot();
+        if let Some(ref err) = modal.failed {
+            let red = Color::Rgb(239, 68, 68);
+            let box_w = area.width.min(88).max(40);
+            let box_h = area.height.min(24).max(12);
+            let card = Rect {
+                x: area.x + area.width.saturating_sub(box_w) / 2,
+                y: area.y + area.height.saturating_sub(box_h) / 2,
+                width: box_w,
+                height: box_h,
+            };
+            f.render_widget(Clear, card);
+            let block = Block::default()
+                .title(Span::styled(
+                    format!(" SSH authentication failed  {} ", truncate(&modal.spec, 36)),
+                    Style::default().fg(red).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Thick)
+                .border_style(Style::default().fg(red))
+                .padding(Padding::new(2, 2, 1, 1))
+                .style(Style::default().bg(self.theme.surface_focus_bg));
+            let inner = block.inner(card);
+            f.render_widget(block, card);
+
+            let parts = RLayout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Min(4),    // command + error + scrollable PTY log
+                    Constraint::Length(1), // spacer
+                    Constraint::Length(1), // action hint
+                ])
+                .split(inner);
+
+            let wrap_w = parts[0].width.saturating_sub(2).max(20) as usize;
+            let mut body: Vec<Line> = Vec::new();
+            for (i, chunk) in wrap_text(&modal.pty.cmd_display, wrap_w.saturating_sub(5)).into_iter().enumerate() {
+                let prefix = if i == 0 { "cmd: " } else { "     " };
+                body.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(self.theme.muted)),
+                    Span::styled(chunk, Style::default().fg(self.theme.muted)),
+                ]));
+            }
+            body.push(Line::default());
+            for (i, chunk) in wrap_text(err, wrap_w.saturating_sub(8)).into_iter().enumerate() {
+                let prefix = if i == 0 { "Failed: " } else { "        " };
+                body.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(red).add_modifier(Modifier::BOLD)),
+                    Span::styled(chunk, Style::default().fg(red).add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            body.push(Line::default());
+            body.push(Line::from(Span::styled(
+                "SSH output:",
+                Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD),
+            )));
+            let mut all_pty = lines.clone();
+            if !prompt.trim().is_empty() {
+                all_pty.push(prompt.clone());
+            }
+            if all_pty.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "  (no output captured from ssh)",
+                    Style::default().fg(self.theme.muted),
+                )));
+            } else {
+                for l in &all_pty {
+                    for chunk in wrap_text(l, wrap_w.saturating_sub(2)) {
+                        body.push(Line::from(Span::styled(format!("  {chunk}"), Style::default().fg(self.theme.fg))));
+                    }
+                }
+            }
+            let view_h = parts[0].height as usize;
+            let max_scroll = body.len().saturating_sub(view_h.max(1));
+            modal.scroll = modal.scroll.min(max_scroll);
+            f.render_widget(
+                Paragraph::new(body)
+                    .scroll((modal.scroll as u16, 0))
+                    .style(Style::default().bg(self.theme.surface_focus_bg)),
+                parts[0],
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "Enter retry   ↑↓ scroll   m toggle mouse to copy   Esc close",
+                    Style::default().fg(self.theme.muted),
+                )))
+                .style(Style::default().bg(self.theme.surface_focus_bg)),
+                parts[2],
+            );
+            return;
+        }
         let box_w = area.width.min(72).max(36);
         let box_h = area.height.min(18).max(10);
         let card = Rect {
@@ -4841,6 +5039,7 @@ impl App {
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
+                    ("/error", "/error", "Show full sync / connection error details", "/error"),
                     ("/mouse", "/mouse [on|off]", "Toggle mouse capture to drag-copy text (or press m)", "/mouse off"),
                     ("/update", "/update", "Pull & reinstall latest tinytrack", "/update"),
                     ("/help", "/help", "Toggle this help overlay (or press ?)", "/help"),
@@ -5047,6 +5246,15 @@ fn series_bounds(series: &[(String, Vec<(f64, f64)>)]) -> (f64, f64, f64, f64) {
     if (x_max - x_min).abs() < 1e-12 { x_max = x_min + 1.0; }
     if (y_max - y_min).abs() < 1e-12 { let p = (y_min.abs() * 0.1).max(1.0); y_min -= p; y_max += p; }
     (x_min, x_max, y_min, y_max)
+}
+
+fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
+    let w = max_w.max(12);
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars.chunks(w).map(|c| c.iter().collect()).collect()
 }
 
 fn sanitize_filename(s: &str) -> String {

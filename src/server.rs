@@ -484,6 +484,7 @@ fn feed_pty_chunk(state: &mut SshPtyState, bytes: &[u8]) {
 }
 
 pub struct SshPtyAuth {
+    pub cmd_display: String,
     state: Arc<Mutex<SshPtyState>>,
     #[cfg(unix)]
     master_write: Mutex<Option<fs::File>>,
@@ -623,17 +624,21 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
         return Err(format!("dup master pty failed: {err}"));
     }
 
-    let mut cmd = Command::new("ssh");
-    cmd.args(&target.ssh_opts).args([
-        "-o",
-        "ControlMaster=yes",
-        "-o",
-        &sock_opt,
-        "-o",
-        "ControlPersist=12h",
-        &target.host,
-        "true",
+    let mut cmd_args: Vec<String> = target.ssh_opts.clone();
+    cmd_args.extend([
+        "-o".to_string(),
+        "ControlMaster=yes".to_string(),
+        "-o".to_string(),
+        sock_opt.clone(),
+        "-o".to_string(),
+        "ControlPersist=12h".to_string(),
+        target.host.clone(),
+        "true".to_string(),
     ]);
+    let cmd_display = format!("ssh {}", cmd_args.join(" "));
+
+    let mut cmd = Command::new("ssh");
+    cmd.args(&cmd_args);
 
     unsafe {
         cmd.pre_exec(move || {
@@ -670,8 +675,10 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
     let mut master_read = unsafe { fs::File::from_raw_fd(master_fd) };
     let master_write = unsafe { fs::File::from_raw_fd(master_write_fd) };
     let state = Arc::new(Mutex::new(SshPtyState::default()));
+    let reader_done = Arc::new(AtomicBool::new(false));
 
     let state_reader = Arc::clone(&state);
+    let reader_done_tx = Arc::clone(&reader_done);
     thread::spawn(move || {
         let mut buf = [0u8; 512];
         loop {
@@ -686,30 +693,33 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
                 Err(_) => break,
             }
         }
+        reader_done_tx.store(true, Ordering::Release);
     });
 
     let state_waiter = Arc::clone(&state);
+    let reader_done_rx = Arc::clone(&reader_done);
     thread::spawn(move || {
         let mut child = child;
         let wait_res = child.wait();
-        thread::sleep(Duration::from_millis(40));
+        let max_wait_ms = match &wait_res {
+            Ok(s) if s.success() => 200,
+            _ => 600,
+        };
+        let mut waited = 0u64;
+        while !reader_done_rx.load(Ordering::Acquire) && waited < max_wait_ms {
+            thread::sleep(Duration::from_millis(10));
+            waited += 10;
+        }
         if let Ok(mut st) = state_waiter.lock() {
+            let trailing = st.current_prompt.trim().to_string();
+            if !trailing.is_empty() {
+                st.lines.push(trailing);
+                st.current_prompt.clear();
+            }
             if st.done.is_none() {
                 st.done = Some(match wait_res {
                     Ok(status) if status.success() => Ok(()),
-                    Ok(status) => {
-                        let detail = st
-                            .lines
-                            .last()
-                            .cloned()
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                let p = st.current_prompt.trim();
-                                (!p.is_empty()).then(|| p.to_string())
-                            })
-                            .unwrap_or_else(|| format!("ssh exited with {status}"));
-                        Err(detail)
-                    }
+                    Ok(status) => Err(format_pty_error(&st.lines, &status.to_string())),
                     Err(e) => Err(format!("ssh wait error: {e}")),
                 });
             }
@@ -717,11 +727,30 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
     });
 
     Ok(SshPtyAuth {
+        cmd_display,
         state,
         master_write: Mutex::new(Some(master_write)),
         child_pid,
         cancelled: AtomicBool::new(false),
     })
+}
+
+fn format_pty_error(lines: &[String], status_str: &str) -> String {
+    let tail: Vec<&str> = lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail.is_empty() {
+        format!("ssh exited with {status_str}")
+    } else {
+        tail.join(" | ")
+    }
 }
 
 #[cfg(not(unix))]
@@ -779,11 +808,19 @@ fn sync_loop(
                     st.last_error = None;
                 }
                 Ok(out) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let err = if msg.is_empty() {
+                    let mut combined = Vec::new();
+                    for raw in [&out.stderr, &out.stdout] {
+                        for line in String::from_utf8_lossy(raw).lines() {
+                            let t = line.trim();
+                            if !t.is_empty() {
+                                combined.push(t.to_string());
+                            }
+                        }
+                    }
+                    let err = if combined.is_empty() {
                         format!("rsync exited with {}", out.status)
                     } else {
-                        msg.chars().take(240).collect()
+                        combined.join("\n").chars().take(500).collect()
                     };
                     st.last_error = Some(err);
                 }
@@ -873,5 +910,16 @@ mod tests {
             vec!["Duo two-factor login for lucas", "1. Duo Push", "2. Phone call"]
         );
         assert_eq!(st.current_prompt, "Passcode or option (1-2): ");
+        assert_eq!(
+            format_pty_error(
+                &[
+                    "Warning: Permanently added host".into(),
+                    "Permission denied (publickey,keyboard-interactive).".into(),
+                ],
+                "exit status: 255",
+            ),
+            "Warning: Permanently added host | Permission denied (publickey,keyboard-interactive)."
+        );
+        assert_eq!(format_pty_error(&[], "exit status: 255"), "ssh exited with exit status: 255");
     }
 }
