@@ -21,7 +21,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Block, Borders, Chart, Clear, Dataset, GraphType, List, ListItem, Padding, Paragraph,
+    Axis, Block, BorderType, Borders, Chart, Clear, Dataset, GraphType, List, ListItem, Padding,
+    Paragraph,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,12 +38,14 @@ use std::{env, thread};
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-const BITMAP_LOGO: [&str; 5] = [
-    "▀█▀ █ █▄ █ █ █ ▀█▀ █▀▄ ▄▀▄ ▄▀▀ █▄▀",
-    " █  █ █ ▀█ ▀█▀  █  █▀▄ █▀█ █   █▀▄",
-    " ▀  ▀ ▀  ▀  ▀   ▀  ▀ ▀ ▀ ▀  ▀▀ ▀ ▀",
-    "───────────────────────────────────",
-    " private · encrypted · cluster-native",
+const HOME_EMBLEM: [&str; 7] = [
+    "⡇ ⢀⠀⠀⠀⠀⠀⠀⠀",
+    "⡇ ⠈⠢⡀⠀⠀⠀⠀⠀",
+    "⡇ ⠀⠀⠑⢄⠀⠀⠀⠀",
+    "⡇ ⠀⠀⠀⠀⠑⠤⡀⠀",
+    "⡇ ⠀⠀⠀⠀⠀⠀⠉⠒⠤",
+    "⡇ ⠀⠀⠀⠀⠀⠀⠀⠀⠀",
+    "⣇⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀",
 ];
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -90,10 +93,10 @@ pub(crate) struct LayoutSpec {
 
 impl LayoutSpec {
     pub(crate) fn compute(cols: u16) -> Self {
-        if cols >= 110 {
-            Self { sidebar_w: 30, grid_cols: 2 }
-        } else if cols >= 84 {
-            Self { sidebar_w: 26, grid_cols: 1 }
+        if cols >= 100 {
+            Self { sidebar_w: 26, grid_cols: 2 }
+        } else if cols >= 80 {
+            Self { sidebar_w: 24, grid_cols: 1 }
         } else {
             Self { sidebar_w: 0, grid_cols: 1 }
         }
@@ -298,8 +301,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "preempted" => Ok(SlashCmd::Preempted),
         "render" => match rest.to_ascii_lowercase().as_str() {
             "braille" => Ok(SlashCmd::Render(RenderMarker::Braille)),
-            "halfblock" | "block" => Ok(SlashCmd::Render(RenderMarker::HalfBlock)),
-            _ => Err("usage: /render <braille|halfblock>".into()),
+            "halfblock" | "block" | "plain" | "line" => Ok(SlashCmd::Render(RenderMarker::HalfBlock)),
+            _ => Err("usage: /render <plain|halfblock|braille>".into()),
         },
         "theme" => Ok(SlashCmd::Theme(if rest.is_empty() { None } else { Some(rest.into()) })),
         "config" => Ok(SlashCmd::Config),
@@ -533,9 +536,12 @@ struct ThemeColors {
     surface_bg: Color,
     surface_focus_bg: Color,
     row_hi_bg: Color,
+    border: Color,
+    border_focus: Color,
     fg: Color,
     muted: Color,
     accent: Color,
+    amber: Color,
     green: Color,
     yellow: Color,
     red: Color,
@@ -560,9 +566,12 @@ impl ThemeColors {
                 surface_bg: Color::Reset,
                 surface_focus_bg: Color::Reset,
                 row_hi_bg: Color::Reset,
+                border: Color::Reset,
+                border_focus: Color::Reset,
                 fg: Color::Reset,
                 muted: Color::Reset,
                 accent: Color::Reset,
+                amber: Color::Reset,
                 green: Color::Reset,
                 yellow: Color::Reset,
                 red: Color::Reset,
@@ -590,15 +599,54 @@ impl ThemeColors {
         } else {
             DARK_TERM_PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
         };
+        let is_midnight = t.name.eq_ignore_ascii_case("midnight");
+        let base = if is_midnight { (18, 18, 18) } else { bg_rgb };
         Self {
             name: t.name.clone(),
-            canvas_bg: Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2),
-            surface_bg: if is_light { sink_rgb(bg_rgb, 8, 9, 10) } else { lift_rgb(bg_rgb, 9, 10, 12) },
-            surface_focus_bg: if is_light { sink_rgb(bg_rgb, 17, 19, 22) } else { lift_rgb(bg_rgb, 18, 21, 27) },
-            row_hi_bg: if is_light { sink_rgb(bg_rgb, 26, 29, 34) } else { lift_rgb(bg_rgb, 28, 33, 44) },
-            fg: rgb(&t.fg, if is_light { (62, 73, 82) } else { (230, 237, 243) }),
-            muted: rgb(&t.muted, if is_light { (100, 112, 122) } else { (139, 148, 158) }),
+            canvas_bg: Color::Rgb(base.0, base.1, base.2),
+            surface_bg: if is_midnight {
+                Color::Rgb(18, 18, 18)
+            } else if is_light {
+                sink_rgb(base, 6, 7, 8)
+            } else {
+                lift_rgb(base, 6, 7, 9)
+            },
+            surface_focus_bg: if is_midnight {
+                Color::Rgb(24, 24, 24)
+            } else if is_light {
+                sink_rgb(base, 13, 15, 18)
+            } else {
+                lift_rgb(base, 14, 16, 20)
+            },
+            row_hi_bg: if is_midnight {
+                Color::Rgb(34, 34, 34)
+            } else if is_light {
+                sink_rgb(base, 22, 25, 30)
+            } else {
+                lift_rgb(base, 22, 26, 34)
+            },
+            border: if is_midnight {
+                Color::Rgb(47, 47, 47)
+            } else {
+                rgb(&t.border, if is_light { (208, 212, 218) } else { (47, 47, 47) })
+            },
+            border_focus: if is_midnight {
+                Color::Rgb(85, 85, 85)
+            } else {
+                rgb(&t.accent, (96, 165, 250))
+            },
+            fg: if is_midnight {
+                Color::Rgb(240, 240, 240)
+            } else {
+                rgb(&t.fg, if is_light { (62, 73, 82) } else { (240, 240, 240) })
+            },
+            muted: if is_midnight {
+                Color::Rgb(118, 118, 118)
+            } else {
+                rgb(&t.muted, if is_light { (100, 112, 122) } else { (118, 118, 118) })
+            },
             accent: rgb(&t.accent, if is_light { (37, 99, 235) } else { (96, 165, 250) }),
+            amber: if is_light { Color::Rgb(180, 110, 18) } else { Color::Rgb(229, 165, 75) },
             green: if is_light { Color::Rgb(13, 148, 136) } else { Color::Rgb(45, 212, 191) },
             yellow: if is_light { Color::Rgb(202, 138, 4) } else { Color::Rgb(250, 204, 21) },
             red: if is_light { Color::Rgb(190, 24, 93) } else { Color::Rgb(244, 114, 182) },
@@ -798,6 +846,57 @@ struct App {
     last_cols: u16,
 }
 
+#[derive(Clone)]
+enum HomeAction {
+    OpenRecent(RecentSource),
+    OpenWorkspace,
+    Prewrite(&'static str),
+    OpenThemes,
+    Quit,
+}
+
+impl App {
+    fn home_items(&self) -> Vec<(String, &'static str, HomeAction)> {
+        let mut items = Vec::new();
+        for src in self.config.recent_sources.iter().take(3) {
+            let lbl = match &src.ssh {
+                Some(s) if !s.is_empty() => format!("Resume ssh {}", truncate(s, 30)),
+                _ => format!("Resume {}", truncate(&src.dir, 34)),
+            };
+            items.push((lbl, "enter", HomeAction::OpenRecent(src.clone())));
+        }
+        if items.is_empty() && !self.runs.is_empty() {
+            items.push(("Open current workspace".into(), "enter", HomeAction::OpenWorkspace));
+        }
+        items.push(("Connect remote SSH".into(), "/ssh", HomeAction::Prewrite("/ssh ")));
+        items.push(("Convert W&B / SwanLab".into(), "/wandb", HomeAction::Prewrite("/wandb ")));
+        items.push(("Switch theme".into(), "/theme", HomeAction::OpenThemes));
+        items.push(("Quit".into(), "ctrl+q", HomeAction::Quit));
+        items
+    }
+
+    fn run_home_action(&mut self, action: HomeAction) -> bool {
+        match action {
+            HomeAction::OpenRecent(src) => self.open_recent(src),
+            HomeAction::OpenWorkspace => {
+                self.explicit_home = false;
+                self.mode = Mode::Workspace;
+                self.focus = Focus::Sidebar;
+            }
+            HomeAction::Prewrite(prefix) => {
+                self.cmd_mode = true;
+                self.cmd_buf = prefix.to_string();
+                self.ac_idx = 0;
+            }
+            HomeAction::OpenThemes => {
+                let _ = self.execute_slash("/theme");
+            }
+            HomeAction::Quit => return true,
+        }
+        false
+    }
+}
+
 impl App {
     fn new(source: SourceManager, key: Option<MasterKey>, config: UserConfig) -> Self {
         let encrypted = key.is_some();
@@ -825,7 +924,7 @@ impl App {
             mode: Mode::Home,
             ema,
             show_preempted,
-            marker: RenderMarker::Braille,
+            marker: RenderMarker::HalfBlock,
             cmd_mode: false,
             cmd_buf: String::new(),
             ac_idx: 0,
@@ -1532,9 +1631,10 @@ impl App {
                 if let Some(rec) = self.hits.recent_list {
                     if rect_contains(rec, x, y) {
                         let idx = (y - rec.y) as usize;
-                        if let Some(src) = self.config.recent_sources.get(idx).cloned() {
+                        let items = self.home_items();
+                        if let Some((_, _, act)) = items.into_iter().nth(idx) {
                             self.recent_cursor = idx;
-                            self.open_recent(src);
+                            let _ = self.run_home_action(act);
                         }
                         return;
                     }
@@ -1608,7 +1708,9 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press { return false; }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
+        {
             return true;
         }
         if self.help_open {
@@ -1690,17 +1792,15 @@ impl App {
             Mode::Home => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.recent_cursor = self.recent_cursor.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if !self.config.recent_sources.is_empty() {
-                        self.recent_cursor = (self.recent_cursor + 1).min(self.config.recent_sources.len() - 1);
+                    let len = self.home_items().len();
+                    if len > 0 {
+                        self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
                     }
                 }
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                    if let Some(src) = self.config.recent_sources.get(self.recent_cursor).cloned() {
-                        self.open_recent(src);
-                    } else if !self.runs.is_empty() {
-                        self.explicit_home = false;
-                        self.mode = Mode::Workspace;
-                        self.focus = Focus::Sidebar;
+                    let items = self.home_items();
+                    if let Some((_, _, act)) = items.into_iter().nth(self.recent_cursor) {
+                        return self.run_home_action(act);
                     }
                 }
                 _ => {}
@@ -1852,22 +1952,20 @@ impl App {
         let chunks = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // sleek top bar
-                Constraint::Length(1), // breathing gap
+                Constraint::Length(1), // header
                 Constraint::Min(6),    // main body
-                Constraint::Length(1), // breathing gap
-                Constraint::Length(3), // borderless filled command rectangle
-                Constraint::Length(1), // muted hint + toast
+                Constraint::Length(1), // live animated spinner status line
+                Constraint::Length(3), // rounded command prompt box
             ])
             .split(area);
 
         self.draw_header(f, chunks[0]);
 
         let body_area = Rect {
-            x: chunks[2].x + 1,
-            y: chunks[2].y,
-            width: chunks[2].width.saturating_sub(2),
-            height: chunks[2].height,
+            x: chunks[1].x + 1,
+            y: chunks[1].y,
+            width: chunks[1].width.saturating_sub(2),
+            height: chunks[1].height,
         };
         if self.help_open {
             self.draw_help(f, body_area);
@@ -1883,19 +1981,46 @@ impl App {
             }
         }
 
+        let status_area = Rect {
+            x: chunks[2].x + 1,
+            y: chunks[2].y,
+            width: chunks[2].width.saturating_sub(2),
+            height: 1,
+        };
+        self.draw_footer(f, status_area);
+
         let input_area = Rect {
-            x: chunks[4].x + 1,
-            y: chunks[4].y,
-            width: chunks[4].width.saturating_sub(2),
-            height: chunks[4].height,
+            x: chunks[3].x + 1,
+            y: chunks[3].y,
+            width: chunks[3].width.saturating_sub(2),
+            height: chunks[3].height,
         };
         self.draw_input_bar(f, input_area);
-        self.draw_footer(f, chunks[5]);
+
+        // Floating borderless toast pill overlaid at bottom-right (matches cli.gif)
+        if let Some((ref msg, is_err, _)) = self.toast {
+            let tw = (msg.chars().count() as u16 + 4).min(body_area.width.saturating_sub(2));
+            if tw >= 6 && status_area.y >= 1 {
+                let toast_rect = Rect {
+                    x: input_area.x + input_area.width.saturating_sub(tw),
+                    y: status_area.y.saturating_sub(1),
+                    width: tw,
+                    height: 1,
+                };
+                let color = if is_err { self.theme.red } else { self.theme.green };
+                f.render_widget(Clear, toast_rect);
+                let pill = Paragraph::new(Line::from(Span::styled(
+                    format!("  {msg}  "),
+                    Style::default().fg(color).bg(self.theme.surface_focus_bg).add_modifier(Modifier::BOLD),
+                )));
+                f.render_widget(pill, toast_rect);
+            }
+        }
 
         if self.cmd_mode {
             let sugs = self.current_suggestions();
             if !sugs.is_empty() {
-                let pop_h = (sugs.len() as u16 + 2).min(chunks[2].height.max(3));
+                let pop_h = (sugs.len() as u16 + 2).min(chunks[1].height.max(3));
                 let pop_w = input_area.width.min(64);
                 let pop_rect = Rect {
                     x: input_area.x,
@@ -1926,8 +2051,10 @@ impl App {
                     .collect();
                 let list = List::new(items).block(
                     Block::default()
-                        .borders(Borders::NONE)
-                        .padding(Padding::new(2, 2, 1, 1))
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(self.theme.border))
+                        .padding(Padding::new(1, 1, 0, 0))
                         .style(Style::default().bg(self.theme.surface_focus_bg)),
                 );
                 f.render_widget(list, pop_rect);
@@ -1938,28 +2065,27 @@ impl App {
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
         let src = if snap.mode == "ssh" {
-            format!("ssh {}", truncate(&snap.ssh, 36))
+            format!("ssh {}", truncate(&snap.ssh, 44))
         } else {
-            format!("local {}", truncate(&snap.dir, 36))
+            format!("local {}", truncate(&snap.dir, 44))
         };
         let mut left = vec![
-            Span::styled(" ╲⣀ ", Style::default().fg(self.theme.accent)),
-            Span::styled("tinytrack", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  {src}"), Style::default().fg(self.theme.muted)),
+            Span::styled("  ⎇ ", Style::default().fg(self.theme.muted)),
+            Span::styled(src, Style::default().fg(self.theme.muted)),
         ];
         if self.encrypted {
-            left.push(Span::styled("  XChaCha20", Style::default().fg(self.theme.muted)));
+            left.push(Span::styled("  · encrypted", Style::default().fg(self.theme.muted)));
         }
         let right = if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
             let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
-            Some(Span::styled(format!("{sp} {lbl} "), Style::default().fg(self.theme.accent)))
+            Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.amber)))
         } else {
-            self.ui_url.as_ref().map(|url| Span::styled(format!("{url} "), Style::default().fg(self.theme.green)))
+            self.ui_url.as_ref().map(|url| Span::styled(format!("{url}  "), Style::default().fg(self.theme.green)))
         };
         let cols = RLayout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(24)])
+            .constraints([Constraint::Min(10), Constraint::Length(28)])
             .split(area);
         f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
         if let Some(r) = right {
@@ -1968,102 +2094,98 @@ impl App {
     }
 
     fn draw_home(&mut self, f: &mut Frame, area: Rect) {
-        let rec_count = self.config.recent_sources.len().min(6);
-        let rec_box_h = if rec_count > 0 { rec_count as u16 + 2 } else { 0 };
-        let total_h = 6 + rec_box_h + 6;
-        let top_pad = area.height.saturating_sub(total_h) / 2;
+        let items = self.home_items();
+        let card_h = (items.len() as u16 + 8).min(area.height.saturating_sub(1)).max(11);
+        let card_rect = Rect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width.saturating_sub(2),
+            height: card_h,
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .padding(Padding::new(3, 3, 1, 1))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let inner = block.inner(card_rect);
+        f.render_widget(block, card_rect);
 
-        let mut constraints = vec![Constraint::Length(top_pad), Constraint::Length(6)];
-        if rec_box_h > 0 {
-            constraints.push(Constraint::Length(rec_box_h));
-            constraints.push(Constraint::Length(1));
+        let cols = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(20), Constraint::Min(30)])
+            .split(inner);
+
+        let emblem_pad = cols[0].height.saturating_sub(HOME_EMBLEM.len() as u16) / 2;
+        let mut emblem_lines: Vec<Line> = vec![Line::default(); emblem_pad as usize];
+        for row in HOME_EMBLEM {
+            emblem_lines.push(Line::from(Span::styled(row, Style::default().fg(self.theme.muted))));
         }
-        constraints.push(Constraint::Min(4));
+        f.render_widget(
+            Paragraph::new(emblem_lines).style(Style::default().bg(self.theme.surface_bg)),
+            cols[0],
+        );
 
-        let vchunks = RLayout::default()
+        let rparts = RLayout::default()
             .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(area);
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+            ])
+            .split(cols[1]);
 
-        let logo_lines: Vec<Line> = BITMAP_LOGO
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("tinytrack", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
+                Span::styled("  0.1.0", Style::default().fg(self.theme.muted)),
+            ]))
+            .style(Style::default().bg(self.theme.surface_bg)),
+            rparts[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Encrypted local & SSH experiment tracker",
+                Style::default().fg(self.theme.amber).add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(self.theme.surface_bg)),
+            rparts[2],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Stream remote GPU clusters, inspect curves, or convert W&B / SwanLab runs.",
+                Style::default().fg(self.theme.muted),
+            )))
+            .style(Style::default().bg(self.theme.surface_bg)),
+            rparts[3],
+        );
+
+        self.hits.recent_list = Some(rparts[5]);
+        let row_w = rparts[5].width as usize;
+        let list_items: Vec<ListItem> = items
             .iter()
             .enumerate()
-            .map(|(i, row)| {
-                let st = if i < 3 {
-                    Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(self.theme.muted)
-                };
-                Line::from(Span::styled(*row, st)).alignment(Alignment::Center)
+            .map(|(i, (label, key, _))| {
+                let active = i == self.recent_cursor;
+                let ptr = if active { "▎ " } else { "  " };
+                let left_txt = truncate(label, row_w.saturating_sub(key.len() + 4));
+                let gap = row_w.saturating_sub(2 + left_txt.chars().count() + key.len());
+                let item = ListItem::new(Line::from(vec![
+                    Span::styled(ptr, Style::default().fg(self.theme.amber)),
+                    Span::styled(left_txt, Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
+                    Span::raw(" ".repeat(gap.max(1))),
+                    Span::styled(*key, Style::default().fg(self.theme.muted)),
+                ]));
+                if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
             .collect();
-        f.render_widget(Paragraph::new(logo_lines), vchunks[1]);
-
-        let hint_idx = if rec_box_h > 0 {
-            let box_w = area.width.min(58);
-            let box_x = area.x + area.width.saturating_sub(box_w) / 2;
-            let box_rect = Rect { x: box_x, y: vchunks[2].y, width: box_w, height: rec_box_h + 1 };
-            let block = Block::default()
-                .title(Span::styled(
-                    "  Recent Projects  ",
-                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::NONE)
-                .padding(Padding::new(2, 2, 1, 1))
-                .style(Style::default().bg(self.theme.surface_focus_bg));
-            let inner = block.inner(box_rect);
-            self.hits.recent_list = Some(inner);
-            f.render_widget(block, box_rect);
-
-            let items: Vec<ListItem> = self
-                .config
-                .recent_sources
-                .iter()
-                .take(6)
-                .enumerate()
-                .map(|(i, src)| {
-                    let active = i == self.recent_cursor;
-                    let ptr = if active { "▎ " } else { "  " };
-                    let (tag, label) = match &src.ssh {
-                        Some(s) if !s.is_empty() => ("ssh  ", s.as_str()),
-                        _ => ("local", src.dir.as_str()),
-                    };
-                    let lbl_st = if active {
-                        Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(self.theme.fg)
-                    };
-                    let item = ListItem::new(Line::from(vec![
-                        Span::styled(ptr, Style::default().fg(self.theme.accent)),
-                        Span::styled(format!("{tag}  "), Style::default().fg(self.theme.muted)),
-                        Span::styled(truncate(label, inner.width.saturating_sub(10) as usize), lbl_st),
-                    ]));
-                    if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
-                })
-                .collect();
-            f.render_widget(List::new(items), inner);
-            4
-        } else {
-            2
-        };
-
-        let hints: Vec<Line> = [
-            ("/dir ./runs", "Open local runs"),
-            ("/ssh user@host:/path", "Live remote SSH sync"),
-            ("/wandb entity/project", "Pull W&B runs"),
-            ("/swanlab user/project", "Pull SwanLab runs"),
-            ("/theme", "Switch or customize theme"),
-        ]
-        .iter()
-        .map(|(cmd, desc)| {
-            Line::from(vec![
-                Span::styled(format!("{cmd:<24}"), Style::default().fg(self.theme.accent)),
-                Span::styled(format!("  {desc:<22}"), Style::default().fg(self.theme.muted)),
-            ])
-            .alignment(Alignment::Center)
-        })
-        .collect();
-        f.render_widget(Paragraph::new(hints), vchunks[hint_idx]);
+        f.render_widget(
+            List::new(list_items).style(Style::default().bg(self.theme.surface_bg)),
+            rparts[5],
+        );
     }
 
     fn draw_workspace(&mut self, f: &mut Frame, area: Rect) {
@@ -2086,16 +2208,15 @@ impl App {
 
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar;
-        let runs_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let t_style = if focused {
             Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(self.theme.muted)
         };
         let title = if self.focused_run.is_some() {
-            format!("  Runs ({}) · focused  ", self.runs.len())
+            format!("  RUNS ({}) · focused  ", self.runs.len())
         } else {
-            format!("  Runs ({})  ", self.runs.len())
+            format!("  RUNS ({})  ", self.runs.len())
         };
 
         let parts = RLayout::default()
@@ -2104,10 +2225,14 @@ impl App {
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(area);
 
+        let runs_border = if focused { self.theme.border_focus } else { self.theme.border };
+        let runs_bg = self.theme.surface_bg;
         let runs_block = Block::default()
             .title(Span::styled(title, t_style))
-            .borders(Borders::NONE)
-            .padding(Padding::new(2, 2, 1, 1))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(runs_border))
+            .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(runs_bg));
         let runs_inner = runs_block.inner(parts[0]);
         f.render_widget(runs_block, parts[0]);
@@ -2121,7 +2246,7 @@ impl App {
         self.hits.runs_list = Some(runs_inner);
         self.hits.runs_offset = offset;
 
-        let name_w = runs_inner.width.saturating_sub(9) as usize;
+        let name_w = runs_inner.width.saturating_sub(12) as usize;
         let items: Vec<ListItem> = self
             .runs
             .iter()
@@ -2130,7 +2255,7 @@ impl App {
             .take(list_h.max(1))
             .map(|(i, r)| {
                 let active = i == self.run_cursor && focused;
-                let ptr = if active { "▎" } else { " " };
+                let ptr = if active { "▎ " } else { "  " };
                 let chk = if self.focused_run.as_deref() == Some(&r.run_dir) {
                     "[★]"
                 } else if self.selected.contains(&r.run_dir) {
@@ -2151,22 +2276,28 @@ impl App {
                 };
                 let item = ListItem::new(Line::from(vec![
                     Span::styled(ptr, Style::default().fg(self.theme.accent)),
-                    Span::styled("●", Style::default().fg(self.theme.series(i))),
-                    Span::styled(chk, Style::default().fg(if chk == "[ ]" { self.theme.muted } else { self.theme.accent })),
+                    Span::styled(chk, Style::default().fg(if chk == "[ ]" { self.theme.muted } else { self.theme.fg })),
                     Span::raw(" "),
+                    Span::styled("● ", Style::default().fg(self.theme.series(i))),
                     Span::styled(format!("{:<w$}", truncate(&r.id, name_w), w = name_w), name_st),
-                    Span::raw(" "),
-                    Span::styled(st_icon, Style::default().fg(self.theme.status_color(&r.status))),
+                    Span::styled(format!(" {st_icon}a{}", r.attempts.max(1)), Style::default().fg(self.theme.status_color(&r.status))),
                 ]));
                 if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
             .collect();
         f.render_widget(List::new(items).style(Style::default().bg(runs_bg)), runs_inner);
 
+        let cfg_title = self
+            .runs
+            .get(self.run_cursor)
+            .map(|r| format!("  CONFIG · {}  ", truncate(&r.id, 14)))
+            .unwrap_or_else(|| "  CONFIG & SUMMARY  ".to_string());
         let cfg_block = Block::default()
-            .title(Span::styled("  Config & Summary  ", Style::default().fg(self.theme.muted)))
-            .borders(Borders::NONE)
-            .padding(Padding::new(2, 2, 1, 1))
+            .title(Span::styled(cfg_title, Style::default().fg(self.theme.muted)))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(self.theme.surface_bg));
         let cfg_inner = cfg_block.inner(parts[1]);
         f.render_widget(cfg_block, parts[1]);
@@ -2237,24 +2368,32 @@ impl App {
     fn draw_plot_card(&self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
         let series = self.collect_pane_series(pane, (area.width as usize) * 3);
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
-        let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
+        let card_bg = self.theme.surface_bg;
+        let border_col = if focused { self.theme.border_focus } else { self.theme.border };
         let t_style = if focused {
-            Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+            Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(self.theme.fg)
+            Style::default().fg(self.theme.muted)
         };
         let mut block = Block::default()
-            .title(Span::styled(format!("  {}  ", pane.display_title()), t_style))
-            .borders(Borders::NONE)
-            .padding(Padding::new(2, 2, 1, 1))
+            .title(Span::styled(format!(" {} ", pane.display_title()), t_style))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_col))
+            .padding(Padding::new(1, 1, 0, 0))
             .style(Style::default().bg(card_bg));
-        if let Some(ref val) = latest {
+        if focused {
+            let right_lbl = match &latest {
+                Some(v) => format!("  {v}  Enter ⤢  "),
+                None => "  Enter ⤢  ".into(),
+            };
             block = block.title_top(
-                Line::from(Span::styled(
-                    format!("  {val}  "),
-                    Style::default().fg(if focused { self.theme.accent } else { self.theme.muted }),
-                ))
-                .right_aligned(),
+                Line::from(Span::styled(right_lbl, Style::default().fg(self.theme.accent))).right_aligned(),
+            );
+        } else if let Some(ref val) = latest {
+            block = block.title_top(
+                Line::from(Span::styled(format!("  {val}  "), Style::default().fg(self.theme.muted)))
+                    .right_aligned(),
             );
         }
         if series.is_empty() {
@@ -2303,25 +2442,54 @@ impl App {
         let Some(pane) = self.plots.get(idx).cloned() else {
             return;
         };
-        let parts = RLayout::default()
-            .direction(Direction::Vertical)
-            .spacing(1)
-            .constraints([Constraint::Min(8), Constraint::Length(1), Constraint::Length(1)])
-            .split(area);
-
-        let series = self.collect_pane_series(&pane, (parts[0].width as usize) * 4);
-        let title = format!("  {} ({}/{})  ", pane.display_title(), idx + 1, self.plots.len());
-        let bg = self.theme.surface_focus_bg;
-        let block = Block::default()
-            .title(Span::styled(title, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
-            .borders(Borders::NONE)
+        let bg = self.theme.surface_bg;
+        let outer = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border_focus))
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(bg));
+        let inner = outer.inner(area);
+        f.render_widget(outer, area);
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // metric stats + ema/X-axis header
+                Constraint::Min(6),    // chart
+                Constraint::Length(1), // legend
+                Constraint::Length(1), // pill action buttons
+            ])
+            .split(inner);
+
+        let series = self.collect_pane_series(&pane, (parts[1].width as usize) * 4);
+        let mut header_left = vec![Span::styled(
+            format!("{}  ", pane.display_title()),
+            Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+        )];
+        if let Some((_, pts)) = series.first() {
+            let mn = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let mx = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let ls = pts.last().map(|p| p.1).unwrap_or(f64::NAN);
+            header_left.push(Span::styled(format!("min {} · last ", fmt_num(mn)), Style::default().fg(self.theme.muted)));
+            header_left.push(Span::styled(fmt_num(ls), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)));
+            header_left.push(Span::styled(format!(" · max {}", fmt_num(mx)), Style::default().fg(self.theme.muted)));
+        }
+        let header_right = Span::styled(
+            format!("ema={:.2} · X: {}", self.ema, pane.x_axis.label()),
+            Style::default().fg(self.theme.muted),
+        );
+        let hcols = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(28)])
+            .split(parts[0]);
+        f.render_widget(Paragraph::new(Line::from(header_left)), hcols[0]);
+        f.render_widget(Paragraph::new(Line::from(header_right)).alignment(Alignment::Right), hcols[1]);
 
         if series.is_empty() {
             f.render_widget(
-                Paragraph::new(Span::styled("No finite points", Style::default().fg(self.theme.muted))).block(block),
-                parts[0],
+                Paragraph::new(Span::styled("No finite points", Style::default().fg(self.theme.muted))),
+                parts[1],
             );
         } else {
             let (x_min, x_max, y_min, y_max) = series_bounds(&series);
@@ -2339,10 +2507,8 @@ impl App {
                 .collect();
             let chart = Chart::new(datasets)
                 .style(Style::default().bg(bg))
-                .block(block)
                 .x_axis(
                     Axis::default()
-                        .title(Span::styled(pane.x_axis.label(), Style::default().fg(self.theme.muted)))
                         .style(Style::default().fg(self.theme.muted))
                         .bounds([x_min, x_max])
                         .labels(vec![
@@ -2361,47 +2527,49 @@ impl App {
                             Span::raw(fmt_num(y_max)),
                         ]),
                 );
-            f.render_widget(chart, parts[0]);
+            f.render_widget(chart, parts[1]);
 
-            let mut leg_spans = vec![Span::raw("  ")];
+            let mut leg_spans = vec![];
             for (i, (id, pts)) in series.iter().enumerate() {
-                let mn = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                let mx = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
                 let ls = pts.last().map(|p| p.1).unwrap_or(f64::NAN);
                 leg_spans.push(Span::styled("● ", Style::default().fg(self.theme.series(i))));
                 leg_spans.push(Span::styled(format!("{} ", truncate(id, 14)), Style::default().fg(self.theme.fg)));
                 leg_spans.push(Span::styled(
-                    format!("min={} last={} max={}   ", fmt_num(mn), fmt_num(ls), fmt_num(mx)),
-                    Style::default().fg(self.theme.muted),
+                    format!("{}   ", fmt_num(ls)),
+                    Style::default().fg(if i == 0 { self.theme.accent } else { self.theme.muted }),
                 ));
             }
-            f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[1]);
+            f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[2]);
         }
 
-        // Clickable inline button-style footer bar
+        // Clickable pill action buttons (matches cli.gif)
         let btns = [
-            (ActionBtn::Ema, format!("[e] EMA {:.2}", self.ema)),
-            (ActionBtn::XAxis, format!("[x] X:{}", pane.x_axis.label())),
-            (ActionBtn::YAxis, "[y] Y-axis".into()),
-            (ActionBtn::Rename, "[n] Rename".into()),
-            (ActionBtn::Tsv, "[t] TSV".into()),
-            (ActionBtn::PngSvg, "[g] SVG/PNG".into()),
-            (ActionBtn::Back, "[Esc] Back".into()),
+            (ActionBtn::Ema, format!(" [e] EMA {:.2} ", self.ema), self.ema > 0.0),
+            (ActionBtn::XAxis, format!(" [x] X:{} ", pane.x_axis.label()), pane.x_axis != XAxis::Step),
+            (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
+            (ActionBtn::Rename, " [n] Rename ".into(), false),
+            (ActionBtn::Tsv, " [t] TSV ".into(), false),
+            (ActionBtn::PngSvg, " [g] PNG ".into(), false),
+            (ActionBtn::Back, " [Esc] Back ".into(), false),
         ];
-        let mut x_cursor = parts[2].x + 2;
-        let mut spans = vec![Span::raw("  ")];
-        for (act, lbl) in btns {
+        let mut x_cursor = parts[3].x;
+        let mut spans = vec![];
+        for (act, lbl, active) in btns {
             let w = lbl.chars().count() as u16;
-            self.hits.buttons.push((act, Rect { x: x_cursor, y: parts[2].y, width: w, height: 1 }));
-            if let Some((k, rest)) = lbl.split_once(']') {
-                spans.push(Span::styled(format!("{k}]"), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)));
-                spans.push(Span::styled(format!("{rest}  "), Style::default().fg(self.theme.fg)));
+            self.hits.buttons.push((act, Rect { x: x_cursor, y: parts[3].y, width: w, height: 1 }));
+            let st = if active {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.surface_focus_bg)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                spans.push(Span::styled(format!("{lbl}  "), Style::default().fg(self.theme.fg)));
-            }
-            x_cursor = x_cursor.saturating_add(w + 2);
+                Style::default().fg(self.theme.fg).bg(self.theme.surface_focus_bg)
+            };
+            spans.push(Span::styled(lbl, st));
+            spans.push(Span::raw(" "));
+            x_cursor = x_cursor.saturating_add(w + 1);
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), parts[2]);
+        f.render_widget(Paragraph::new(Line::from(spans)), parts[3]);
     }
 
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
@@ -2545,19 +2713,28 @@ impl App {
 
     fn draw_input_bar(&mut self, f: &mut Frame, area: Rect) {
         self.hits.input_box = Some(area);
-        let bg = if self.cmd_mode { self.theme.surface_focus_bg } else { self.theme.surface_bg };
+        let b_col = if self.cmd_mode { self.theme.border_focus } else { self.theme.border };
         let block = Block::default()
-            .borders(Borders::NONE)
-            .padding(Padding::new(2, 2, 1, 1))
-            .style(Style::default().bg(bg));
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(b_col))
+            .title_bottom(
+                Line::from(Span::styled(
+                    format!(" tinytrack · {} ", self.theme.name),
+                    Style::default().fg(self.theme.muted),
+                ))
+                .right_aligned(),
+            )
+            .padding(Padding::new(1, 1, 0, 0))
+            .style(Style::default().bg(self.theme.surface_bg));
         let line = if self.cmd_mode {
             Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled("› ", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
                 Span::styled(self.cmd_buf.clone(), Style::default().fg(self.theme.fg)),
             ])
         } else {
             Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(self.theme.muted)),
+                Span::styled("› ", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
                 Span::styled("Type / for commands, click to type, or paste a path / URL...", Style::default().fg(self.theme.muted)),
             ])
         };
@@ -2571,22 +2748,26 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
-        let left = if let Some(ref e) = snap.last_error {
-            Span::styled(format!("  {}", truncate(e, 54)), Style::default().fg(self.theme.red))
+        let line = if let Some(ref e) = snap.last_error {
+            Line::from(Span::styled(format!(" {}", truncate(e, 72)), Style::default().fg(self.theme.red)))
+        } else if self.mode == Mode::Home || self.runs.is_empty() {
+            Line::from(vec![
+                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled("Use /dir, /ssh, /wandb, or /theme — or click any item above.", Style::default().fg(self.theme.muted)),
+            ])
+        } else if let Mode::Fullscreen(idx) = self.mode {
+            let name = self.plots.get(idx).map(|p| p.display_title()).unwrap_or_default();
+            Line::from(vec![
+                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("Fullscreen · {name} · click pills or press [e] EMA [x] X-axis [t] TSV [g] PNG [Esc] Back"), Style::default().fg(self.theme.muted)),
+            ])
         } else {
-            Span::styled("  ↑↓←→ navigate · click/scroll · Enter zoom · / commands · ? help · q quit", Style::default().fg(self.theme.muted))
+            Line::from(vec![
+                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled("↑↓←→ navigate · Enter zooms plot · ← from Runs returns Home · / commands", Style::default().fg(self.theme.muted)),
+            ])
         };
-        let right = self.toast.as_ref().map(|(msg, is_err, _)| {
-            Span::styled(format!("{msg} "), Style::default().fg(if *is_err { self.theme.red } else { self.theme.green }))
-        });
-        let cols = RLayout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(36)])
-            .split(area);
-        f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
-        if let Some(r) = right {
-            f.render_widget(Paragraph::new(Line::from(r)).alignment(Alignment::Right), cols[1]);
-        }
+        f.render_widget(Paragraph::new(line), area);
     }
 }
 
@@ -2725,9 +2906,9 @@ mod tests {
 
     #[test]
     fn responsive_layout_and_grid_navigation() {
-        assert_eq!(LayoutSpec::compute(160), LayoutSpec { sidebar_w: 30, grid_cols: 2 });
-        assert_eq!(LayoutSpec::compute(96), LayoutSpec { sidebar_w: 26, grid_cols: 1 });
-        assert_eq!(LayoutSpec::compute(80), LayoutSpec { sidebar_w: 0, grid_cols: 1 });
+        assert_eq!(LayoutSpec::compute(120), LayoutSpec { sidebar_w: 26, grid_cols: 2 });
+        assert_eq!(LayoutSpec::compute(90), LayoutSpec { sidebar_w: 24, grid_cols: 1 });
+        assert_eq!(LayoutSpec::compute(70), LayoutSpec { sidebar_w: 0, grid_cols: 1 });
 
         assert_eq!(grid_move(Focus::Sidebar, 0, 4, 2, NavDir::Right), (Focus::Grid, 0));
         assert_eq!(grid_move(Focus::Grid, 0, 4, 2, NavDir::Right), (Focus::Grid, 1));

@@ -26,7 +26,7 @@ fn default_palette() -> Vec<String> {
 }
 
 fn default_theme_name() -> String {
-    "paper".to_string()
+    "midnight".to_string()
 }
 
 fn default_sync_secs() -> u64 {
