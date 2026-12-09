@@ -1608,9 +1608,12 @@ impl RgbaCanvas {
         }
     }
 
-    /// Smooth 2px anti-aliased line segment using distance-to-segment coverage.
+    /// Crisp anti-aliased line segment using symmetric 1px distance-to-segment coverage.
+    #[cfg(test)]
     pub(crate) fn draw_aa_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: (u8, u8, u8), radius: f32) {
-        let pad = (radius + 1.5).ceil() as isize;
+        let max_d = radius + 0.5;
+        let max_d_sq = max_d * max_d;
+        let pad = (max_d + 0.5).ceil() as isize;
         let min_x = (x0.min(x1).floor() as isize - pad).max(0);
         let max_x = (x0.max(x1).ceil() as isize + pad).min(self.width as isize - 1);
         let min_y = (y0.min(y1).floor() as isize - pad).max(0);
@@ -1626,15 +1629,43 @@ impl RgbaCanvas {
                 } else {
                     0.0
                 };
-                let dist = ((fx - (x0 + t * dx)).powi(2) + (fy - (y0 + t * dy)).powi(2)).sqrt();
-                let cov = (radius + 0.65 - dist).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_px(px, py, rgb, cov);
+                let dpx = fx - (x0 + t * dx);
+                let dpy = fy - (y0 + t * dy);
+                let dist_sq = dpx * dpx + dpy * dpy;
+                if dist_sq < max_d_sq {
+                    let cov = (max_d - dist_sq.sqrt()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend_px(px, py, rgb, cov);
+                    }
                 }
             }
         }
     }
 
+    fn composite_coverage(&mut self, cov_buf: &[u8], rgb: (u8, u8, u8)) {
+        let (sr, sg, sb) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
+        for (i, &c) in cov_buf.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            let idx = i * 4;
+            if c == 255 {
+                self.pixels[idx] = rgb.0;
+                self.pixels[idx + 1] = rgb.1;
+                self.pixels[idx + 2] = rgb.2;
+                self.pixels[idx + 3] = 255;
+            } else {
+                let a = c as u32;
+                let inv = 255 - a;
+                self.pixels[idx] = ((sr * a + self.pixels[idx] as u32 * inv + 127) / 255) as u8;
+                self.pixels[idx + 1] = ((sg * a + self.pixels[idx + 1] as u32 * inv + 127) / 255) as u8;
+                self.pixels[idx + 2] = ((sb * a + self.pixels[idx + 2] as u32 * inv + 127) / 255) as u8;
+                self.pixels[idx + 3] = 255;
+            }
+        }
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_aa_dashed_line(
         &mut self,
@@ -1653,21 +1684,12 @@ impl RgbaCanvas {
             *arc_offset += seg_len;
             return;
         }
-        let dash_on = |s: f32| match style {
-            LineStyle::Solid => true,
-            LineStyle::Dashed => (s % 14.0) < 8.5,
-            LineStyle::Dotted => (s % 7.0) < 2.8,
-            LineStyle::DashDot => {
-                let m = s % 19.0;
-                m < 8.5 || (12.0..15.0).contains(&m)
-            }
-        };
         let step = 1.5f32;
         let mut t = 0.0f32;
         let mut run_start: Option<f32> = None;
         while t < seg_len {
             let s = *arc_offset + t;
-            if dash_on(s) {
+            if dash_pattern_on(style, s) {
                 if run_start.is_none() {
                     run_start = Some(t);
                 }
@@ -1691,6 +1713,115 @@ impl RgbaCanvas {
         }
         *arc_offset += seg_len;
     }
+}
+
+fn dash_pattern_on(style: LineStyle, s: f32) -> bool {
+    match style {
+        LineStyle::Solid => true,
+        LineStyle::Dashed => (s % 14.0) < 8.5,
+        LineStyle::Dotted => (s % 7.0) < 2.8,
+        LineStyle::DashDot => {
+            let m = s % 19.0;
+            m < 8.5 || (12.0..15.0).contains(&m)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aa_line_cov(
+    cov_buf: &mut [u8],
+    width: usize,
+    height: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+) {
+    let max_d = radius + 0.5;
+    let max_d_sq = max_d * max_d;
+    let pad = (max_d + 0.5).ceil() as isize;
+    let min_x = (x0.min(x1).floor() as isize - pad).max(0);
+    let max_x = (x0.max(x1).ceil() as isize + pad).min(width as isize - 1);
+    let min_y = (y0.min(y1).floor() as isize - pad).max(0);
+    let max_y = (y0.max(y1).ceil() as isize + pad).min(height as isize - 1);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len_sq = dx * dx + dy * dy;
+
+    for py in min_y..=max_y {
+        let row_off = py as usize * width;
+        let fy = py as f32;
+        for px in min_x..=max_x {
+            let fx = px as f32;
+            let t = if len_sq > 1e-6 {
+                (((fx - x0) * dx + (fy - y0) * dy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dpx = fx - (x0 + t * dx);
+            let dpy = fy - (y0 + t * dy);
+            let dist_sq = dpx * dpx + dpy * dpy;
+            if dist_sq < max_d_sq {
+                let cov = (max_d - dist_sq.sqrt()).clamp(0.0, 1.0);
+                let c_u8 = (cov * 255.0 + 0.5) as u8;
+                let idx = row_off + px as usize;
+                if c_u8 > cov_buf[idx] {
+                    cov_buf[idx] = c_u8;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aa_dashed_line_cov(
+    cov_buf: &mut [u8],
+    width: usize,
+    height: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    style: LineStyle,
+    arc_offset: &mut f32,
+) {
+    let seg_len = (x1 - x0).hypot(y1 - y0);
+    if style == LineStyle::Solid || seg_len < 1e-3 {
+        draw_aa_line_cov(cov_buf, width, height, x0, y0, x1, y1, radius);
+        *arc_offset += seg_len;
+        return;
+    }
+    let step = 1.5f32;
+    let mut t = 0.0f32;
+    let mut run_start: Option<f32> = None;
+    while t < seg_len {
+        let s = *arc_offset + t;
+        if dash_pattern_on(style, s) {
+            if run_start.is_none() {
+                run_start = Some(t);
+            }
+        } else if let Some(st) = run_start.take() {
+            let a = st / seg_len;
+            let b = t / seg_len;
+            draw_aa_line_cov(
+                cov_buf,
+                width,
+                height,
+                x0 + (x1 - x0) * a,
+                y0 + (y1 - y0) * a,
+                x0 + (x1 - x0) * b,
+                y0 + (y1 - y0) * b,
+                radius,
+            );
+        }
+        t += step;
+    }
+    if let Some(st) = run_start {
+        let a = st / seg_len;
+        draw_aa_line_cov(cov_buf, width, height, x0 + (x1 - x0) * a, y0 + (y1 - y0) * a, x1, y1, radius);
+    }
+    *arc_offset += seg_len;
 }
 
 pub(crate) fn base64_encode(input: &[u8]) -> String {
@@ -1971,7 +2102,10 @@ fn render_rgba_plot_wh(
     let pw = (px_w as f32 - pad_x * 2.0).max(1.0);
     let ph = (px_h as f32 - pad_y * 2.0).max(1.0);
     let (w_f, h_f) = (px_w as f32, px_h as f32);
+    // Reusable per-series max-coverage buffer eliminates AA fringe compounding on dense curves.
+    let mut cov_buf = vec![0u8; px_w * px_h];
     for (idx, (_, pts)) in series.iter().enumerate() {
+        cov_buf.fill(0);
         let color = theme.series_rgb(idx);
         let style = LineStyle::for_index(idx, theme.palette_rgb.len());
         let mut arc_offset = 0.0f32;
@@ -1990,20 +2124,32 @@ fn render_rgba_plot_wh(
                     || (py < -4.0 && y < -4.0)
                     || (py > h_f + 4.0 && y > h_f + 4.0);
                 if !off_same_side {
-                    cv.draw_aa_dashed_line(px, py, x, y, color, radius, style, &mut arc_offset);
+                    draw_aa_dashed_line_cov(
+                        &mut cov_buf,
+                        px_w,
+                        px_h,
+                        px,
+                        py,
+                        x,
+                        y,
+                        radius,
+                        style,
+                        &mut arc_offset,
+                    );
                 } else {
                     arc_offset += (x - px).hypot(y - py);
                 }
             } else if x >= 0.0 && x <= w_f && y >= 0.0 && y <= h_f {
-                cv.draw_aa_line(x, y, x, y, color, radius + 0.5);
+                draw_aa_line_cov(&mut cov_buf, px_w, px_h, x, y, x, y, radius + 0.5);
             }
             prev = Some((x, y));
         }
         if let Some((lx, ly)) = prev {
             if lx >= 0.0 && lx <= w_f && ly >= 0.0 && ly <= h_f {
-                cv.draw_aa_line(lx, ly, lx, ly, color, radius + 1.0);
+                draw_aa_line_cov(&mut cov_buf, px_w, px_h, lx, ly, lx, ly, radius + 0.8);
             }
         }
+        cv.composite_coverage(&cov_buf, color);
     }
     cv.pixels
 }
@@ -2052,6 +2198,17 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Many macOS Retina terminals report 1x logical points (e.g. 8x16..10x20) via TIOCGWINSZ.
+/// Doubling 1x logical cell sizes to native 2x Retina backing pixels preserves the exact cell
+/// aspect ratio and prevents blurry bilinear upscaling by the terminal emulator.
+pub(crate) fn effective_retina_cell_px(cw: usize, ch: usize) -> (usize, usize) {
+    if cw < 14 || ch < 28 {
+        ((cw * 2).clamp(12, 48), (ch * 2).clamp(20, 96))
+    } else {
+        (cw.clamp(12, 48), ch.clamp(20, 96))
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn query_cell_pixel_size() -> (usize, usize) {
     #[repr(C)]
@@ -2079,14 +2236,14 @@ pub(crate) fn query_cell_pixel_size() -> (usize, usize) {
     if ok && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
         let cw = ((ws.ws_xpixel as usize + ws.ws_col as usize / 2) / ws.ws_col as usize).clamp(6, 48);
         let ch = ((ws.ws_ypixel as usize + ws.ws_row as usize / 2) / ws.ws_row as usize).clamp(10, 96);
-        return (cw, ch);
+        return effective_retina_cell_px(cw, ch);
     }
-    (14, 28)
+    (16, 32)
 }
 
 #[cfg(not(unix))]
 pub(crate) fn query_cell_pixel_size() -> (usize, usize) {
-    (14, 28)
+    (16, 32)
 }
 
 fn render_rgba_plot(
@@ -2095,15 +2252,22 @@ fn render_rgba_plot(
     cell_px: (usize, usize),
 ) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
-    let (cw, ch) = (cell_px.0.max(6), cell_px.1.max(10));
+    let (cw, ch) = effective_retina_cell_px(cell_px.0.max(6), cell_px.1.max(10));
     let mut px_w = (w * cw).max(64);
     let mut px_h = (h * ch).max(48);
-    if px_w > 2400 || px_h > 1400 {
-        let scale = (2400.0 / px_w as f64).min(1400.0 / px_h as f64);
+    if px_w > 4096 || px_h > 2560 {
+        let scale = (4096.0 / px_w as f64).min(2560.0 / px_h as f64);
         px_w = ((px_w as f64 * scale).round() as usize).max(64);
         px_h = ((px_h as f64 * scale).round() as usize).max(48);
     }
-    let radius = if cw >= 14 { 1.55 } else { 1.05 };
+    // Crisp, slender stroke (~1.5-2.1 physical px = 0.75-1.05pt on 2x Retina), tapering
+    // slightly thinner on compact tiles so curves stay razor-sharp in smaller terminals.
+    let base_radius = ((cw as f32 / 20.0) * 0.90).clamp(0.75, 1.10);
+    let radius = if px_h < 280 {
+        (base_radius * 0.82).max(0.65)
+    } else {
+        base_radius
+    };
     let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, radius);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
         let (ar, ag, ab) = match theme.accent {
@@ -3839,7 +4003,7 @@ impl App {
         // Native pure-Rust RGBA -> PNG fallback (works everywhere with zero external tools)
         let bounds = series_bounds(series);
         let (px_w, px_h) = (840usize, 460usize);
-        let rgba = render_rgba_plot_wh(px_w, px_h, series, bounds, self.theme.surface_rgb, &self.theme, 1.5);
+        let rgba = render_rgba_plot_wh(px_w, px_h, series, bounds, self.theme.surface_rgb, &self.theme, 1.0);
         let png = encode_rgba_png(&rgba, px_w, px_h);
         fs::write(png_path, png)
     }
@@ -10699,6 +10863,34 @@ mod tests {
         let gap_px = (5 * 40 + 13) * 4;
         assert_eq!((cv.pixels[on_px], cv.pixels[on_px + 1], cv.pixels[on_px + 2]), (96, 165, 250));
         assert_eq!((cv.pixels[gap_px], cv.pixels[gap_px + 1], cv.pixels[gap_px + 2]), (18, 18, 18));
+    }
+
+    #[test]
+    fn retina_cell_scaling_and_non_compounding_coverage() {
+        // 1x logical macOS cell dimensions are doubled preserving aspect ratio; native 2x stays 1:1.
+        assert_eq!(effective_retina_cell_px(9, 18), (18, 36));
+        assert_eq!(effective_retina_cell_px(10, 20), (20, 40));
+        assert_eq!(effective_retina_cell_px(18, 36), (18, 36));
+        assert_eq!(effective_retina_cell_px(14, 28), (14, 28));
+
+        // Per-series max-coverage compositing must produce identical AA fringe pixels whether
+        // a horizontal line is drawn once or overlapped 20 times in dense polylines.
+        let theme = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let single = vec![("r1".to_string(), vec![(0.0, 0.5), (1.0, 0.5)])];
+        let mut dense_pts = Vec::new();
+        for i in 0..20 {
+            let x = if i % 2 == 0 { 0.0 } else { 1.0 };
+            dense_pts.push((x, 0.5));
+        }
+        let dense = vec![("r1".to_string(), dense_pts)];
+        let bounds = (0.0, 1.0, 0.0, 1.0);
+        let px1 = render_rgba_plot_wh(100, 60, &single, bounds, (18, 18, 18), &theme, 0.85);
+        let px20 = render_rgba_plot_wh(100, 60, &dense, bounds, (18, 18, 18), &theme, 0.85);
+        // Check a column in the middle of the horizontal line across all rows: exact match!
+        for y in 0..60 {
+            let off = (y * 100 + 50) * 4;
+            assert_eq!(&px1[off..off + 4], &px20[off..off + 4], "AA fringe compounded at y={y}");
+        }
     }
 
     #[test]
