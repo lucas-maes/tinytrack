@@ -156,6 +156,9 @@ pub(crate) fn clamp_scroll(cursor: usize, scroll: usize, total: usize, visible: 
 }
 
 pub(crate) fn plot_section_name(pane: &PlotPane) -> String {
+    if pane.is_media {
+        return "media".into();
+    }
     if pane.x_axis != XAxis::Step
         || pane.title.as_deref().map_or(false, |t| t.ends_with(" (copy)"))
     {
@@ -180,7 +183,8 @@ pub(crate) fn group_plot_sections(plots: &[PlotPane]) -> Vec<(String, Vec<usize>
             "train" => 1,
             "val" => 2,
             "eval" => 3,
-            "sys" => 5,
+            "media" => 5,
+            "sys" => 6,
             _ => 4,
         }
     };
@@ -459,11 +463,16 @@ pub(crate) struct PlotPane {
     title: Option<String>,
     x_range: Option<(f64, f64)>,
     y_range: Option<(f64, f64)>,
+    is_media: bool,
 }
 
 impl PlotPane {
     fn new(y_metric: String, x_axis: XAxis) -> Self {
-        Self { y_metric, x_axis, title: None, x_range: None, y_range: None }
+        Self { y_metric, x_axis, title: None, x_range: None, y_range: None, is_media: false }
+    }
+
+    fn new_media(metric: String) -> Self {
+        Self { y_metric: metric, x_axis: XAxis::Step, title: None, x_range: None, y_range: None, is_media: true }
     }
 
     fn display_title(&self) -> String {
@@ -2176,6 +2185,7 @@ struct ActiveRemotePull {
     sync_secs: Arc<AtomicU64>,
     force_now: Arc<AtomicBool>,
     syncing: Arc<AtomicBool>,
+    updated: Arc<AtomicBool>,
 }
 
 struct App {
@@ -2213,6 +2223,8 @@ struct App {
     kitty_supported: bool,
     kitty_plots: Vec<KittyPlot>,
     kitty_media: Option<(Rect, Vec<u8>)>,
+    kitty_media_thumbs: Vec<(Rect, Vec<u8>)>,
+    media_thumbs: BTreeMap<(String, String, u64), Option<Vec<u8>>>,
     media: MediaState,
     cmd_mode: bool,
     cmd_buf: String,
@@ -2245,6 +2257,7 @@ struct App {
     mouse_capture: bool,
     pending_mouse_toggle: Option<bool>,
     last_refresh: Instant,
+    last_seen_sync_ms: Option<u64>,
     hits: Hitboxes,
     last_cols: u16,
 }
@@ -2267,7 +2280,7 @@ impl App {
                 HomeAction::RunUpdate,
             ));
         }
-        for src in self.config.recent_sources.iter().take(4) {
+        for src in self.config.recent_sources.iter().take(6) {
             let (lbl, desc) = match src.kind.as_deref() {
                 Some("wandb") => (format!("wandb {}", truncate(&src.dir, 26)), "reopen W&B project"),
                 Some("swanlab") => (format!("swanlab {}", truncate(&src.dir, 26)), "reopen SwanLab project"),
@@ -2348,6 +2361,8 @@ impl App {
             kitty_supported: detect_kitty_graphics(),
             kitty_plots: Vec::new(),
             kitty_media: None,
+            kitty_media_thumbs: Vec::new(),
+            media_thumbs: BTreeMap::new(),
             media: MediaState::default(),
             cmd_mode: false,
             cmd_buf: String::new(),
@@ -2380,6 +2395,7 @@ impl App {
             mouse_capture: true,
             pending_mouse_toggle: None,
             last_refresh: Instant::now(),
+            last_seen_sync_ms: None,
             hits: Hitboxes::default(),
             last_cols: 120,
         };
@@ -2421,8 +2437,13 @@ impl App {
 
     fn sync_plots(&mut self) {
         for m in self.all_metrics() {
-            if !self.plots.iter().any(|p| p.y_metric == m) {
+            if !self.plots.iter().any(|p| !p.is_media && p.y_metric == m) {
                 self.plots.push(PlotPane::new(m, XAxis::Step));
+            }
+        }
+        for m in self.all_media_metrics() {
+            if !self.plots.iter().any(|p| p.is_media && p.y_metric == m) {
+                self.plots.push(PlotPane::new_media(m));
             }
         }
         if self.plot_idx >= self.plots.len() {
@@ -2461,11 +2482,13 @@ impl App {
         let sync_secs = Arc::new(AtomicU64::new(self.source.sync_secs));
         let force_now = Arc::new(AtomicBool::new(false));
         let syncing = Arc::new(AtomicBool::new(false));
+        let updated = Arc::new(AtomicBool::new(false));
 
         let stop_bg = Arc::clone(&stop);
         let sync_bg = Arc::clone(&sync_secs);
         let force_bg = Arc::clone(&force_now);
         let syncing_bg = Arc::clone(&syncing);
+        let updated_bg = Arc::clone(&updated);
         let remote_bg = remote.clone();
         let key = self.key.clone();
         let store = self.source.store();
@@ -2493,6 +2516,7 @@ impl App {
                     if let Ok(mut s) = store.lock() {
                         let _ = s.refresh();
                     }
+                    updated_bg.store(true, Ordering::Release);
                 }
                 syncing_bg.store(false, Ordering::Relaxed);
                 last_pull = Instant::now();
@@ -2506,6 +2530,7 @@ impl App {
             sync_secs,
             force_now,
             syncing,
+            updated,
         });
     }
 
@@ -2746,7 +2771,7 @@ impl App {
                 }
                 self.sync_plots();
                 if !self.runs.is_empty() {
-                    if !had_runs {
+                    if !had_runs && self.active_remote_pull.is_none() && !self.explicit_home {
                         self.record_current_source();
                     }
                     if self.mode == Mode::Home && !self.explicit_home {
@@ -2849,6 +2874,20 @@ impl App {
                 dirty = true;
             }
         }
+        if self
+            .active_remote_pull
+            .as_ref()
+            .map_or(false, |p| p.updated.swap(false, Ordering::AcqRel))
+        {
+            self.trigger_refresh();
+            dirty = true;
+        }
+        let cur_sync_ms = self.source.status().last_sync_ms;
+        if cur_sync_ms.is_some() && cur_sync_ms != self.last_seen_sync_ms {
+            self.last_seen_sync_ms = cur_sync_ms;
+            self.trigger_refresh();
+            dirty = true;
+        }
         if self.source.sync_secs > 0 {
             let interval = Duration::from_secs(self.source.sync_secs.max(2));
             if self.last_refresh.elapsed() >= interval && !self.refreshing.load(Ordering::Relaxed) {
@@ -2913,6 +2952,27 @@ impl App {
             for m in &r.metrics { set.insert(m.clone()); }
         }
         set.into_iter().collect()
+    }
+
+    fn all_media_metrics(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for r in &self.runs {
+            for m in &r.media { set.insert(m.metric.clone()); }
+        }
+        set.into_iter().collect()
+    }
+
+    fn open_media_for_metric(&mut self, metric: &str) {
+        let groups = self.media_groups();
+        if let Some(pos) = groups.iter().position(|g| g.metric == metric) {
+            self.media.tag_idx = pos;
+            self.media.step_idx = groups[pos].items.len().saturating_sub(1);
+        } else {
+            self.media.tag_idx = 0;
+            self.media.step_idx = 0;
+        }
+        self.mode = Mode::Media;
+        self.ensure_media_loaded();
     }
 
     fn run_names(&self) -> Vec<String> { self.runs.iter().map(|r| r.id.clone()).collect() }
@@ -4432,6 +4492,14 @@ impl App {
                             self.delete_pane(idx);
                             return;
                         }
+                        if let Some(p) = self.plots.get(idx).cloned() {
+                            if p.is_media {
+                                self.focus = Focus::Grid;
+                                self.plot_idx = idx;
+                                self.open_media_for_metric(&p.y_metric);
+                                return;
+                            }
+                        }
                         if self.focus == Focus::Grid && self.plot_idx == idx {
                             self.mode = Mode::Fullscreen(idx);
                         } else {
@@ -5038,7 +5106,15 @@ impl App {
                     KeyCode::Enter if self.delete_mode && !self.plots.is_empty() => {
                         self.delete_pane(self.plot_idx);
                     }
-                    KeyCode::Enter if !self.plots.is_empty() => self.mode = Mode::Fullscreen(self.plot_idx),
+                    KeyCode::Enter if !self.plots.is_empty() => {
+                        if let Some(p) = self.plots.get(self.plot_idx).cloned() {
+                            if p.is_media {
+                                self.open_media_for_metric(&p.y_metric);
+                            } else {
+                                self.mode = Mode::Fullscreen(self.plot_idx);
+                            }
+                        }
+                    }
                     KeyCode::Esc => {
                         if self.delete_mode {
                             self.delete_mode = false;
@@ -5399,6 +5475,7 @@ impl App {
         self.hits = Hitboxes::default();
         self.kitty_plots.clear();
         self.kitty_media = None;
+        self.kitty_media_thumbs.clear();
 
         // Fill root canvas background cleanly
         f.render_widget(
@@ -6265,7 +6342,142 @@ impl App {
         }
     }
 
+    fn draw_media_card(&mut self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
+        let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
+        let bdr = if self.delete_mode && focused {
+            Color::Rgb(239, 68, 68)
+        } else if focused {
+            self.focus_border_color()
+        } else {
+            self.theme.border
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(if focused { BorderType::Thick } else { BorderType::Rounded })
+            .border_style(Style::default().fg(bdr))
+            .padding(Padding::new(1, 1, 0, 0))
+            .style(Style::default().bg(card_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 2 || inner.width < 8 {
+            return;
+        }
+
+        let active_runs: Vec<&RunInfo> = if !self.selected.is_empty() {
+            self.runs.iter().filter(|r| self.selected.contains(&r.run_dir)).collect()
+        } else {
+            self.runs.iter().collect()
+        };
+        let mut latest: Option<(String, String, MediaItem)> = None;
+        let mut count = 0usize;
+        for r in active_runs {
+            for m in &r.media {
+                if m.metric == pane.y_metric {
+                    count += 1;
+                    let replace = match &latest {
+                        None => true,
+                        Some((_, _, cur)) => (m.step, m.wall_ms) >= (cur.step, cur.wall_ms),
+                    };
+                    if replace {
+                        latest = Some((r.run_dir.clone(), r.id.clone(), m.clone()));
+                    }
+                }
+            }
+        }
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+
+        let Some((run_dir, run_id, item)) = latest else {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(&pane.y_metric, parts[0].width as usize),
+                    Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+                )))
+                .style(Style::default().bg(card_bg)),
+                parts[0],
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "No media in selected runs",
+                    Style::default().fg(self.theme.muted),
+                )))
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(card_bg)),
+                parts[1],
+            );
+            return;
+        };
+
+        let is_video = item.mime.starts_with("video/") || item.mime == "image/gif";
+        let kind_lbl = if is_video { "video" } else { "image" };
+        let meta = format!("{kind_lbl}  step {} ({count})", item.step);
+        let title_w = parts[0].width.saturating_sub(meta.chars().count() as u16 + 2) as usize;
+        let hdr_cols = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(4), Constraint::Length(meta.chars().count() as u16 + 1)])
+            .split(parts[0]);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(&pane.y_metric, title_w.max(4)),
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(card_bg)),
+            hdr_cols[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(meta, Style::default().fg(self.theme.accent))))
+                .alignment(Alignment::Right)
+                .style(Style::default().bg(card_bg)),
+            hdr_cols[1],
+        );
+
+        let kitty_ok = !self.theme.no_color && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
+        if kitty_ok && item.mime.eq_ignore_ascii_case("image/png") && parts[1].height >= 3 && parts[1].width >= 6 {
+            let key = (run_dir.clone(), item.rel_path.clone(), item.step);
+            let cached = if let Some(entry) = self.media_thumbs.get(&key) {
+                entry.clone()
+            } else {
+                let bytes = self
+                    .source
+                    .store()
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.read_media(&run_dir, &item.rel_path).ok());
+                self.media_thumbs.insert(key, bytes.clone());
+                bytes
+            };
+            if let Some(png) = cached {
+                self.kitty_media_thumbs.push((parts[1], png));
+                return;
+            }
+        }
+
+        let mid_pad = parts[1].height.saturating_sub(3) / 2;
+        let mut lines: Vec<Line> = (0..mid_pad).map(|_| Line::default()).collect();
+        lines.push(Line::from(Span::styled(
+            format!("[{kind_lbl}]  {}  ({})", truncate(&run_id, 20), item.mime),
+            Style::default().fg(self.theme.fg),
+        )));
+        lines.push(Line::from(Span::styled(
+            if is_video { "Enter / click to play in Media Viewer" } else { "Enter / click to open in Media Viewer" },
+            Style::default().fg(self.theme.muted),
+        )));
+        f.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(card_bg)),
+            parts[1],
+        );
+    }
+
     fn draw_plot_card(&mut self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
+        if pane.is_media {
+            self.draw_media_card(f, area, pane, focused);
+            return;
+        }
         let series = self.collect_pane_series(pane, (area.width as usize) * 4);
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
         let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
@@ -7940,35 +8152,42 @@ fn write_export(path: &str, fmt: &str, pts: &[Point]) -> io::Result<()> {
 }
 
 pub fn run_tui(
-    initial_dir: PathBuf,
+    initial_dir: Option<PathBuf>,
     initial_ssh: Option<String>,
     sync_secs: u64,
     key: Option<MasterKey>,
 ) -> io::Result<()> {
     let cfg = load_config();
     let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs };
+    let has_explicit_ssh = initial_ssh.as_deref().map_or(false, |s| !s.trim().is_empty());
+    let bare_home = initial_dir.is_none() && !has_explicit_ssh;
+    let fallback_dir = initial_dir.clone().unwrap_or_else(|| PathBuf::from("./runs"));
     let mut deferred_ssh: Option<(String, String)> = None;
     let source = match initial_ssh {
         Some(spec) if !spec.trim().is_empty() => {
-            let dir_str = if !spec.contains(':') && initial_dir == Path::new("./runs") {
-                String::new()
-            } else {
-                initial_dir.display().to_string()
-            };
+            let dir_str = initial_dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default();
             if ssh_master_alive(&spec, &dir_str).unwrap_or(false) {
                 SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
             } else {
                 deferred_ssh = Some((spec, dir_str));
-                SourceManager::new_local(initial_dir, key.clone(), effective_sync)
+                SourceManager::new_local(fallback_dir, key.clone(), effective_sync)
             }
         }
-        _ => SourceManager::new_local(initial_dir, key.clone(), effective_sync),
+        _ => SourceManager::new_local(fallback_dir, key.clone(), effective_sync),
     };
 
     let _guard = TermGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::new(source, key, cfg);
+    if bare_home {
+        app.explicit_home = true;
+        app.mode = Mode::Home;
+        app.recent_cursor = 0;
+    }
     if let Some((spec, dir_str)) = deferred_ssh {
         app.begin_ssh_connect(spec, dir_str);
     }
@@ -8038,6 +8257,20 @@ pub fn run_tui(
                             rect.height as usize,
                         ));
                     }
+                }
+                for (rect, png) in &app.kitty_media_thumbs {
+                    if rect.width < 6 || rect.height < 3 {
+                        continue;
+                    }
+                    if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
+                        continue;
+                    }
+                    kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
+                    kbuf.push_str(&kitty_transmit_png(
+                        png,
+                        rect.width as usize,
+                        rect.height as usize,
+                    ));
                 }
                 if app.cmd_mode {
                     if let Some(ib) = app.hits.input_box {

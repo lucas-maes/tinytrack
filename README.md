@@ -5,7 +5,7 @@
   <img alt="tinytrack" src="assets/logo.svg" height="72">
 </picture>
 
-<p>A private, encrypted, cluster-native experiment tracker in your terminal.</p>
+<p>Minimal terminal experiment tracker for ML runs — local, SSH, W&amp;B, SwanLab, and TensorBoard.</p>
 
 <img alt="tinytrack terminal UI" src="assets/cli.gif" width="840">
 

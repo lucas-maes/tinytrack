@@ -1349,6 +1349,9 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         let src_s = spec.ok_or("usage: tinytrack tensorboard <logdir_or_tfevents_file> [--dir PATH]")?;
         let p = expand_tilde(&src_s);
         let imported = crate::import::convert_tensorboard_dir(&p, &dir, key).map_err(|e| e.to_string())?;
+        let mut cfg = crate::theme::load_config();
+        crate::theme::record_recent_entry(&mut cfg, Some("tensorboard".to_string()), src_s, None);
+        let _ = crate::theme::save_config(&cfg);
         println!(
             "Converted {} TensorBoard run(s) from {} into {}",
             imported.len(),
@@ -1362,6 +1365,9 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
             let p = expand_tilde(s);
             if p.exists() {
                 let imported = crate::import::convert_wandb_dir(&p, &dir, key).map_err(|e| e.to_string())?;
+                let mut cfg = crate::theme::load_config();
+                crate::theme::record_recent_entry(&mut cfg, Some("wandb".to_string()), s.clone(), None);
+                let _ = crate::theme::save_config(&cfg);
                 println!(
                     "Converted {} local wandb run(s) from {} into {}",
                     imported.len(),
@@ -1373,8 +1379,8 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let remote = if let Some(s) = spec {
-        crate::import::parse_remote_spec(&s)?
+    let remote = if let Some(ref s) = spec {
+        crate::import::parse_remote_spec(s)?
     } else {
         crate::import::RemoteRef {
             entity: entity.ok_or("missing entity (pass <entity/project[/run]> or --entity)")?,
@@ -1388,6 +1394,13 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         "swanlab" => crate::import::pull_swanlab(&remote, &dir, key).map_err(|e| e.to_string())?,
         other => return Err(format!("unknown provider '{other}' (expected wandb or swanlab)")),
     };
+    let recorded_spec = spec.unwrap_or_else(|| match &remote.run_id {
+        Some(rid) => format!("{}/{}/{rid}", remote.entity, remote.project),
+        None => format!("{}/{}", remote.entity, remote.project),
+    });
+    let mut cfg = crate::theme::load_config();
+    crate::theme::record_recent_entry(&mut cfg, Some(provider.to_string()), recorded_spec, None);
+    let _ = crate::theme::save_config(&cfg);
     println!(
         "Pulled {} run(s) from {provider} ({}/{}) into {}",
         imported.len(),
@@ -1958,7 +1971,10 @@ fn cmd_provider_shortcut(provider: &str, args: &[String]) -> Result<(), String> 
 }
 
 fn cmd_tui(args: &[String]) -> Result<(), String> {
-    let mut dir = default_dir();
+    let mut dir: Option<PathBuf> = env::var("TINYTRACK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
     let mut ssh: Option<String> = None;
     let mut sync_secs: u64 = 3;
     let mut i = 0;
@@ -1966,7 +1982,7 @@ fn cmd_tui(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+                dir = Some(PathBuf::from(args.get(i).ok_or("--dir requires a path")?));
             }
             "--ssh" => {
                 i += 1;

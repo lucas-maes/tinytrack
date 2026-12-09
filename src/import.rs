@@ -213,6 +213,94 @@ fn parse_json_object_field(raw: Option<&Value>) -> Value {
     }
 }
 
+fn detect_mime(bytes: &[u8], path_hint: Option<&str>) -> String {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "video/mp4".to_string();
+    }
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return "video/webm".to_string();
+    }
+    if let Some(p) = path_hint {
+        let lower = p.to_ascii_lowercase();
+        if lower.ends_with(".png") {
+            return "image/png".to_string();
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            return "image/jpeg".to_string();
+        } else if lower.ends_with(".gif") {
+            return "image/gif".to_string();
+        } else if lower.ends_with(".webp") {
+            return "image/webp".to_string();
+        } else if lower.ends_with(".mp4") || lower.ends_with(".mov") {
+            return "video/mp4".to_string();
+        } else if lower.ends_with(".webm") {
+            return "video/webm".to_string();
+        }
+    }
+    "application/octet-stream".to_string()
+}
+
+fn curl_bytes(url: &str, auth_config_lines: &[String]) -> io::Result<Vec<u8>> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "20", "-K", "-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for line in auth_config_lines {
+            writeln!(stdin, "{line}")?;
+        }
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("curl download failed ({})", out.status),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn extract_wandb_media_paths(val: &Value) -> Vec<String> {
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    let ty = obj.get("_type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(ty, "image-file" | "video-file" | "images/separated") {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if let Some(p) = obj.get("path").and_then(Value::as_str) {
+        if !p.trim().is_empty() {
+            paths.push(p.to_string());
+        }
+    }
+    if let Some(arr) = obj.get("filenames").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                if !p.trim().is_empty() {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_imported_run(
     out_dir: &Path,
     project: String,
@@ -222,6 +310,7 @@ fn write_imported_run(
     summary: Value,
     state: LifecycleState,
     steps: BTreeMap<u64, Vec<(String, f64)>>,
+    media: Vec<(u64, String, String, Vec<u8>)>,
     key: Option<MasterKey>,
 ) -> io::Result<String> {
     let writer = RunWriter::open(WriterConfig {
@@ -240,6 +329,9 @@ fn write_imported_run(
         if !vals.is_empty() {
             writer.log_scalars(step, vals);
         }
+    }
+    for (step, name, mime, data) in media {
+        let _ = writer.log_media(step, name, mime, data);
     }
     if let Value::Object(ref m) = summary {
         if !m.is_empty() {
@@ -356,6 +448,7 @@ pub fn pull_wandb(
         let summary = parse_json_object_field(node.get("summaryMetrics"));
 
         let mut steps: BTreeMap<u64, Vec<(String, f64)>> = BTreeMap::new();
+        let mut media_refs: Vec<(u64, String, String)> = Vec::new();
         if let Some(rows) = node.get("history").and_then(Value::as_array) {
             for (idx, row) in rows.iter().enumerate() {
                 let parsed = match row {
@@ -376,6 +469,60 @@ pub fn pull_wandb(
                         }
                         if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
                             entry.push((k, f));
+                        } else {
+                            for mp in extract_wandb_media_paths(&v) {
+                                media_refs.push((step, k.clone(), mp));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan summaryMetrics for video-file / image-file dicts (common in RL/Dreamer W&B runs)
+        let last_step = steps.keys().next_back().copied().unwrap_or(0);
+        if let Value::Object(ref smap) = summary {
+            for (k, v) in smap {
+                for mp in extract_wandb_media_paths(v) {
+                    if !media_refs.iter().any(|(_, _, existing)| existing == &mp) {
+                        media_refs.push((last_step, k.clone(), mp));
+                    }
+                }
+            }
+        }
+
+        let mut media_items: Vec<(u64, String, String, Vec<u8>)> = Vec::new();
+        if !media_refs.is_empty() {
+            if media_refs.len() > 16 {
+                let start = media_refs.len() - 16;
+                media_refs.drain(0..start);
+            }
+            let names: Vec<String> = media_refs.iter().map(|(_, _, p)| p.clone()).collect();
+            let fquery = "query($entity: String!, $project: String!, $run: String!, $names: [String!]) { \
+                project(name: $project, entityName: $entity) { \
+                run(name: $run) { files(names: $names) { edges { node { name url } } } } } }";
+            let fbody = serde_json::json!({
+                "query": fquery,
+                "variables": { "entity": r.entity, "project": r.project, "run": run_id, "names": names }
+            })
+            .to_string();
+            if let Ok(fresp) = curl_json("POST", &url, &auth_lines, Some(&fbody)) {
+                let mut url_map: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(edges) = fresp.pointer("/data/project/run/files/edges").and_then(Value::as_array) {
+                    for edge in edges {
+                        if let (Some(n), Some(u)) = (
+                            edge.pointer("/node/name").and_then(Value::as_str),
+                            edge.pointer("/node/url").and_then(Value::as_str),
+                        ) {
+                            url_map.insert(n.to_string(), u.to_string());
+                        }
+                    }
+                }
+                for (step, key_name, path) in &media_refs {
+                    if let Some(file_url) = url_map.get(path) {
+                        if let Ok(bytes) = curl_bytes(file_url, &auth_lines) {
+                            let mime = detect_mime(&bytes, Some(path));
+                            media_items.push((*step, key_name.clone(), mime, bytes));
                         }
                     }
                 }
@@ -391,6 +538,7 @@ pub fn pull_wandb(
             summary,
             state,
             steps,
+            media_items,
             key.clone(),
         )?;
         imported.push(dir_name);
@@ -523,6 +671,7 @@ pub fn pull_swanlab(
             summary,
             state,
             steps,
+            Vec::new(),
             key.clone(),
         )?;
         imported.push(dir_name);
@@ -934,28 +1083,82 @@ fn convert_single_wandb_dir(
         }
     }
 
+    let mut media_items: Vec<(u64, String, String, Vec<u8>)> = Vec::new();
+    let mut seen_media_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
     let history_path = files_dir.join("wandb-history.jsonl");
-    if bin_data.steps.is_empty() {
-        if let Ok(raw) = fs::read_to_string(&history_path) {
-            for (idx, line) in raw.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                    let step = map
-                        .get("_step")
-                        .and_then(Value::as_u64)
-                        .or_else(|| map.get("_step").and_then(Value::as_f64).map(|f| f.max(0.0) as u64))
-                        .unwrap_or(idx as u64);
-                    let entry = bin_data.steps.entry(step).or_default();
-                    for (k, v) in map {
-                        if k.starts_with('_') {
+    if let Ok(raw) = fs::read_to_string(&history_path) {
+        let fill_scalars = bin_data.steps.is_empty();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                let step = map
+                    .get("_step")
+                    .and_then(Value::as_u64)
+                    .or_else(|| map.get("_step").and_then(Value::as_f64).map(|f| f.max(0.0) as u64))
+                    .unwrap_or(idx as u64);
+                for (k, v) in map {
+                    if k.starts_with('_') {
+                        continue;
+                    }
+                    if fill_scalars {
+                        if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+                            bin_data.steps.entry(step).or_default().push((k.clone(), f));
                             continue;
                         }
-                        if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
-                            entry.push((k, f));
+                    }
+                    for rel in extract_wandb_media_paths(&v) {
+                        let candidate = files_dir.join(&rel);
+                        if candidate.is_file() && seen_media_paths.insert(candidate.clone()) {
+                            if let Ok(bytes) = fs::read(&candidate) {
+                                let mime = detect_mime(&bytes, Some(&rel));
+                                media_items.push((step, k.clone(), mime, bytes));
+                            }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also scan wandb-summary.json for video-file / image-file dicts
+    let last_step = bin_data.steps.keys().next_back().copied().unwrap_or(0);
+    for (k, v) in &bin_data.summary {
+        for rel in extract_wandb_media_paths(v) {
+            let candidate = files_dir.join(&rel);
+            if candidate.is_file() && seen_media_paths.insert(candidate.clone()) {
+                if let Ok(bytes) = fs::read(&candidate) {
+                    let mime = detect_mime(&bytes, Some(&rel));
+                    media_items.push((last_step, k.clone(), mime, bytes));
+                }
+            }
+        }
+    }
+
+    for sub in ["media/images", "media/videos"] {
+        let dir = files_dir.join(sub);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+            paths.sort();
+            for (idx, p) in paths.into_iter().take(24).enumerate() {
+                if !seen_media_paths.insert(p.clone()) {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&p) {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("media");
+                    let mime = detect_mime(&bytes, Some(fname));
+                    if mime.starts_with("image/") || mime.starts_with("video/") {
+                        let tag = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("media")
+                            .split('_')
+                            .next()
+                            .unwrap_or("media");
+                        media_items.push((idx as u64, format!("{sub}/{tag}"), mime, bytes));
                     }
                 }
             }
@@ -971,6 +1174,7 @@ fn convert_single_wandb_dir(
         Value::Object(bin_data.summary),
         LifecycleState::Finished,
         bin_data.steps,
+        media_items,
         key,
     )
 }
@@ -1138,10 +1342,35 @@ fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
     None
 }
 
-fn decode_summary_value(buf: &[u8]) -> Option<(String, f64)> {
+enum SummaryPayload {
+    Scalar(f64),
+    Image(Vec<u8>),
+}
+
+fn decode_summary_image(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        if field == 4 && wire == 2 {
+            let len = read_pb_varint(buf, &mut pos)? as usize;
+            if pos + len > buf.len() {
+                return None;
+            }
+            return Some(buf[pos..pos + len].to_vec());
+        } else {
+            skip_pb_field(buf, &mut pos, wire)?;
+        }
+    }
+    None
+}
+
+fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
     let mut pos = 0;
     let mut tag_name = String::new();
     let mut val: Option<f64> = None;
+    let mut img: Option<Vec<u8>> = None;
 
     while pos < buf.len() {
         let tag = read_pb_varint(buf, &mut pos)?;
@@ -1163,6 +1392,18 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, f64)> {
                 val = Some(f32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as f64);
                 pos += 4;
             }
+            (4, 2) => {
+                let len = read_pb_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                if let Some(bytes) = decode_summary_image(&buf[pos..pos + len]) {
+                    if !bytes.is_empty() {
+                        img = Some(bytes);
+                    }
+                }
+                pos += len;
+            }
             (8, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
                 if pos + len > buf.len() {
@@ -1180,10 +1421,18 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, f64)> {
     if tag_name.is_empty() {
         return None;
     }
-    val.filter(|v| v.is_finite()).map(|v| (tag_name, v))
+    if let Some(bytes) = img {
+        return Some((tag_name, SummaryPayload::Image(bytes)));
+    }
+    val.filter(|v| v.is_finite())
+        .map(|v| (tag_name, SummaryPayload::Scalar(v)))
 }
 
-fn decode_tfevent_record(buf: &[u8], steps: &mut BTreeMap<u64, Vec<(String, f64)>>) {
+fn decode_tfevent_record(
+    buf: &[u8],
+    steps: &mut BTreeMap<u64, Vec<(String, f64)>>,
+    media: &mut Vec<(u64, String, String, Vec<u8>)>,
+) {
     let mut pos = 0;
     let mut step: u64 = 0;
     let mut summaries: Vec<&[u8]> = Vec::new();
@@ -1199,7 +1448,7 @@ fn decode_tfevent_record(buf: &[u8], steps: &mut BTreeMap<u64, Vec<(String, f64)
                 if pos + 8 > buf.len() {
                     break;
                 }
-                pos += 8; // wall_time f64
+                pos += 8;
             }
             (2, 0) => {
                 let Some(s) = read_pb_varint(buf, &mut pos) else {
@@ -1242,8 +1491,16 @@ fn decode_tfevent_record(buf: &[u8], steps: &mut BTreeMap<u64, Vec<(String, f64)
                 if spos + len > sum_buf.len() {
                     break;
                 }
-                if let Some((metric, v)) = decode_summary_value(&sum_buf[spos..spos + len]) {
-                    steps.entry(step).or_default().push((metric, v));
+                if let Some((metric, payload)) = decode_summary_value(&sum_buf[spos..spos + len]) {
+                    match payload {
+                        SummaryPayload::Scalar(v) => {
+                            steps.entry(step).or_default().push((metric, v));
+                        }
+                        SummaryPayload::Image(bytes) => {
+                            let mime = detect_mime(&bytes, None);
+                            media.push((step, metric, mime, bytes));
+                        }
+                    }
                 }
                 spos += len;
             } else if skip_pb_field(sum_buf, &mut spos, wire).is_none() {
@@ -1253,17 +1510,21 @@ fn decode_tfevent_record(buf: &[u8], steps: &mut BTreeMap<u64, Vec<(String, f64)
     }
 }
 
-fn parse_tfevents_file(path: &Path, steps: &mut BTreeMap<u64, Vec<(String, f64)>>) -> io::Result<()> {
+fn parse_tfevents_file(
+    path: &Path,
+    steps: &mut BTreeMap<u64, Vec<(String, f64)>>,
+    media: &mut Vec<(u64, String, String, Vec<u8>)>,
+) -> io::Result<()> {
     let raw = fs::read(path)?;
     let mut pos = 0usize;
     while pos + 12 <= raw.len() {
         let len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize;
-        pos += 12; // length (8) + masked_crc32c (4)
+        pos += 12;
         if pos.saturating_add(len).saturating_add(4) > raw.len() {
-            break; // truncated trailing TFRecord
+            break;
         }
-        decode_tfevent_record(&raw[pos..pos + len], steps);
-        pos += len + 4; // payload + trailing crc
+        decode_tfevent_record(&raw[pos..pos + len], steps, media);
+        pos += len + 4;
     }
     Ok(())
 }
@@ -1297,7 +1558,8 @@ pub fn convert_tensorboard_dir(
 ) -> io::Result<Vec<String>> {
     if src.is_file() {
         let mut steps = BTreeMap::new();
-        parse_tfevents_file(src, &mut steps)?;
+        let mut media = Vec::new();
+        parse_tfevents_file(src, &mut steps, &mut media)?;
         let run_id = src
             .parent()
             .and_then(|p| p.file_name())
@@ -1314,6 +1576,7 @@ pub fn convert_tensorboard_dir(
             Value::Object(Map::new()),
             LifecycleState::Finished,
             steps,
+            media,
             key,
         )?;
         return Ok(vec![dir_name]);
@@ -1332,8 +1595,9 @@ pub fn convert_tensorboard_dir(
     for (leaf, mut files) in groups {
         files.sort();
         let mut steps = BTreeMap::new();
+        let mut media = Vec::new();
         for f in &files {
-            let _ = parse_tfevents_file(f, &mut steps);
+            let _ = parse_tfevents_file(f, &mut steps, &mut media);
         }
         let run_id = leaf
             .strip_prefix(src)
@@ -1352,6 +1616,7 @@ pub fn convert_tensorboard_dir(
             Value::Object(Map::new()),
             LifecycleState::Finished,
             steps,
+            media,
             key.clone(),
         )?;
         imported.push(dir_name);
@@ -1627,6 +1892,99 @@ machine api.wandb.ai
         let s = store.query_series(&[runs[0].run_dir.clone()], "train/loss", 0, 0.0, false);
         assert_eq!(s[&runs[0].run_dir][0].step, 7);
         assert!((s[&runs[0].run_dir][0].value - 1.75).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_media_from_tensorboard_and_local_wandb() {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn tfrecord(payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+
+        // 1. TensorBoard Summary.Image (field 4 -> field 4 encoded_image_string)
+        let mut img_pb = Vec::new();
+        pb_bytes(4, fake_png, &mut img_pb);
+        let mut val_pb = Vec::new();
+        pb_bytes(1, b"eval/sample", &mut val_pb);
+        pb_bytes(4, &img_pb, &mut val_pb);
+        let mut sum_pb = Vec::new();
+        pb_bytes(1, &val_pb, &mut sum_pb);
+        let mut ev_pb = Vec::new();
+        pb_varint(2 << 3, &mut ev_pb);
+        pb_varint(12, &mut ev_pb);
+        pb_bytes(5, &sum_pb, &mut ev_pb);
+        let mut tf_bytes = Vec::new();
+        tfrecord(&ev_pb, &mut tf_bytes);
+
+        let base = env::temp_dir().join(format!("tinytrack-media-imp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let tb_dir = base.join("tb/exp_img");
+        fs::create_dir_all(&tb_dir).unwrap();
+        fs::write(tb_dir.join("events.out.tfevents.1"), &tf_bytes).unwrap();
+        let tb_out = base.join("tb_out");
+        convert_tensorboard_dir(&base.join("tb"), &tb_out, None).unwrap();
+        let mut tb_store = crate::reader::Store::new(tb_out, None);
+        tb_store.refresh().unwrap();
+        let tb_runs = tb_store.list_runs();
+        assert_eq!(tb_runs[0].media.len(), 1);
+        assert_eq!(tb_runs[0].media[0].metric, "eval/sample");
+        assert_eq!(tb_runs[0].media[0].mime, "image/png");
+        assert_eq!(
+            tb_store
+                .read_media(&tb_runs[0].run_dir, &tb_runs[0].media[0].rel_path)
+                .unwrap(),
+            fake_png
+        );
+
+        // 2. Local W&B image-file in wandb-history.jsonl
+        let wb_run = base.join("wb/run-img");
+        let wb_img_dir = wb_run.join("files/media/images");
+        fs::create_dir_all(&wb_img_dir).unwrap();
+        fs::write(wb_img_dir.join("sample_5.png"), fake_png).unwrap();
+        fs::write(
+            wb_run.join("files/wandb-history.jsonl"),
+            "{\"_step\": 5, \"eval/img\": {\"_type\": \"image-file\", \"path\": \"media/images/sample_5.png\"}}\n",
+        )
+        .unwrap();
+        let wb_out = base.join("wb_out");
+        convert_wandb_dir(&wb_run, &wb_out, None).unwrap();
+        let mut wb_store = crate::reader::Store::new(wb_out, None);
+        wb_store.refresh().unwrap();
+        let wb_runs = wb_store.list_runs();
+        assert_eq!(wb_runs[0].media.len(), 1);
+        assert_eq!(wb_runs[0].media[0].metric, "eval/img");
+        assert_eq!(wb_runs[0].media[0].step, 5);
+        assert_eq!(wb_runs[0].media[0].mime, "image/png");
+        assert_eq!(
+            wb_store
+                .read_media(&wb_runs[0].run_dir, &wb_runs[0].media[0].rel_path)
+                .unwrap(),
+            fake_png
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
