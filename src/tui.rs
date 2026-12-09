@@ -21,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Block, BorderType, Borders, Chart, Clear, Dataset, GraphType, List, ListItem, Paragraph,
+    Axis, Block, Borders, Chart, Clear, Dataset, GraphType, List, ListItem, Padding, Paragraph,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -529,9 +529,11 @@ pub(crate) fn autocomplete(
 
 struct ThemeColors {
     name: String,
+    canvas_bg: Color,
+    surface_bg: Color,
+    surface_focus_bg: Color,
     fg: Color,
     muted: Color,
-    border: Color,
     accent: Color,
     green: Color,
     yellow: Color,
@@ -540,14 +542,20 @@ struct ThemeColors {
     no_color: bool,
 }
 
+fn lift_rgb((r, g, b): (u8, u8, u8), dr: u8, dg: u8, db: u8) -> Color {
+    Color::Rgb(r.saturating_add(dr), g.saturating_add(dg), b.saturating_add(db))
+}
+
 impl ThemeColors {
     fn from_theme(t: &Theme, no_color: bool) -> Self {
         if no_color {
             return Self {
                 name: t.name.clone(),
+                canvas_bg: Color::Reset,
+                surface_bg: Color::Reset,
+                surface_focus_bg: Color::Reset,
                 fg: Color::Reset,
                 muted: Color::Reset,
-                border: Color::Reset,
                 accent: Color::Reset,
                 green: Color::Reset,
                 yellow: Color::Reset,
@@ -556,9 +564,10 @@ impl ThemeColors {
                 no_color: true,
             };
         }
-        let bg_rgb = parse_hex_rgb(&t.bg).unwrap_or((17, 19, 24));
+        let bg_rgb = parse_hex_rgb(&t.bg).unwrap_or((15, 18, 24));
         let lum = (0.299 * bg_rgb.0 as f64 + 0.587 * bg_rgb.1 as f64 + 0.114 * bg_rgb.2 as f64) / 255.0;
         let is_light = lum > 0.5;
+        let base_bg = if is_light { (15, 18, 24) } else { bg_rgb };
         let rgb = |hex: &str, fb: (u8, u8, u8)| {
             let (r, g, b) = parse_hex_rgb(hex).unwrap_or(fb);
             Color::Rgb(r, g, b)
@@ -580,9 +589,11 @@ impl ThemeColors {
         };
         Self {
             name: t.name.clone(),
-            fg: if is_light { Color::Reset } else { rgb(&t.fg, (230, 237, 243)) },
+            canvas_bg: Color::Rgb(base_bg.0, base_bg.1, base_bg.2),
+            surface_bg: lift_rgb(base_bg, 9, 10, 12),
+            surface_focus_bg: lift_rgb(base_bg, 18, 21, 27),
+            fg: if is_light { Color::Rgb(230, 237, 243) } else { rgb(&t.fg, (230, 237, 243)) },
             muted: if is_light { Color::Rgb(139, 148, 158) } else { rgb(&t.muted, (139, 148, 158)) },
-            border: if is_light { Color::Rgb(56, 62, 71) } else { rgb(&t.border, (56, 62, 71)) },
             accent: if is_light { Color::Rgb(96, 165, 250) } else { rgb(&t.accent, (96, 165, 250)) },
             green: Color::Rgb(45, 212, 191),
             yellow: Color::Rgb(250, 204, 21),
@@ -1775,42 +1786,62 @@ impl App {
         self.last_cols = area.width;
         self.hits = Hitboxes::default();
 
+        // Fill root canvas background cleanly
+        f.render_widget(
+            Block::default().style(Style::default().bg(self.theme.canvas_bg)),
+            area,
+        );
+
         let chunks = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // sleek top bar
+                Constraint::Length(1), // breathing gap
                 Constraint::Min(6),    // main body
-                Constraint::Length(3), // rounded command box
+                Constraint::Length(1), // breathing gap
+                Constraint::Length(3), // borderless filled command rectangle
                 Constraint::Length(1), // muted hint + toast
             ])
             .split(area);
 
         self.draw_header(f, chunks[0]);
 
+        let body_area = Rect {
+            x: chunks[2].x + 1,
+            y: chunks[2].y,
+            width: chunks[2].width.saturating_sub(2),
+            height: chunks[2].height,
+        };
         if self.help_open {
-            self.draw_help(f, chunks[1]);
+            self.draw_help(f, body_area);
         } else {
             match self.mode.clone() {
-                Mode::Home => self.draw_home(f, chunks[1]),
-                Mode::Workspace if self.runs.is_empty() => self.draw_home(f, chunks[1]),
-                Mode::Workspace => self.draw_workspace(f, chunks[1]),
-                Mode::Fullscreen(idx) => self.draw_fullscreen(f, chunks[1], idx),
-                Mode::Diff { scroll } => self.draw_diff(f, chunks[1], scroll),
-                Mode::Info { title, lines } => self.draw_info(f, chunks[1], &title, &lines),
+                Mode::Home => self.draw_home(f, body_area),
+                Mode::Workspace if self.runs.is_empty() => self.draw_home(f, body_area),
+                Mode::Workspace => self.draw_workspace(f, body_area),
+                Mode::Fullscreen(idx) => self.draw_fullscreen(f, body_area, idx),
+                Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
+                Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
             }
         }
 
-        self.draw_input_bar(f, chunks[2]);
-        self.draw_footer(f, chunks[3]);
+        let input_area = Rect {
+            x: chunks[4].x + 1,
+            y: chunks[4].y,
+            width: chunks[4].width.saturating_sub(2),
+            height: chunks[4].height,
+        };
+        self.draw_input_bar(f, input_area);
+        self.draw_footer(f, chunks[5]);
 
         if self.cmd_mode {
             let sugs = self.current_suggestions();
             if !sugs.is_empty() {
-                let pop_h = (sugs.len() as u16 + 2).min(chunks[1].height.max(3));
-                let pop_w = chunks[2].width.min(64);
+                let pop_h = (sugs.len() as u16 + 2).min(chunks[2].height.max(3));
+                let pop_w = input_area.width.min(64);
                 let pop_rect = Rect {
-                    x: chunks[2].x,
-                    y: chunks[2].y.saturating_sub(pop_h),
+                    x: input_area.x,
+                    y: input_area.y.saturating_sub(pop_h + 1),
                     width: pop_w,
                     height: pop_h,
                 };
@@ -1836,9 +1867,9 @@ impl App {
                     .collect();
                 let list = List::new(items).block(
                     Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(self.theme.border)),
+                        .borders(Borders::NONE)
+                        .padding(Padding::new(2, 2, 1, 1))
+                        .style(Style::default().bg(self.theme.surface_focus_bg)),
                 );
                 f.render_widget(list, pop_rect);
             }
@@ -1901,8 +1932,6 @@ impl App {
             .map(|(i, row)| {
                 let st = if i < 3 {
                     Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
-                } else if i == 3 {
-                    Style::default().fg(self.theme.border)
                 } else {
                     Style::default().fg(self.theme.muted)
                 };
@@ -1914,15 +1943,15 @@ impl App {
         let hint_idx = if rec_box_h > 0 {
             let box_w = area.width.min(58);
             let box_x = area.x + area.width.saturating_sub(box_w) / 2;
-            let box_rect = Rect { x: box_x, y: vchunks[2].y, width: box_w, height: rec_box_h };
+            let box_rect = Rect { x: box_x, y: vchunks[2].y, width: box_w, height: rec_box_h + 1 };
             let block = Block::default()
                 .title(Span::styled(
-                    " Recent Projects (↑↓ Enter/→ or Click) ",
+                    "  Recent Projects  ",
                     Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
                 ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(self.theme.accent));
+                .borders(Borders::NONE)
+                .padding(Padding::new(2, 2, 1, 1))
+                .style(Style::default().bg(self.theme.surface_focus_bg));
             let inner = block.inner(box_rect);
             self.hits.recent_list = Some(inner);
             f.render_widget(block, box_rect);
@@ -1988,6 +2017,7 @@ impl App {
         }
         let cols = RLayout::default()
             .direction(Direction::Horizontal)
+            .spacing(1)
             .constraints([Constraint::Length(spec.sidebar_w), Constraint::Min(20)])
             .split(area);
         self.draw_sidebar(f, cols[0]);
@@ -1996,40 +2026,42 @@ impl App {
 
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar;
-        let b_color = if focused { self.theme.accent } else { self.theme.border };
+        let runs_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let t_style = if focused {
             Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(self.theme.muted)
         };
         let title = if self.focused_run.is_some() {
-            format!(" Runs ({}) [focused] ", self.runs.len())
+            format!("  Runs ({}) · focused  ", self.runs.len())
         } else {
-            format!(" Runs ({}) ", self.runs.len())
+            format!("  Runs ({})  ", self.runs.len())
         };
-        let block = Block::default()
-            .title(Span::styled(title, t_style))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(b_color));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
 
         let parts = RLayout::default()
             .direction(Direction::Vertical)
+            .spacing(1)
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(inner);
+            .split(area);
 
-        let list_h = parts[0].height as usize;
+        let runs_block = Block::default()
+            .title(Span::styled(title, t_style))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(runs_bg));
+        let runs_inner = runs_block.inner(parts[0]);
+        f.render_widget(runs_block, parts[0]);
+
+        let list_h = runs_inner.height as usize;
         let offset = if self.run_cursor >= list_h && list_h > 0 {
             self.run_cursor + 1 - list_h
         } else {
             0
         };
-        self.hits.runs_list = Some(parts[0]);
+        self.hits.runs_list = Some(runs_inner);
         self.hits.runs_offset = offset;
 
-        let name_w = parts[0].width.saturating_sub(9) as usize;
+        let name_w = runs_inner.width.saturating_sub(9) as usize;
         let items: Vec<ListItem> = self
             .runs
             .iter()
@@ -2068,12 +2100,17 @@ impl App {
                 ]))
             })
             .collect();
-        f.render_widget(List::new(items), parts[0]);
+        f.render_widget(List::new(items).style(Style::default().bg(runs_bg)), runs_inner);
 
-        let mut cfg_lines = vec![Line::from(Span::styled(
-            "─ Config & Summary ─",
-            Style::default().fg(self.theme.border),
-        ))];
+        let cfg_block = Block::default()
+            .title(Span::styled("  Config & Summary  ", Style::default().fg(self.theme.muted)))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let cfg_inner = cfg_block.inner(parts[1]);
+        f.render_widget(cfg_block, parts[1]);
+
+        let mut cfg_lines = Vec::new();
         if let Some(r) = self.runs.get(self.run_cursor) {
             cfg_lines.push(Line::from(vec![
                 Span::styled("proj ", Style::default().fg(self.theme.muted)),
@@ -2082,26 +2119,26 @@ impl App {
             let mut kv = BTreeMap::new();
             flatten_json(&r.config, "", &mut kv);
             flatten_json(&r.summary, "", &mut kv);
-            for (k, v) in kv.iter().take(parts[1].height.saturating_sub(2) as usize) {
+            for (k, v) in kv.iter().take(cfg_inner.height.saturating_sub(1) as usize) {
                 cfg_lines.push(Line::from(vec![
                     Span::styled(format!("{}: ", truncate(k, 11)), Style::default().fg(self.theme.muted)),
-                    Span::styled(truncate(v, parts[1].width.saturating_sub(14) as usize), Style::default().fg(self.theme.fg)),
+                    Span::styled(truncate(v, cfg_inner.width.saturating_sub(13) as usize), Style::default().fg(self.theme.fg)),
                 ]));
             }
         }
-        f.render_widget(Paragraph::new(cfg_lines), parts[1]);
+        f.render_widget(Paragraph::new(cfg_lines).style(Style::default().bg(self.theme.surface_bg)), cfg_inner);
     }
 
     fn draw_plot_grid(&mut self, f: &mut Frame, area: Rect, grid_cols: usize) {
         self.hits.plot_grid = Some(area);
         if self.plots.is_empty() {
             let block = Block::default()
-                .title(Span::styled(" Plots ", Style::default().fg(self.theme.muted)))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(self.theme.border));
+                .title(Span::styled("  Plots  ", Style::default().fg(self.theme.muted)))
+                .borders(Borders::NONE)
+                .padding(Padding::new(2, 2, 1, 1))
+                .style(Style::default().bg(self.theme.surface_bg));
             f.render_widget(
-                Paragraph::new(Span::styled(" Waiting for metrics...", Style::default().fg(self.theme.muted))).block(block),
+                Paragraph::new(Span::styled("Waiting for metrics...", Style::default().fg(self.theme.muted))).block(block),
                 area,
             );
             return;
@@ -2114,6 +2151,7 @@ impl App {
         let row_constraints = vec![Constraint::Ratio(1, visible_rows as u32); visible_rows];
         let row_rects = RLayout::default()
             .direction(Direction::Vertical)
+            .spacing(1)
             .constraints(row_constraints)
             .split(area);
 
@@ -2121,6 +2159,7 @@ impl App {
             let col_constraints = vec![Constraint::Ratio(1, gc as u32); gc];
             let col_rects = RLayout::default()
                 .direction(Direction::Horizontal)
+                .spacing(1)
                 .constraints(col_constraints)
                 .split(row_rects[rel_r]);
             for col in 0..gc {
@@ -2137,21 +2176,21 @@ impl App {
     fn draw_plot_card(&self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
         let series = self.collect_pane_series(pane, (area.width as usize) * 3);
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
-        let b_color = if focused { self.theme.accent } else { self.theme.border };
+        let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let t_style = if focused {
             Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(self.theme.fg)
         };
         let mut block = Block::default()
-            .title(Span::styled(format!(" {} ", pane.display_title()), t_style))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(b_color));
+            .title(Span::styled(format!("  {}  ", pane.display_title()), t_style))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(card_bg));
         if let Some(ref val) = latest {
             block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" {val} "),
+                    format!("  {val}  "),
                     Style::default().fg(if focused { self.theme.accent } else { self.theme.muted }),
                 ))
                 .right_aligned(),
@@ -2159,7 +2198,7 @@ impl App {
         }
         if series.is_empty() {
             f.render_widget(
-                Paragraph::new(Span::styled(" No points", Style::default().fg(self.theme.muted))).block(block),
+                Paragraph::new(Span::styled("No points", Style::default().fg(self.theme.muted))).block(block),
                 area,
             );
             return;
@@ -2178,6 +2217,7 @@ impl App {
             })
             .collect();
         let chart = Chart::new(datasets)
+            .style(Style::default().bg(card_bg))
             .block(block)
             .x_axis(
                 Axis::default()
@@ -2204,20 +2244,22 @@ impl App {
         };
         let parts = RLayout::default()
             .direction(Direction::Vertical)
+            .spacing(1)
             .constraints([Constraint::Min(8), Constraint::Length(1), Constraint::Length(1)])
             .split(area);
 
         let series = self.collect_pane_series(&pane, (parts[0].width as usize) * 4);
-        let title = format!(" {} ({}/{}) ", pane.display_title(), idx + 1, self.plots.len());
+        let title = format!("  {} ({}/{})  ", pane.display_title(), idx + 1, self.plots.len());
+        let bg = self.theme.surface_focus_bg;
         let block = Block::default()
             .title(Span::styled(title, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.accent));
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(bg));
 
         if series.is_empty() {
             f.render_widget(
-                Paragraph::new(Span::styled(" No finite points", Style::default().fg(self.theme.muted))).block(block),
+                Paragraph::new(Span::styled("No finite points", Style::default().fg(self.theme.muted))).block(block),
                 parts[0],
             );
         } else {
@@ -2235,6 +2277,7 @@ impl App {
                 })
                 .collect();
             let chart = Chart::new(datasets)
+                .style(Style::default().bg(bg))
                 .block(block)
                 .x_axis(
                     Axis::default()
@@ -2303,10 +2346,10 @@ impl App {
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
         let runs = self.active_runs(4);
         let block = Block::default()
-            .title(Span::styled(" Config & Metrics Diff (Esc back) ", Style::default().fg(self.theme.accent)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.border));
+            .title(Span::styled("  Config & Metrics Diff (Esc back)  ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_bg));
         if runs.len() < 2 {
             f.render_widget(Paragraph::new(" Select at least 2 runs to compare.").block(block), area);
             return;
@@ -2354,20 +2397,20 @@ impl App {
 
     fn draw_info(&self, f: &mut Frame, area: Rect, title: &str, lines: &[String]) {
         let block = Block::default()
-            .title(Span::styled(format!(" {title} (Esc back) "), Style::default().fg(self.theme.accent)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.border));
+            .title(Span::styled(format!("  {title} (Esc back)  "), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_bg));
         let text: Vec<Line> = lines.iter().map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(self.theme.fg)))).collect();
         f.render_widget(Paragraph::new(text).block(block), area);
     }
 
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let block = Block::default()
-            .title(Span::styled(" tinytrack Help (Esc to close) ", Style::default().fg(self.theme.accent)))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.accent));
+            .title(Span::styled("  tinytrack Help (Esc to close)  ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
         let mut lines = vec![
             Line::from(Span::styled("NAVIGATION & MOUSE", Style::default().fg(self.theme.muted))),
             Line::from("  ←/→/↑/↓ or hjkl   Move between Runs sidebar & Plot grid"),
@@ -2389,19 +2432,19 @@ impl App {
 
     fn draw_input_bar(&mut self, f: &mut Frame, area: Rect) {
         self.hits.input_box = Some(area);
-        let b_color = if self.cmd_mode { self.theme.accent } else { self.theme.border };
+        let bg = if self.cmd_mode { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(b_color));
+            .borders(Borders::NONE)
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(bg));
         let line = if self.cmd_mode {
             Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled("❯ ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
                 Span::styled(self.cmd_buf.clone(), Style::default().fg(self.theme.fg)),
             ])
         } else {
             Line::from(vec![
-                Span::styled(" ❯ ", Style::default().fg(self.theme.muted)),
+                Span::styled("❯ ", Style::default().fg(self.theme.muted)),
                 Span::styled("Type / for commands, click to type, or paste a path / URL...", Style::default().fg(self.theme.muted)),
             ])
         };
@@ -2589,7 +2632,9 @@ mod tests {
         assert!(!rect_contains(r, 10, 13));
 
         let tc = ThemeColors::from_theme(&get_theme("paper"), false);
-        assert_eq!(tc.fg, Color::Reset);
+        assert_eq!(tc.fg, Color::Rgb(230, 237, 243));
+        assert_ne!(tc.canvas_bg, tc.surface_bg);
+        assert_ne!(tc.surface_bg, tc.surface_focus_bg);
         assert_eq!(tc.accent, Color::Rgb(96, 165, 250));
 
         let series = vec![("exp-01".to_string(), vec![(0.0, 2.5), (50.0, 1.1), (100.0, 0.4)])];
