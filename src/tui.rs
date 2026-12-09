@@ -38,14 +38,12 @@ use std::{env, thread};
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-const HOME_EMBLEM: [&str; 7] = [
-    "⡇ ⢀⠀⠀⠀⠀⠀⠀⠀",
-    "⡇ ⠈⠢⡀⠀⠀⠀⠀⠀",
-    "⡇ ⠀⠀⠑⢄⠀⠀⠀⠀",
-    "⡇ ⠀⠀⠀⠀⠑⠤⡀⠀",
-    "⡇ ⠀⠀⠀⠀⠀⠀⠉⠒⠤",
-    "⡇ ⠀⠀⠀⠀⠀⠀⠀⠀⠀",
-    "⣇⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀",
+const BITMAP_LOGO: [&str; 5] = [
+    "  █     ▀                 █                     █   ",
+    "▀▀█▀▀  ▀█   █▀▀▀▄ █   █ ▀▀█▀▀ █▄▀▀▄  ▀▀▀▄ ▄▀▀▀▀ █ ▄▀",
+    "  █ ▄   █   █   █ █   █   █ ▄ █     ▄▀▀▀█ █     █▀▄ ",
+    "   ▀   ▀▀▀  ▀   ▀  ▀▀▀█    ▀  ▀      ▀▀▀▀  ▀▀▀▀ ▀  ▀",
+    "                   ▀▀▀                              ",
 ];
 
 const COMMANDS: &[(&str, &str)] = &[
@@ -541,7 +539,6 @@ struct ThemeColors {
     fg: Color,
     muted: Color,
     accent: Color,
-    amber: Color,
     green: Color,
     yellow: Color,
     red: Color,
@@ -571,7 +568,6 @@ impl ThemeColors {
                 fg: Color::Reset,
                 muted: Color::Reset,
                 accent: Color::Reset,
-                amber: Color::Reset,
                 green: Color::Reset,
                 yellow: Color::Reset,
                 red: Color::Reset,
@@ -646,7 +642,6 @@ impl ThemeColors {
                 rgb(&t.muted, if is_light { (100, 112, 122) } else { (118, 118, 118) })
             },
             accent: rgb(&t.accent, if is_light { (37, 99, 235) } else { (96, 165, 250) }),
-            amber: if is_light { Color::Rgb(180, 110, 18) } else { Color::Rgb(229, 165, 75) },
             green: if is_light { Color::Rgb(13, 148, 136) } else { Color::Rgb(45, 212, 191) },
             yellow: if is_light { Color::Rgb(202, 138, 4) } else { Color::Rgb(250, 204, 21) },
             red: if is_light { Color::Rgb(190, 24, 93) } else { Color::Rgb(244, 114, 182) },
@@ -850,40 +845,31 @@ struct App {
 #[derive(Clone)]
 enum HomeAction {
     OpenRecent(RecentSource),
-    OpenWorkspace,
     Prewrite(&'static str),
     OpenThemes,
-    Quit,
 }
 
 impl App {
     fn home_items(&self) -> Vec<(String, &'static str, HomeAction)> {
         let mut items = Vec::new();
-        for src in self.config.recent_sources.iter().take(3) {
+        for src in self.config.recent_sources.iter().take(4) {
             let lbl = match &src.ssh {
-                Some(s) if !s.is_empty() => format!("Resume ssh {}", truncate(s, 30)),
-                _ => format!("Resume {}", truncate(&src.dir, 34)),
+                Some(s) if !s.is_empty() => format!("ssh {}", truncate(s, 26)),
+                _ => format!("local {}", truncate(&src.dir, 26)),
             };
-            items.push((lbl, "enter", HomeAction::OpenRecent(src.clone())));
+            items.push((lbl, "reopen recent project", HomeAction::OpenRecent(src.clone())));
         }
-        if items.is_empty() && !self.runs.is_empty() {
-            items.push(("Open current workspace".into(), "enter", HomeAction::OpenWorkspace));
-        }
-        items.push(("Connect remote SSH".into(), "/ssh", HomeAction::Prewrite("/ssh ")));
-        items.push(("Convert W&B / SwanLab".into(), "/wandb", HomeAction::Prewrite("/wandb ")));
-        items.push(("Switch theme".into(), "/theme", HomeAction::OpenThemes));
-        items.push(("Quit".into(), "ctrl+q", HomeAction::Quit));
+        items.push(("/dir ./runs".into(), "open local runs folder", HomeAction::Prewrite("/dir ")));
+        items.push(("/ssh user@cluster:/path".into(), "stream remote cluster live", HomeAction::Prewrite("/ssh ")));
+        items.push(("/wandb entity/project".into(), "pull & convert W&B runs", HomeAction::Prewrite("/wandb ")));
+        items.push(("/swanlab user/project".into(), "pull & convert SwanLab runs", HomeAction::Prewrite("/swanlab ")));
+        items.push(("/theme".into(), "switch terminal theme", HomeAction::OpenThemes));
         items
     }
 
     fn run_home_action(&mut self, action: HomeAction) -> bool {
         match action {
             HomeAction::OpenRecent(src) => self.open_recent(src),
-            HomeAction::OpenWorkspace => {
-                self.explicit_home = false;
-                self.mode = Mode::Workspace;
-                self.focus = Focus::Sidebar;
-            }
             HomeAction::Prewrite(prefix) => {
                 self.cmd_mode = true;
                 self.cmd_buf = prefix.to_string();
@@ -892,7 +878,6 @@ impl App {
             HomeAction::OpenThemes => {
                 let _ = self.execute_slash("/theme");
             }
-            HomeAction::Quit => return true,
         }
         false
     }
@@ -2085,21 +2070,23 @@ impl App {
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
         let src = if snap.mode == "ssh" {
-            format!("ssh {}", truncate(&snap.ssh, 44))
+            format!("ssh: {}", truncate(&snap.ssh, 36))
         } else {
-            format!("local {}", truncate(&snap.dir, 44))
+            format!("local: {}", truncate(&snap.dir, 36))
         };
         let mut left = vec![
-            Span::styled("  ⎇ ", Style::default().fg(self.theme.muted)),
-            Span::styled(src, Style::default().fg(self.theme.muted)),
+            Span::raw(" "),
+            Span::styled("tinytrack", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
+            Span::styled(" v0.1", Style::default().fg(self.theme.muted)),
+            Span::styled(format!("   {src}"), Style::default().fg(self.theme.muted)),
         ];
         if self.encrypted {
-            left.push(Span::styled("  · encrypted", Style::default().fg(self.theme.muted)));
+            left.push(Span::styled("   XChaCha20-Poly1305", Style::default().fg(self.theme.green)));
         }
         let right = if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
             let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
-            Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.amber)))
+            Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.accent)))
         } else {
             self.ui_url.as_ref().map(|url| Span::styled(format!("{url}  "), Style::default().fg(self.theme.green)))
         };
@@ -2115,96 +2102,87 @@ impl App {
 
     fn draw_home(&mut self, f: &mut Frame, area: Rect) {
         let items = self.home_items();
-        let card_h = (items.len() as u16 + 8).min(area.height.saturating_sub(1)).max(11);
-        let card_rect = Rect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: card_h,
+        let card_h = (items.len() as u16 + 4).min(area.height.saturating_sub(9)).max(7);
+        let total_h = 5 + 1 + 1 + 1 + card_h;
+        let top_pad = area.height.saturating_sub(total_h) / 2;
+
+        let vchunks = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_pad),
+                Constraint::Length(5),      // exact 5-row bitmap tinytrack
+                Constraint::Length(1),      // gap
+                Constraint::Length(1),      // subtitle
+                Constraint::Length(1),      // gap
+                Constraint::Length(card_h), // centered Quick Start / Recent Projects card
+                Constraint::Min(0),
+            ])
+            .split(area);
+
+        let logo_lines: Vec<Line> = BITMAP_LOGO
+            .iter()
+            .map(|row| {
+                Line::from(Span::styled(
+                    *row,
+                    Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Center)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(logo_lines), vchunks[1]);
+
+        f.render_widget(
+            Paragraph::new(
+                Line::from(Span::styled(
+                    "encrypted, cluster-native experiment tracker · v0.1",
+                    Style::default().fg(self.theme.muted),
+                ))
+                .alignment(Alignment::Center),
+            ),
+            vchunks[3],
+        );
+
+        let box_w = area.width.min(62);
+        let box_x = area.x + area.width.saturating_sub(box_w) / 2;
+        let card_rect = Rect { x: box_x, y: vchunks[5].y, width: box_w, height: card_h };
+        let title = if self.config.recent_sources.is_empty() {
+            " QUICK START "
+        } else {
+            " RECENT & QUICK START "
         };
         let block = Block::default()
+            .title(Span::styled(title, Style::default().fg(self.theme.muted)))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border))
-            .padding(Padding::new(3, 3, 1, 1))
+            .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_bg));
         let inner = block.inner(card_rect);
+        self.hits.recent_list = Some(inner);
         f.render_widget(block, card_rect);
 
-        let cols = RLayout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(20), Constraint::Min(30)])
-            .split(inner);
-
-        let emblem_pad = cols[0].height.saturating_sub(HOME_EMBLEM.len() as u16) / 2;
-        let mut emblem_lines: Vec<Line> = vec![Line::default(); emblem_pad as usize];
-        for row in HOME_EMBLEM {
-            emblem_lines.push(Line::from(Span::styled(row, Style::default().fg(self.theme.muted))));
-        }
-        f.render_widget(
-            Paragraph::new(emblem_lines).style(Style::default().bg(self.theme.surface_bg)),
-            cols[0],
-        );
-
-        let rparts = RLayout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(3),
-            ])
-            .split(cols[1]);
-
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("tinytrack", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
-                Span::styled("  0.1.0", Style::default().fg(self.theme.muted)),
-            ]))
-            .style(Style::default().bg(self.theme.surface_bg)),
-            rparts[0],
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Encrypted local & SSH experiment tracker",
-                Style::default().fg(self.theme.amber).add_modifier(Modifier::BOLD),
-            )))
-            .style(Style::default().bg(self.theme.surface_bg)),
-            rparts[2],
-        );
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Stream remote GPU clusters, inspect curves, or convert W&B / SwanLab runs.",
-                Style::default().fg(self.theme.muted),
-            )))
-            .style(Style::default().bg(self.theme.surface_bg)),
-            rparts[3],
-        );
-
-        self.hits.recent_list = Some(rparts[5]);
-        let row_w = rparts[5].width as usize;
         let list_items: Vec<ListItem> = items
             .iter()
             .enumerate()
-            .map(|(i, (label, key, _))| {
+            .map(|(i, (cmd, desc, _))| {
                 let active = i == self.recent_cursor;
                 let ptr = if active { "▎ " } else { "  " };
-                let left_txt = truncate(label, row_w.saturating_sub(key.len() + 4));
-                let gap = row_w.saturating_sub(2 + left_txt.chars().count() + key.len());
+                let cmd_st = if active {
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.accent)
+                };
                 let item = ListItem::new(Line::from(vec![
-                    Span::styled(ptr, Style::default().fg(self.theme.amber)),
-                    Span::styled(left_txt, Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
-                    Span::raw(" ".repeat(gap.max(1))),
-                    Span::styled(*key, Style::default().fg(self.theme.muted)),
+                    Span::styled(ptr, Style::default().fg(self.theme.accent)),
+                    Span::styled(format!("{:<26}", truncate(cmd, 26)), cmd_st),
+                    Span::styled(*desc, Style::default().fg(self.theme.muted)),
                 ]));
                 if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
             .collect();
         f.render_widget(
             List::new(list_items).style(Style::default().bg(self.theme.surface_bg)),
-            rparts[5],
+            inner,
         );
     }
 
@@ -2771,21 +2749,18 @@ impl App {
         let line = if let Some(ref e) = snap.last_error {
             Line::from(Span::styled(format!(" {}", truncate(e, 72)), Style::default().fg(self.theme.red)))
         } else if self.mode == Mode::Home || self.runs.is_empty() {
-            Line::from(vec![
-                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
-                Span::styled("Use /dir, /ssh, /wandb, or /theme — or click any item above.", Style::default().fg(self.theme.muted)),
-            ])
+            Line::from(Span::styled(" Type a /command or press ? for help", Style::default().fg(self.theme.muted)))
         } else if let Mode::Fullscreen(idx) = self.mode {
             let name = self.plots.get(idx).map(|p| p.display_title()).unwrap_or_default();
-            Line::from(vec![
-                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("Fullscreen · {name} · click pills or press [e] EMA [x] X-axis [t] TSV [g] PNG [Esc] Back"), Style::default().fg(self.theme.muted)),
-            ])
+            Line::from(Span::styled(
+                format!(" Fullscreen · {name} · [e] EMA  [x] X-axis  [t] TSV  [g] PNG  [Esc] Back"),
+                Style::default().fg(self.theme.muted),
+            ))
         } else {
-            Line::from(vec![
-                Span::styled(" Tip: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
-                Span::styled("↑↓←→ navigate · Enter zooms plot · ← from Runs returns Home · / commands", Style::default().fg(self.theme.muted)),
-            ])
+            Line::from(Span::styled(
+                " ↑↓←→ navigate · click/scroll · Enter ⤢ · ← Home · / commands · q quit",
+                Style::default().fg(self.theme.muted),
+            ))
         };
         f.render_widget(Paragraph::new(line), area);
     }
