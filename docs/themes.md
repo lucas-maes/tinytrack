@@ -1,14 +1,21 @@
 # Themes & User Options
 
-`tinytrack` supports customizable themes across the interactive Terminal TUI and standalone SVG/PNG plot exports — no rebuild required.
+`tinytrack` ships with **22 built-in themes** inspired by Grok CLI, Claude Code, and OpenAI Codex / classic developer palettes, and supports custom JSON themes — no rebuild required.
 
-## Built-in Themes
+## Built-in Themes (22)
 
-- **`midnight`** (default) — Matte-black (`#121212`), subtle `#2f2f2f` hairlines, crisp `#f0f0f0` ink, warm amber accents, vivid editorial curve palette
-- **`paper`** — Warm paper white (`#fcfefb`), slate ink (`#3e4952`), hairline borders (`/theme paper`)
-- **`terminal`** — High-contrast monochrome dark (`#0d0f12`)
-- **`nord`** — Arctic slate blue (`#2e3440`)
-- **`gruvbox`** — Warm retro dark (`#282828`)
+- **Core & Grok CLI**: `midnight` *(default)*, `grok-night`, `grok-day`, `tokyo-night`, `rose-pine-moon`, `oscura-midnight`
+- **Claude Code**: `claude-dark`, `claude-light`, `dark-daltonized` *(Okabe-Ito CVD-safe)*, `light-daltonized` *(Okabe-Ito CVD-safe)*, `dark-ansi`, `light-ansi`
+- **Codex & Developer Classics**: `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `monokai`, `solarized-dark`, `solarized-light`, `nord`, `gruvbox`, `paper`, `terminal`
+
+## Multi-Run Palette (48 Distinct Styles)
+
+Every built-in theme defines a curated **12-color** high-distinguishability `palette`. When plotting more than 12 runs simultaneously, `tinytrack` automatically cycles across **4 line dash styles** (both in Kitty Graphics terminal plots and standalone SVG/PNG exports), giving **12 colors × 4 styles = 48 distinct run styles**:
+
+- Runs `1–12`: `━` Solid
+- Runs `13–24`: `┅` Dashed
+- Runs `25–36`: `┈` Dotted
+- Runs `37–48`: `╍` Dash-dot
 
 ## Create a Custom Theme in 10 Lines
 
@@ -34,8 +41,8 @@ Any custom theme is discovered automatically on startup (a custom file with the 
 ## Switching Themes & Persisting Options
 
 - **Terminal TUI (`tt`)**:
-  - `/theme` — list all built-in and custom themes
-  - `/theme <name>` — live-preview and switch (`Tab` / `→` accepts ghost autocomplete)
+  - `/theme` — open the scrollable live-preview Theme Picker (`↑`/`↓`/`PgUp`/`PgDn`/mouse wheel)
+  - `/theme <name>` — switch directly (`Tab` / `→` accepts ghost autocomplete)
   - `/config` — view current persisted options and custom themes path
   - `/set <key> <val>` — persist `theme`, `ema`, `sync_secs`, or `show_preempted` to `~/.config/tinytrack/config.json`
 - **CLI**: `tt theme <name>`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`

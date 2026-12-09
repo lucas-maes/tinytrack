@@ -1029,12 +1029,17 @@ pub fn render_plot_svg(
 
     // Series polylines
     let default_pal = ["#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6"];
+    let pal_len = theme.palette.len().max(1);
     for (idx, (_, pts)) in series.iter().enumerate() {
         let color = theme
             .palette
-            .get(idx % theme.palette.len().max(1))
+            .get(idx % pal_len)
             .map(String::as_str)
             .unwrap_or(default_pal[idx % default_pal.len()]);
+        let dash_attr = crate::theme::LineStyle::for_index(idx, pal_len)
+            .svg_dasharray()
+            .map(|d| format!(" stroke-dasharray=\"{d}\""))
+            .unwrap_or_default();
         let mut coords = String::new();
         for p in pts {
             if !p.value.is_finite() {
@@ -1049,7 +1054,7 @@ pub fn render_plot_svg(
         }
         if !coords.is_empty() {
             svg.push_str(&format!(
-                "  <polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"{coords}\"/>\n",
+                "  <polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash_attr} points=\"{coords}\"/>\n",
                 xml_escape(color)
             ));
         }
