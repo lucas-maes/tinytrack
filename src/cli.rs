@@ -906,6 +906,404 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// Render a standalone themed SVG line chart for one or more runs.
+pub fn render_plot_svg(
+    title: &str,
+    metric: &str,
+    series: &[(String, Vec<Point>)],
+    theme: &crate::theme::Theme,
+    ema: f64,
+) -> String {
+    let w = 840.0_f64;
+    let h = 460.0_f64;
+    let pad_l = 76.0_f64;
+    let pad_r = 28.0_f64;
+    let pad_t = 58.0_f64;
+    let pad_b = 74.0_f64;
+    let pw = w - pad_l - pad_r;
+    let ph = h - pad_t - pad_b;
+
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for (_, pts) in series {
+        for p in pts {
+            if p.value.is_finite() {
+                x_min = x_min.min(p.step as f64);
+                x_max = x_max.max(p.step as f64);
+                y_min = y_min.min(p.value);
+                y_max = y_max.max(p.value);
+            }
+        }
+    }
+    if !x_min.is_finite() || !y_min.is_finite() {
+        x_min = 0.0;
+        x_max = 1.0;
+        y_min = 0.0;
+        y_max = 1.0;
+    }
+    if (x_max - x_min).abs() < 1e-12 {
+        x_max = x_min + 1.0;
+    }
+    if (y_max - y_min).abs() < 1e-12 {
+        let pad = (y_min.abs() * 0.1).max(1.0);
+        y_min -= pad;
+        y_max += pad;
+    }
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
+    ));
+    svg.push_str(&format!(
+        "  <rect width=\"100%\" height=\"100%\" fill=\"{}\" rx=\"{}\"/>\n",
+        xml_escape(&theme.bg),
+        theme.radius_px.min(8)
+    ));
+    let heading = if title.trim().is_empty() { metric } else { title };
+    svg.push_str(&format!(
+        "  <text x=\"{pad_l}\" y=\"32\" fill=\"{}\" font-family=\"{}\" font-size=\"15\">{}</text>\n",
+        xml_escape(&theme.fg),
+        xml_escape(&theme.font),
+        xml_escape(heading)
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"32\" text-anchor=\"end\" fill=\"{}\" font-family=\"{}\" font-size=\"12\">ema={ema:.2}</text>\n",
+        w - pad_r,
+        xml_escape(&theme.muted),
+        xml_escape(&theme.plot_font)
+    ));
+
+    // Horizontal gridlines + Y-axis labels
+    for i in 0..=4 {
+        let frac = i as f64 / 4.0;
+        let y = pad_t + ph * frac;
+        let val = y_max - (y_max - y_min) * frac;
+        svg.push_str(&format!(
+            "  <line x1=\"{pad_l:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"{}\" stroke-width=\"1\"/>\n",
+            w - pad_r,
+            xml_escape(&theme.border)
+        ));
+        svg.push_str(&format!(
+            "  <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" fill=\"{}\" font-family=\"{}\" font-size=\"11\">{}</text>\n",
+            pad_l - 8.0,
+            y + 4.0,
+            xml_escape(&theme.muted),
+            xml_escape(&theme.plot_font),
+            xml_escape(&fmt_num(val))
+        ));
+    }
+
+    // X-axis labels
+    for i in 0..=4 {
+        let frac = i as f64 / 4.0;
+        let x = pad_l + pw * frac;
+        let step = (x_min + (x_max - x_min) * frac).round() as u64;
+        svg.push_str(&format!(
+            "  <text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"{}\" font-family=\"{}\" font-size=\"11\">{step}</text>\n",
+            pad_t + ph + 18.0,
+            xml_escape(&theme.muted),
+            xml_escape(&theme.plot_font)
+        ));
+    }
+
+    // Series polylines
+    let default_pal = ["#60a5fa", "#fb923c", "#2dd4bf", "#c084fc", "#facc15", "#f472b6"];
+    for (idx, (_, pts)) in series.iter().enumerate() {
+        let color = theme
+            .palette
+            .get(idx % theme.palette.len().max(1))
+            .map(String::as_str)
+            .unwrap_or(default_pal[idx % default_pal.len()]);
+        let mut coords = String::new();
+        for p in pts {
+            if !p.value.is_finite() {
+                continue;
+            }
+            let x = pad_l + ((p.step as f64 - x_min) / (x_max - x_min)) * pw;
+            let y = pad_t + ph - ((p.value - y_min) / (y_max - y_min)) * ph;
+            if !coords.is_empty() {
+                coords.push(' ');
+            }
+            coords.push_str(&format!("{x:.1},{y:.1}"));
+        }
+        if !coords.is_empty() {
+            svg.push_str(&format!(
+                "  <polyline fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"{coords}\"/>\n",
+                xml_escape(color)
+            ));
+        }
+    }
+
+    // Legend
+    let mut lx = pad_l;
+    let ly = h - 22.0;
+    for (idx, (id, pts)) in series.iter().take(6).enumerate() {
+        let color = theme
+            .palette
+            .get(idx % theme.palette.len().max(1))
+            .map(String::as_str)
+            .unwrap_or(default_pal[idx % default_pal.len()]);
+        let last = pts
+            .iter()
+            .rev()
+            .find(|p| p.value.is_finite())
+            .map(|p| fmt_num(p.value))
+            .unwrap_or_else(|| "-".into());
+        let label = format!("{id} ({last})");
+        svg.push_str(&format!(
+            "  <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"4\" fill=\"{}\"/>\n",
+            lx + 4.0,
+            ly - 4.0,
+            xml_escape(color)
+        ));
+        svg.push_str(&format!(
+            "  <text x=\"{:.1}\" y=\"{ly:.1}\" fill=\"{}\" font-family=\"{}\" font-size=\"11\">{}</text>\n",
+            lx + 13.0,
+            xml_escape(&theme.fg),
+            xml_escape(&theme.plot_font),
+            xml_escape(&label)
+        ));
+        lx += (label.len() as f64 * 6.8 + 28.0).max(96.0);
+        if lx > w - pad_r - 80.0 {
+            break;
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+fn cmd_query(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut metric: Option<String> = None;
+    let mut run_filters: Vec<String> = Vec::new();
+    let mut ema: f64 = 0.0;
+    let mut points: usize = 500;
+    let mut show_preempted = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+            }
+            "--runs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--runs requires a comma list")?;
+                run_filters = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            "--ema" => {
+                i += 1;
+                ema = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --ema")?;
+            }
+            "--points" => {
+                i += 1;
+                points = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --points")?;
+            }
+            "--show-preempted" => show_preempted = true,
+            s if !s.starts_with('-') && metric.is_none() => metric = Some(s.to_string()),
+            other => return Err(format!("unknown arg for query: {other}")),
+        }
+        i += 1;
+    }
+    let metric = metric.ok_or("usage: tinytrack query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]")?;
+    let store = load_store(&dir)?;
+    let all_runs = store.list_runs();
+    let selected: Vec<&RunInfo> = if run_filters.is_empty() {
+        all_runs
+            .iter()
+            .filter(|r| r.metrics.iter().any(|m| m == &metric))
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(run_filters.len());
+        for q in &run_filters {
+            out.push(resolve_run(&all_runs, q)?);
+        }
+        out
+    };
+    let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
+    let series_map = store.query_series(&run_dirs, &metric, points, ema, show_preempted);
+    let mut runs_json = BTreeMap::new();
+    for r in &selected {
+        let pts = series_map.get(&r.run_dir).cloned().unwrap_or_default();
+        runs_json.insert(r.id.clone(), pts);
+    }
+    let out = serde_json::json!({
+        "metric": metric,
+        "ema": ema,
+        "runs": runs_json,
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    Ok(())
+}
+
+fn cmd_export_plot(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut metric: Option<String> = None;
+    let mut out_arg: Option<String> = None;
+    let mut run_filters: Vec<String> = Vec::new();
+    let mut ema: f64 = 0.0;
+    let mut title = String::new();
+    let mut theme_name: Option<String> = None;
+    let mut show_preempted = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+            }
+            "--out" => {
+                i += 1;
+                out_arg = Some(args.get(i).ok_or("--out requires a path")?.clone());
+            }
+            "--runs" => {
+                i += 1;
+                let v = args.get(i).ok_or("--runs requires a comma list")?;
+                run_filters = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            "--ema" => {
+                i += 1;
+                ema = args.get(i).and_then(|v| v.parse().ok()).ok_or("invalid --ema")?;
+            }
+            "--title" => {
+                i += 1;
+                title = args.get(i).ok_or("--title requires a string")?.clone();
+            }
+            "--theme" => {
+                i += 1;
+                theme_name = Some(args.get(i).ok_or("--theme requires a name")?.clone());
+            }
+            "--show-preempted" => show_preempted = true,
+            s if !s.starts_with('-') && metric.is_none() => metric = Some(s.to_string()),
+            other => return Err(format!("unknown arg for export-plot: {other}")),
+        }
+        i += 1;
+    }
+
+    let metric = metric.ok_or("usage: tinytrack export-plot <metric> --out <path.svg|png> [--runs r1,r2] [--ema 0.0] [--title ...] [--theme ...]")?;
+    let out_raw = out_arg.ok_or("--out <path.svg|path.png> is required")?;
+    let out_path = expand_tilde(&out_raw);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+        }
+    }
+
+    let store = load_store(&dir)?;
+    let all_runs = store.list_runs();
+    let selected: Vec<&RunInfo> = if run_filters.is_empty() {
+        all_runs
+            .iter()
+            .filter(|r| r.metrics.iter().any(|m| m == &metric))
+            .take(6)
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(run_filters.len());
+        for q in &run_filters {
+            out.push(resolve_run(&all_runs, q)?);
+        }
+        out
+    };
+    if selected.is_empty() {
+        return Err(format!("no runs contain metric '{metric}'"));
+    }
+
+    let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
+    let series_map = store.query_series(&run_dirs, &metric, 1000, ema, show_preempted);
+    let series: Vec<(String, Vec<Point>)> = selected
+        .iter()
+        .map(|r| (r.id.clone(), series_map.get(&r.run_dir).cloned().unwrap_or_default()))
+        .collect();
+
+    let tname = theme_name.unwrap_or_else(|| crate::theme::load_config().theme);
+    let theme = crate::theme::get_theme(&tname);
+    let svg = render_plot_svg(&title, &metric, &series, &theme, ema);
+
+    let is_png = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+
+    if is_png {
+        let tmp_svg = env::temp_dir().join(format!("tinytrack-plot-{}.svg", std::process::id()));
+        fs::write(&tmp_svg, &svg).map_err(|e| format!("failed to write temp svg: {e}"))?;
+        let rsvg = std::process::Command::new("rsvg-convert")
+            .arg("-o")
+            .arg(&out_path)
+            .arg(&tmp_svg)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let converted = if rsvg {
+            true
+        } else {
+            std::process::Command::new("sips")
+                .args(["-s", "format", "png"])
+                .arg(&tmp_svg)
+                .arg("--out")
+                .arg(&out_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let _ = fs::remove_file(&tmp_svg);
+        if !converted {
+            return Err(
+                "PNG conversion requires `rsvg-convert` or macOS `sips` (or use --out <path>.svg)"
+                    .into(),
+            );
+        }
+    } else {
+        fs::write(&out_path, &svg).map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+
+    let run_ids: Vec<&str> = selected.iter().map(|r| r.id.as_str()).collect();
+    println!(
+        "{}",
+        serde_json::json!({
+            "path": out_path.display().to_string(),
+            "metric": metric,
+            "runs": run_ids,
+        })
+    );
+    Ok(())
+}
+
 fn cmd_pull(args: &[String]) -> Result<(), String> {
     let provider = args
         .first()
@@ -1032,6 +1430,8 @@ fn usage() {
            plot <metric> [--dir PATH] [--runs r1,r2] [--ema 0.0] [--width 72] [--height 18] [--show-preempted] [--watch SECS]\n\
            diff <run1> <run2> [...] [--dir PATH] [--all] [--json]\n\
            export <run> <metric> [--dir PATH] [--format tsv|jsonl] [--show-preempted]\n\
+           query <metric> [--runs r1,r2] [--ema 0.0] [--points 500] [--show-preempted] [--dir PATH]\n\
+           export-plot <metric> --out <path.svg|png> [--runs r1,r2] [--ema 0.0] [--title ...] [--theme ...]\n\
            pull|convert|import <wandb|swanlab> <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
            keygen [--out PATH] [--force]\n\
          \n\
@@ -1055,6 +1455,8 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("plot") => cmd_plot(&args[2..]),
         Some("diff") => cmd_diff(&args[2..]),
         Some("export") => cmd_export(&args[2..]),
+        Some("query") => cmd_query(&args[2..]),
+        Some("export-plot") => cmd_export_plot(&args[2..]),
         Some("pull" | "convert" | "import") => cmd_pull(&args[2..]),
         Some(other) => {
             eprintln!("error: unknown command '{other}'");
@@ -1098,5 +1500,22 @@ mod tests {
         let many: Vec<f64> = (0..100).map(|i| i as f64).collect();
         assert_eq!(sparkline(&many, 16).chars().count(), 16);
         assert_eq!(sparkline(&[], 16), "-");
+    }
+
+    #[test]
+    fn render_plot_svg_valid() {
+        let theme = crate::theme::get_theme("midnight");
+        let series = vec![(
+            "run-a".to_string(),
+            vec![
+                Point { step: 0, wall_ms: 1000, value: 2.0 },
+                Point { step: 10, wall_ms: 2000, value: 1.0 },
+            ],
+        )];
+        let svg = render_plot_svg("Loss <A&B>", "train/loss", &series, &theme, 0.5);
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("Loss &lt;A&amp;B&gt;"));
+        assert!(svg.contains("<polyline "));
+        assert!(svg.contains("run-a"));
     }
 }

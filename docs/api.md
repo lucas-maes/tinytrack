@@ -31,6 +31,25 @@ with tinytrack.init(
 - `run.flush()` — Flushes buffered records to disk.
 - `run.finish(state: str = "finished")` — Flushes and writes a `Lifecycle` record (`"finished"`, `"preempted"`, `"crashed"`). Automatically invoked on context exit and `atexit`.
 
+### Python Read / Query API (Agent & Script Friendly)
+
+```python
+import tinytrack
+
+store = tinytrack.open("./runs")  # Optional key_file=...; falls back to TINYTRACK_KEY_FILE / TINYTRACK_KEY
+store.refresh()
+
+runs = store.runs()                                    # list[dict] of run metadata, config, summary, metrics
+series = store.series("train/loss", ema=0.6)           # dict[run_dir, list[{step, wall_ms, value}]]
+store.export_tsv("train/loss", "out.tsv", ema=0.6)     # write tab-separated values directly to disk
+```
+
+- `tinytrack.open(dir=None, key_file=None) -> Store` — Opens a local (plaintext or encrypted) runs directory.
+- `store.refresh()` — Incrementally tails new records from disk.
+- `store.runs() -> list[dict]` — Returns all discovered runs (`run_dir`, `project`, `id`, `config`, `tags`, `summary`, `metrics`, `status`, `attempts`, `updated_ms`).
+- `store.series(metric, runs=None, ema=0.0, max_points=1000, show_preempted=False) -> dict` — Returns stitched, downsampled (LTTB), and optionally EMA-smoothed series per run.
+- `store.export_tsv(metric, path, runs=None, ema=0.0)` — Exports stitched series as TSV (`run\tstep\twall_ms\tvalue`).
+
 ## Environment Variables
 
 | Variable | Description |
@@ -67,6 +86,8 @@ CLI flags:
 - `GET /` — Serves the embedded `ui/index.html`.
 - `GET /api/runs` — Returns all discovered runs (`run_dir`, `project`, `id`, `config`, `tags`, `summary`, `metrics`, `status`, `attempts`, `updated_ms`).
 - `GET /api/series?runs=dir1,dir2&metric=train/loss&points=1000&ema=0.0&show_preempted=0` — Returns downsampled (LTTB) and optionally EMA-smoothed `{step, wall_ms, value}` arrays per run.
+- `GET /api/export?runs=dir1,dir2&metric=train/loss&format=tsv|jsonl|svg&ema=0.0&title=...&show_preempted=0` — Exports stitched data or a rendered standalone SVG plot (`text/tab-separated-values`, `application/x-ndjson`, or `image/svg+xml`).
 - `GET /api/media/<run_dir>/<filename>` — Decrypts and streams a media blob.
+- `GET /api/themes` / `POST /api/theme` — Lists built-in & custom themes or switches/persists the active theme (`{ "name": "midnight" }`).
 - `GET /api/source` — Returns the active data source and SSH sync status (`mode`, `ssh`, `dir`, `cache_dir`, `sync_secs`, `syncing`, `last_sync_ms`, `last_error`).
 - `POST /api/source` — Live-switches the viewer's data source from the browser UI. Accepts JSON `{ "ssh": "", "dir": "/path/to/runs", "sync_secs": 3 }` (empty `ssh` switches to local mode; non-empty `ssh` starts background rsync) and returns the updated source object.

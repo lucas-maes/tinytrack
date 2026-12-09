@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import builtins
 import json
 import os
 import secrets
@@ -17,7 +18,7 @@ except ImportError as _err:
         "`pip install .` or `maturin develop --release`"
     ) from _err
 
-__all__ = ["Run", "TinyTrackCallback", "VerlLogger", "init"]
+__all__ = ["Run", "Store", "TinyTrackCallback", "VerlLogger", "init", "open"]
 
 _ACTIVE_RUNS: set["Run"] = set()
 
@@ -236,6 +237,81 @@ def init(
         local_rank=local_rank,
         world_size=world_size,
     )
+
+
+class Store:
+    """Read/query handle over a tinytrack runs directory (encrypted or plaintext)."""
+
+    def __init__(self, native_store: Any, dir: str) -> None:
+        self._store = native_store
+        self.dir = dir
+
+    def refresh(self) -> None:
+        self._store.refresh()
+
+    def runs(self) -> list[dict[str, Any]]:
+        return json.loads(self._store.list_runs_json())
+
+    def series(
+        self,
+        metric: str,
+        runs: Optional[Sequence[str]] = None,
+        ema: float = 0.0,
+        max_points: int = 1000,
+        show_preempted: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        all_runs = self.runs()
+        if runs is None:
+            run_dirs = [r["run_dir"] for r in all_runs if metric in r.get("metrics", ())]
+        else:
+            by_id = {r["id"]: r["run_dir"] for r in all_runs}
+            run_dirs = [by_id.get(q, q) for q in runs]
+        raw = self._store.query_series_json(
+            run_dirs,
+            str(metric),
+            int(max_points),
+            float(ema),
+            bool(show_preempted),
+        )
+        return json.loads(raw)
+
+    def export_tsv(
+        self,
+        metric: str,
+        path: str,
+        runs: Optional[Sequence[str]] = None,
+        ema: float = 0.0,
+        show_preempted: bool = False,
+    ) -> str:
+        data = self.series(
+            metric,
+            runs=runs,
+            ema=ema,
+            max_points=0,
+            show_preempted=show_preempted,
+        )
+        out_path = os.path.expanduser(str(path))
+        parent = os.path.dirname(out_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with builtins.open(out_path, "w", encoding="utf-8") as f:
+            f.write("run\tstep\twall_ms\tvalue\n")
+            for run_dir, pts in data.items():
+                for p in pts:
+                    f.write(f"{run_dir}\t{p['step']}\t{p['wall_ms']}\t{p['value']}\n")
+        return out_path
+
+
+def open(dir: Optional[str] = None, key_file: Optional[str] = None) -> Store:
+    """Open a tinytrack runs directory for programmatic reading, querying, and exporting."""
+    from tinytrack._native import PyStore
+
+    root_dir = str(dir or os.environ.get("TINYTRACK_DIR") or "./runs")
+    native = PyStore.open(
+        root_dir=root_dir,
+        key_file=str(key_file) if key_file is not None else None,
+    )
+    return Store(native, dir=root_dir)
 
 
 def __getattr__(name: str) -> Any:

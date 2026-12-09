@@ -65,7 +65,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/dir", "Switch local dir: /dir <path>"),
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
     ("/swanlab", "Pull SwanLab runs: /swanlab <spec|url>"),
-    ("/export", "Export: /export <tsv|svg|png> or <run> <metric> [fmt]"),
+    ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/ui", "Start web UI: /ui [port]"),
     ("/refresh", "Refresh runs / SSH sync now"),
     ("/help", "Toggle keybindings & command help"),
@@ -204,7 +204,7 @@ impl XAxis {
     fn label(&self) -> &str {
         match self {
             XAxis::Step => "step",
-            XAxis::Time => "time (s)",
+            XAxis::Time => "rel_time (s)",
             XAxis::Metric(m) => m.as_str(),
         }
     }
@@ -212,10 +212,75 @@ impl XAxis {
     fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "step" | "steps" => XAxis::Step,
-            "time" | "sec" | "secs" | "wall" => XAxis::Time,
+            "time" | "rel_time" | "sec" | "secs" | "wall" => XAxis::Time,
             _ => XAxis::Metric(s.trim().to_string()),
         }
     }
+}
+
+pub(crate) fn fmt_tick(v: f64) -> String {
+    if !v.is_finite() {
+        return "-".into();
+    }
+    let a = v.abs();
+    if a < 1e-12 {
+        return "0".into();
+    }
+    let trim_dot_zero = |s: String| -> String {
+        if let Some((int_p, frac_p)) = s.split_once('.') {
+            let trimmed = frac_p.trim_end_matches('0');
+            if trimmed.is_empty() { int_p.to_string() } else { format!("{int_p}.{trimmed}") }
+        } else {
+            s
+        }
+    };
+    if a >= 1_000_000_000.0 {
+        return format!("{}B", trim_dot_zero(format!("{:.1}", v / 1_000_000_000.0)));
+    }
+    if a >= 1_000_000.0 {
+        return format!("{}M", trim_dot_zero(format!("{:.1}", v / 1_000_000.0)));
+    }
+    if a >= 1_000.0 {
+        return format!("{}k", trim_dot_zero(format!("{:.1}", v / 1_000.0)));
+    }
+    if a < 1e-3 {
+        return format!("{v:.1e}");
+    }
+    if (v - v.round()).abs() < 1e-9 {
+        return format!("{}", v.round() as i64);
+    }
+    if a >= 10.0 {
+        trim_dot_zero(format!("{v:.2}"))
+    } else if a >= 1.0 {
+        trim_dot_zero(format!("{v:.3}"))
+    } else {
+        trim_dot_zero(format!("{v:.4}"))
+    }
+}
+
+pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub(crate) fn resolve_export_path(custom: Option<&str>, default_stem: &str, ext: &str) -> PathBuf {
+    if let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = expand_tilde_path(raw);
+        if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) || p.is_dir() {
+            return p.join(format!("{default_stem}.{ext}"));
+        }
+        return p;
+    }
+    PathBuf::from(format!("./{default_stem}.{ext}"))
 }
 
 #[derive(Debug, Clone)]
@@ -257,7 +322,7 @@ pub(crate) enum SlashCmd {
     Dir(String),
     Wandb(String),
     Swanlab(String),
-    ExportPlot(String),
+    ExportPlot { fmt: String, path: Option<String> },
     ExportRun { run: String, metric: String, fmt: String },
     Ui(u16),
     Refresh,
@@ -345,11 +410,16 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             if rest.is_empty() { Err("usage: /swanlab <entity/project[/run] | url>".into()) } else { Ok(SlashCmd::Swanlab(rest.into())) }
         }
         "export" => {
+            let mut it = rest.splitn(2, char::is_whitespace);
+            let first = it.next().unwrap_or("").trim();
+            let tail = it.next().unwrap_or("").trim();
+            let first_lc = first.to_ascii_lowercase();
+            if matches!(first_lc.as_str(), "tsv" | "svg" | "png" | "jsonl") {
+                let path = if tail.is_empty() { None } else { Some(tail.to_string()) };
+                return Ok(SlashCmd::ExportPlot { fmt: first_lc, path });
+            }
             let args: Vec<&str> = rest.split_whitespace().collect();
             match args.as_slice() {
-                [fmt] if matches!(fmt.to_ascii_lowercase().as_str(), "tsv" | "svg" | "png") => {
-                    Ok(SlashCmd::ExportPlot(fmt.to_ascii_lowercase()))
-                }
                 [run, metric] => Ok(SlashCmd::ExportRun {
                     run: (*run).into(),
                     metric: (*metric).into(),
@@ -362,7 +432,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
                     }
                     Ok(SlashCmd::ExportRun { run: (*run).into(), metric: (*metric).into(), fmt: f })
                 }
-                _ => Err("usage: /export <tsv|svg|png> or /export <run> <metric> [tsv|jsonl]".into()),
+                _ => Err("usage: /export <tsv|png|svg|jsonl> [path] or /export <run> <metric> [tsv|jsonl]".into()),
             }
         }
         "ui" => {
@@ -504,34 +574,58 @@ pub(crate) fn autocomplete(
                 Vec::new()
             }
         }
+        "/ema" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            [("0.0", "raw (no smoothing)"), ("0.3", "light smoothing"), ("0.6", "medium smoothing"), ("0.85", "heavy smoothing")]
+                .iter()
+                .filter(|(v, _)| v.starts_with(&p))
+                .map(|(v, d)| Suggestion { text: format!("/ema {v}"), desc: (*d).into() })
+                .collect()
+        }
         "/export" => {
             let arg_idx = if trailing_space { tokens.len() } else { tokens.len().saturating_sub(1) };
             match arg_idx {
                 1 => {
                     let p = cur_arg(1).to_ascii_lowercase();
-                    let mut out: Vec<Suggestion> = ["tsv", "svg", "png"]
+                    let mut out: Vec<Suggestion> = ["tsv", "png", "svg", "jsonl"]
                         .iter()
                         .filter(|f| f.starts_with(&p))
-                        .map(|f| Suggestion { text: format!("/export {f}"), desc: "focused plot".into() })
+                        .map(|f| Suggestion { text: format!("/export {f}"), desc: "focused plot [path]".into() })
                         .collect();
-                    for r in runs.iter().filter(|r| r.to_ascii_lowercase().contains(&p)).take(3) {
+                    for r in runs.iter().filter(|r| r.to_ascii_lowercase().contains(&p)).take(2) {
                         out.push(Suggestion { text: format!("/export {r} "), desc: "run".into() });
                     }
                     out.truncate(6);
                     out
                 }
                 2 => {
-                    let run = tokens.get(1).copied().unwrap_or("");
-                    let p = cur_arg(2).to_ascii_lowercase();
-                    metrics
-                        .iter()
-                        .filter(|m| m.to_ascii_lowercase().contains(&p))
-                        .take(6)
-                        .map(|m| Suggestion { text: format!("/export {run} {m}"), desc: "metric".into() })
-                        .collect()
+                    let first = tokens.get(1).copied().unwrap_or("");
+                    let first_lc = first.to_ascii_lowercase();
+                    if matches!(first_lc.as_str(), "tsv" | "png" | "svg" | "jsonl") {
+                        let p = cur_arg(2);
+                        if p.is_empty() {
+                            vec![
+                                Suggestion { text: format!("/export {first_lc} ./exports/plot.{first_lc}"), desc: "custom path".into() },
+                                Suggestion { text: format!("/export {first_lc} ~/Desktop/plot.{first_lc}"), desc: "Desktop path".into() },
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        let p = cur_arg(2).to_ascii_lowercase();
+                        metrics
+                            .iter()
+                            .filter(|m| m.to_ascii_lowercase().contains(&p))
+                            .take(6)
+                            .map(|m| Suggestion { text: format!("/export {first} {m}"), desc: "metric".into() })
+                            .collect()
+                    }
                 }
                 3 => {
                     let (run, metric) = (tokens.get(1).copied().unwrap_or(""), tokens.get(2).copied().unwrap_or(""));
+                    if matches!(run.to_ascii_lowercase().as_str(), "tsv" | "png" | "svg" | "jsonl") {
+                        return Vec::new();
+                    }
                     let p = cur_arg(3).to_ascii_lowercase();
                     ["tsv", "jsonl"]
                         .iter()
@@ -1445,7 +1539,7 @@ impl App {
         out
     }
 
-    fn export_focused_plot(&mut self, fmt: &str) {
+    fn export_focused_plot(&mut self, fmt: &str, custom_path: Option<&str>) {
         let Some(pane) = self.plots.get(self.plot_idx).cloned() else {
             self.set_toast("No plot pane focused", true);
             return;
@@ -1456,11 +1550,17 @@ impl App {
             return;
         }
         let base = sanitize_filename(&pane.display_title());
+        let out_path = resolve_export_path(custom_path, &base, fmt);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = fs::create_dir_all(parent) {
+                self.set_toast(format!("export failed: {e}"), true);
+                return;
+            }
+        }
         match fmt {
             "tsv" => {
-                let path = format!("./{base}.tsv");
                 let res = (|| -> io::Result<()> {
-                    let mut f = File::create(&path)?;
+                    let mut f = File::create(&out_path)?;
                     writeln!(f, "run\t{}\t{}", pane.x_axis.label(), pane.y_metric)?;
                     for (run_id, pts) in &series {
                         for (x, y) in pts { writeln!(f, "{run_id}\t{x}\t{y}")?; }
@@ -1468,35 +1568,68 @@ impl App {
                     Ok(())
                 })();
                 match res {
-                    Ok(()) => self.set_toast(format!("✓ Saved {path}"), false),
+                    Ok(()) => self.set_toast(format!("✓ Saved {}", out_path.display()), false),
+                    Err(e) => self.set_toast(format!("export failed: {e}"), true),
+                }
+            }
+            "jsonl" => {
+                let res = (|| -> io::Result<()> {
+                    let mut f = File::create(&out_path)?;
+                    let x_lbl = pane.x_axis.label();
+                    for (run_id, pts) in &series {
+                        for (x, y) in pts {
+                            let row = serde_json::json!({
+                                "run": run_id,
+                                "x_axis": x_lbl,
+                                "y_metric": pane.y_metric,
+                                "x": x,
+                                "y": y,
+                            });
+                            writeln!(f, "{row}")?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => self.set_toast(format!("✓ Saved {}", out_path.display()), false),
                     Err(e) => self.set_toast(format!("export failed: {e}"), true),
                 }
             }
             "svg" | "png" => {
-                let svg_path = format!("./{base}.svg");
+                let svg_path = if fmt == "svg" {
+                    out_path.clone()
+                } else {
+                    out_path.with_extension("svg")
+                };
                 let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), &series, &self.raw_theme);
                 if let Err(e) = fs::write(&svg_path, &svg) {
                     self.set_toast(format!("export failed: {e}"), true);
                     return;
                 }
                 if fmt == "svg" {
-                    self.set_toast(format!("✓ Saved {svg_path}"), false);
+                    self.set_toast(format!("✓ Saved {}", svg_path.display()), false);
                     return;
                 }
-                let png_path = format!("./{base}.png");
                 let ok = Command::new("rsvg-convert")
-                    .args(["-o", &png_path, &svg_path])
+                    .arg("-o")
+                    .arg(&out_path)
+                    .arg(&svg_path)
                     .stdout(Stdio::null()).stderr(Stdio::null())
                     .status().map(|s| s.success()).unwrap_or(false)
                     || Command::new("sips")
-                        .args(["-s", "format", "png", &svg_path, "--out", &png_path])
+                        .args(["-s", "format", "png"])
+                        .arg(&svg_path)
+                        .arg("--out")
+                        .arg(&out_path)
                         .stdout(Stdio::null()).stderr(Stdio::null())
                         .status().map(|s| s.success()).unwrap_or(false);
-                if ok && Path::new(&png_path).metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    let _ = fs::remove_file(&svg_path);
-                    self.set_toast(format!("✓ Saved {png_path}"), false);
+                if ok && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    if svg_path != out_path {
+                        let _ = fs::remove_file(&svg_path);
+                    }
+                    self.set_toast(format!("✓ Saved {}", out_path.display()), false);
                 } else {
-                    self.set_toast(format!("✓ Saved {svg_path}"), false);
+                    self.set_toast(format!("✓ Saved {} (SVG fallback)", svg_path.display()), false);
                 }
             }
             _ => self.set_toast(format!("unknown export format '{fmt}'"), true),
@@ -1591,8 +1724,8 @@ impl App {
             ActionBtn::XAxis => self.cycle_xaxis(),
             ActionBtn::YAxis => self.cycle_yaxis(),
             ActionBtn::Rename => { self.cmd_mode = true; self.cmd_buf = "/rename ".into(); self.ac_idx = 0; }
-            ActionBtn::Tsv => self.export_focused_plot("tsv"),
-            ActionBtn::PngSvg => self.export_focused_plot("png"),
+            ActionBtn::Tsv => self.export_focused_plot("tsv", None),
+            ActionBtn::PngSvg => self.export_focused_plot("png", None),
             ActionBtn::Back => self.mode = Mode::Workspace,
         }
     }
@@ -1774,7 +1907,7 @@ impl App {
             }
             Ok(SlashCmd::Wandb(spec)) => self.start_pull("wandb", spec),
             Ok(SlashCmd::Swanlab(spec)) => self.start_pull("swanlab", spec),
-            Ok(SlashCmd::ExportPlot(fmt)) => self.export_focused_plot(&fmt),
+            Ok(SlashCmd::ExportPlot { fmt, path }) => self.export_focused_plot(&fmt, path.as_deref()),
             Ok(SlashCmd::ExportRun { run, metric, fmt }) => match resolve_run(&self.runs, &run) {
                 Ok(r) => {
                     let pts: Vec<Point> = self
@@ -2154,8 +2287,8 @@ impl App {
                     KeyCode::Char('x') => self.cycle_xaxis(),
                     KeyCode::Char('y') => self.cycle_yaxis(),
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
-                    KeyCode::Char('t') => self.export_focused_plot("tsv"),
-                    KeyCode::Char('g') => self.export_focused_plot("png"),
+                    KeyCode::Char('t') => self.export_focused_plot("tsv", None),
+                    KeyCode::Char('g') => self.export_focused_plot("png", None),
                     KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
                     _ => {}
                 },
@@ -2178,8 +2311,8 @@ impl App {
                     KeyCode::Char('x') => self.cycle_xaxis(),
                     KeyCode::Char('y') => self.cycle_yaxis(),
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
-                    KeyCode::Char('t') => self.export_focused_plot("tsv"),
-                    KeyCode::Char('g') => self.export_focused_plot("png"),
+                    KeyCode::Char('t') => self.export_focused_plot("tsv", None),
+                    KeyCode::Char('g') => self.export_focused_plot("png", None),
                     KeyCode::Char('p') => self.show_preempted = !self.show_preempted,
                     _ => {}
                 }
@@ -2702,7 +2835,7 @@ impl App {
         if self.use_kitty() {
             let inner = block.inner(area);
             f.render_widget(block, area);
-            self.draw_kitty_axes_and_record(f, inner, series, bounds, 8, false, card_bg, card_rgb);
+            self.draw_kitty_axes_and_record(f, inner, series, bounds, 9, false, None, card_bg, card_rgb);
             return;
         }
         let marker = self.render_mode.chart_marker();
@@ -2718,6 +2851,7 @@ impl App {
                     .data(pts)
             })
             .collect();
+        let tick_st = Style::default().fg(self.theme.fg);
         let chart = Chart::new(datasets)
             .style(Style::default().bg(card_bg))
             .block(block)
@@ -2725,21 +2859,25 @@ impl App {
                 Axis::default()
                     .style(Style::default().fg(self.theme.muted))
                     .bounds([x_min, x_max])
-                    .labels(vec![Span::raw(fmt_num(x_min)), Span::raw(fmt_num(x_max))]),
+                    .labels(vec![
+                        Span::styled(fmt_tick(x_min), tick_st),
+                        Span::styled(fmt_tick(x_max), tick_st),
+                    ]),
             )
             .y_axis(
                 Axis::default()
                     .style(Style::default().fg(self.theme.muted))
                     .bounds([y_min, y_max])
                     .labels(vec![
-                        Span::raw(fmt_num(y_min)),
-                        Span::raw(fmt_num((y_min + y_max) * 0.5)),
-                        Span::raw(fmt_num(y_max)),
+                        Span::styled(fmt_tick(y_min), tick_st),
+                        Span::styled(fmt_tick((y_min + y_max) * 0.5), tick_st),
+                        Span::styled(fmt_tick(y_max), tick_st),
                     ]),
             );
         f.render_widget(chart, area);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_kitty_axes_and_record(
         &mut self,
         f: &mut Frame,
@@ -2748,16 +2886,25 @@ impl App {
         bounds: (f64, f64, f64, f64),
         y_col_w: u16,
         show_mid_x: bool,
+        x_axis_label: Option<&str>,
         card_bg: Color,
         bg_rgb: (u8, u8, u8),
     ) {
-        if inner.width <= y_col_w + 6 || inner.height < 4 {
+        let min_h = if x_axis_label.is_some() { 5 } else { 4 };
+        if inner.width <= y_col_w + 6 || inner.height < min_h {
             return;
         }
-        let vparts = RLayout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(1)])
-            .split(inner);
+        let vparts = if x_axis_label.is_some() {
+            RLayout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1), Constraint::Length(1)])
+                .split(inner)
+        } else {
+            RLayout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .split(inner)
+        };
         let top = RLayout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(y_col_w), Constraint::Min(6)])
@@ -2768,22 +2915,24 @@ impl App {
             .split(vparts[1]);
 
         let (x_min, x_max, y_min, y_max) = bounds;
+        let tick_st = Style::default().fg(self.theme.fg);
         let h = top[0].height as usize;
         let mid_r = h / 2;
+        let lbl_w = y_col_w.saturating_sub(1) as usize;
         let mut y_lines = Vec::with_capacity(h);
         for r in 0..h {
             let lbl = if r == 0 {
-                fmt_num(y_max)
+                fmt_tick(y_max)
             } else if r + 1 == h {
-                fmt_num(y_min)
+                fmt_tick(y_min)
             } else if r == mid_r && h >= 5 {
-                fmt_num((y_min + y_max) * 0.5)
+                fmt_tick((y_min + y_max) * 0.5)
             } else {
                 String::new()
             };
             y_lines.push(Line::from(Span::styled(
-                format!("{lbl:>w$} ", w = (y_col_w.saturating_sub(1)) as usize),
-                Style::default().fg(self.theme.muted),
+                format!("{:>w$} ", truncate(&lbl, lbl_w), w = lbl_w),
+                tick_st,
             )));
         }
         f.render_widget(
@@ -2792,10 +2941,10 @@ impl App {
         );
 
         let xw = bot[1].width as usize;
-        let xl = fmt_num(x_min);
-        let xr = fmt_num(x_max);
+        let xl = fmt_tick(x_min);
+        let xr = fmt_tick(x_max);
         let x_text = if show_mid_x && xw >= xl.len() + xr.len() + 12 {
-            let xm = fmt_num((x_min + x_max) * 0.5);
+            let xm = fmt_tick((x_min + x_max) * 0.5);
             let rem = xw.saturating_sub(xl.len() + xm.len() + xr.len());
             let left_g = rem / 2;
             let right_g = rem - left_g;
@@ -2805,10 +2954,23 @@ impl App {
             format!("{xl}{}{xr}", " ".repeat(gap))
         };
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(x_text, Style::default().fg(self.theme.muted))))
+            Paragraph::new(Line::from(Span::styled(x_text, tick_st)))
                 .style(Style::default().bg(card_bg)),
             bot[1],
         );
+
+        if let Some(xlabel) = x_axis_label {
+            let label_row = RLayout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(y_col_w), Constraint::Min(6)])
+                .split(vparts[2]);
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(xlabel, Style::default().fg(self.theme.muted))))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(card_bg)),
+                label_row[1],
+            );
+        }
 
         self.kitty_plots.push(KittyPlot { rect: top[1], series, bounds, bg_rgb });
     }
@@ -2827,17 +2989,21 @@ impl App {
         let inner = outer.inner(area);
         f.render_widget(outer, area);
 
+        let extra_gap = u16::from(inner.height >= 15);
         let parts = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // metric stats + ema/X-axis header
-                Constraint::Min(6),    // chart
-                Constraint::Length(1), // legend
-                Constraint::Length(1), // pill action buttons
+                Constraint::Length(1),         // 0: metric stats + ema/X-axis header
+                Constraint::Length(1),         // 1: top padding before plot canvas
+                Constraint::Min(6),            // 2: chart + Y/X ticks + X-axis label
+                Constraint::Length(1),         // 3: bottom padding before legend
+                Constraint::Length(1),         // 4: legend
+                Constraint::Length(extra_gap), // 5: breathing room before action pills
+                Constraint::Length(1),         // 6: pill action buttons
             ])
             .split(inner);
 
-        let series = self.collect_pane_series(&pane, (parts[1].width as usize) * 4);
+        let series = self.collect_pane_series(&pane, (parts[2].width as usize) * 4);
         let mut header_left = vec![Span::styled(
             format!("{}  ", pane.display_title()),
             Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
@@ -2856,7 +3022,7 @@ impl App {
         );
         let hcols = RLayout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(28)])
+            .constraints([Constraint::Min(10), Constraint::Length(30)])
             .split(parts[0]);
         f.render_widget(Paragraph::new(Line::from(header_left)), hcols[0]);
         f.render_widget(Paragraph::new(Line::from(header_right)).alignment(Alignment::Right), hcols[1]);
@@ -2864,7 +3030,7 @@ impl App {
         if series.is_empty() {
             f.render_widget(
                 Paragraph::new(Span::styled("No finite points", Style::default().fg(self.theme.muted))),
-                parts[1],
+                parts[2],
             );
         } else {
             let bounds = series_bounds(&series);
@@ -2880,9 +3046,24 @@ impl App {
                 ));
             }
             if self.use_kitty() {
-                self.draw_kitty_axes_and_record(f, parts[1], series, bounds, 10, true, bg, self.theme.surface_rgb);
+                self.draw_kitty_axes_and_record(
+                    f,
+                    parts[2],
+                    series,
+                    bounds,
+                    10,
+                    true,
+                    Some(pane.x_axis.label()),
+                    bg,
+                    self.theme.surface_rgb,
+                );
             } else {
+                let chart_parts = RLayout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(5), Constraint::Length(1)])
+                    .split(parts[2]);
                 let marker = self.render_mode.chart_marker();
+                let tick_st = Style::default().fg(self.theme.fg);
                 let datasets: Vec<Dataset> = series
                     .iter()
                     .enumerate()
@@ -2902,9 +3083,9 @@ impl App {
                             .style(Style::default().fg(self.theme.muted))
                             .bounds([x_min, x_max])
                             .labels(vec![
-                                Span::raw(fmt_num(x_min)),
-                                Span::raw(fmt_num((x_min + x_max) * 0.5)),
-                                Span::raw(fmt_num(x_max)),
+                                Span::styled(fmt_tick(x_min), tick_st),
+                                Span::styled(fmt_tick((x_min + x_max) * 0.5), tick_st),
+                                Span::styled(fmt_tick(x_max), tick_st),
                             ]),
                     )
                     .y_axis(
@@ -2912,14 +3093,23 @@ impl App {
                             .style(Style::default().fg(self.theme.muted))
                             .bounds([y_min, y_max])
                             .labels(vec![
-                                Span::raw(fmt_num(y_min)),
-                                Span::raw(fmt_num((y_min + y_max) * 0.5)),
-                                Span::raw(fmt_num(y_max)),
+                                Span::styled(format!("{:>9} ", fmt_tick(y_min)), tick_st),
+                                Span::styled(format!("{:>9} ", fmt_tick((y_min + y_max) * 0.5)), tick_st),
+                                Span::styled(format!("{:>9} ", fmt_tick(y_max)), tick_st),
                             ]),
                     );
-                f.render_widget(chart, parts[1]);
+                f.render_widget(chart, chart_parts[0]);
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        pane.x_axis.label(),
+                        Style::default().fg(self.theme.muted),
+                    )))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(bg)),
+                    chart_parts[1],
+                );
             }
-            f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[2]);
+            f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[4]);
         }
 
         // Clickable pill action buttons (matches cli.gif)
@@ -2932,11 +3122,11 @@ impl App {
             (ActionBtn::PngSvg, " [g] PNG ".into(), false),
             (ActionBtn::Back, " [Esc] Back ".into(), false),
         ];
-        let mut x_cursor = parts[3].x;
+        let mut x_cursor = parts[6].x;
         let mut spans = vec![];
         for (act, lbl, active) in btns {
             let w = lbl.chars().count() as u16;
-            self.hits.buttons.push((act, Rect { x: x_cursor, y: parts[3].y, width: w, height: 1 }));
+            self.hits.buttons.push((act, Rect { x: x_cursor, y: parts[6].y, width: w, height: 1 }));
             let st = if active {
                 Style::default()
                     .fg(self.theme.accent)
@@ -2949,7 +3139,7 @@ impl App {
             spans.push(Span::raw(" "));
             x_cursor = x_cursor.saturating_add(w + 1);
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), parts[3]);
+        f.render_widget(Paragraph::new(Line::from(spans)), parts[6]);
     }
 
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
@@ -3313,8 +3503,20 @@ mod tests {
         assert_eq!(parse_slash_command("/render kitty").unwrap(), SlashCmd::Render(RenderMode::Kitty));
         assert_eq!(parse_slash_command("/render halfblock").unwrap(), SlashCmd::Render(RenderMode::HalfBlock));
         assert_eq!(parse_slash_command("/render braille").unwrap(), SlashCmd::Render(RenderMode::Braille));
-        assert_eq!(parse_slash_command("/export svg").unwrap(), SlashCmd::ExportPlot("svg".into()));
-        assert_eq!(parse_slash_command("/export png").unwrap(), SlashCmd::ExportPlot("png".into()));
+        assert_eq!(parse_slash_command("/export svg").unwrap(), SlashCmd::ExportPlot { fmt: "svg".into(), path: None });
+        assert_eq!(parse_slash_command("/export png").unwrap(), SlashCmd::ExportPlot { fmt: "png".into(), path: None });
+        assert_eq!(
+            parse_slash_command("/export png ~/Desktop/loss.png").unwrap(),
+            SlashCmd::ExportPlot { fmt: "png".into(), path: Some("~/Desktop/loss.png".into()) }
+        );
+        assert_eq!(
+            parse_slash_command("/export tsv ./exports/run1.tsv").unwrap(),
+            SlashCmd::ExportPlot { fmt: "tsv".into(), path: Some("./exports/run1.tsv".into()) }
+        );
+        assert_eq!(
+            parse_slash_command("/export jsonl").unwrap(),
+            SlashCmd::ExportPlot { fmt: "jsonl".into(), path: None }
+        );
         assert_eq!(parse_slash_command("/theme nord").unwrap(), SlashCmd::Theme(Some("nord".into())));
         assert_eq!(parse_slash_command("/config").unwrap(), SlashCmd::Config);
         assert_eq!(parse_slash_command("/set ema 0.5").unwrap(), SlashCmd::Set { key: "ema".into(), val: "0.5".into() });
@@ -3334,6 +3536,9 @@ mod tests {
         assert_eq!(autocomplete("/render h", &runs, &metrics, &themes)[0].text, "/render halfblock");
         assert_eq!(autocomplete("/theme no", &runs, &metrics, &themes)[0].text, "/theme nord");
         assert_eq!(autocomplete("/export sv", &runs, &metrics, &themes)[0].text, "/export svg");
+        assert_eq!(autocomplete("/export j", &runs, &metrics, &themes)[0].text, "/export jsonl");
+        assert!(autocomplete("/export png ", &runs, &metrics, &themes).iter().any(|s| s.text.contains("~/Desktop")));
+        assert!(autocomplete("/ema ", &runs, &metrics, &themes).iter().any(|s| s.text == "/ema 0.6"));
         assert_eq!(autocomplete("/wa", &runs, &metrics, &themes)[0].text, "/wandb");
         assert!(cmd_takes_args("/dir"));
         assert!(cmd_takes_args("/ssh"));
@@ -3444,5 +3649,26 @@ mod tests {
         assert!(seq.starts_with("\x1b_Ga=T,f=32,s=40,v=40,c=4,r=2,q=2,C=1,m=1;"));
         assert!(seq.contains("\x1b_Gm=0;"));
         assert!(seq.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn tick_formatting_and_export_path_expansion() {
+        assert_eq!(fmt_tick(0.0), "0");
+        assert_eq!(fmt_tick(10_000.0), "10k");
+        assert_eq!(fmt_tick(2_500_000.0), "2.5M");
+        assert_eq!(fmt_tick(0.42), "0.42");
+        assert_eq!(fmt_tick(0.00012), "1.2e-4");
+        assert_eq!(fmt_tick(250.0), "250");
+
+        let p = resolve_export_path(None, "train_loss", "tsv");
+        assert_eq!(p, PathBuf::from("./train_loss.tsv"));
+        let custom = resolve_export_path(Some("./exports/run1.tsv"), "train_loss", "tsv");
+        assert_eq!(custom, PathBuf::from("./exports/run1.tsv"));
+        let dir_only = resolve_export_path(Some("./exports/"), "train_loss", "png");
+        assert_eq!(dir_only, PathBuf::from("./exports/train_loss.png"));
+        if let Some(home) = env::var_os("HOME") {
+            let tilde = expand_tilde_path("~/Desktop/loss.png");
+            assert_eq!(tilde, PathBuf::from(home).join("Desktop/loss.png"));
+        }
     }
 }

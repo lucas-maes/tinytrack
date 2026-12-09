@@ -936,6 +936,110 @@ fn handle_request(req: HttpRequest, source: &Mutex<SourceManager>, dev_ui: Optio
                 Err(e) => HttpResponse::json(500, serde_json::json!({ "error": e.to_string() }).to_string()),
             }
         }
+        "/api/export" => {
+            let store_arc = Arc::clone(&source.lock().unwrap().store);
+            let mut store = store_arc.lock().unwrap();
+            let _ = store.refresh();
+            let params = query.map(parse_query).unwrap_or_default();
+            let metric = params.get("metric").map(String::as_str).unwrap_or("");
+            if metric.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    serde_json::json!({ "error": "missing metric parameter" }).to_string(),
+                );
+            }
+            let format = params.get("format").map(String::as_str).unwrap_or("tsv");
+            let ema: f64 = params
+                .get("ema")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+            let show_preempted = matches!(
+                params.get("show_preempted").map(String::as_str),
+                Some("1" | "true" | "yes")
+            );
+            let max_points: usize = params
+                .get("points")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if format == "svg" { 1000 } else { 0 });
+
+            let all_runs = store.list_runs();
+            let requested: Vec<String> = params
+                .get("runs")
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let selected: Vec<_> = if requested.is_empty() {
+                all_runs
+                    .iter()
+                    .filter(|r| r.metrics.iter().any(|m| m == metric))
+                    .collect()
+            } else {
+                all_runs
+                    .iter()
+                    .filter(|r| requested.iter().any(|q| q == &r.run_dir || q == &r.id))
+                    .collect()
+            };
+            let run_dirs: Vec<String> = selected.iter().map(|r| r.run_dir.clone()).collect();
+            let series_map = store.query_series(&run_dirs, metric, max_points, ema, show_preempted);
+
+            match format {
+                "tsv" => {
+                    let mut out = String::from("run\tstep\twall_ms\tvalue\n");
+                    for r in &selected {
+                        if let Some(pts) = series_map.get(&r.run_dir) {
+                            for p in pts {
+                                out.push_str(&format!("{}\t{}\t{}\t{}\n", r.id, p.step, p.wall_ms, p.value));
+                            }
+                        }
+                    }
+                    HttpResponse::text(200, "text/tab-separated-values; charset=utf-8", out)
+                }
+                "jsonl" => {
+                    let mut out = String::new();
+                    for r in &selected {
+                        if let Some(pts) = series_map.get(&r.run_dir) {
+                            for p in pts {
+                                out.push_str(
+                                    &serde_json::json!({
+                                        "run": r.id,
+                                        "step": p.step,
+                                        "wall_ms": p.wall_ms,
+                                        "value": p.value,
+                                    })
+                                    .to_string(),
+                                );
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    HttpResponse::text(200, "application/x-ndjson; charset=utf-8", out)
+                }
+                "svg" => {
+                    let title = params.get("title").map(String::as_str).unwrap_or("");
+                    let tname = params
+                        .get("theme")
+                        .cloned()
+                        .unwrap_or_else(|| crate::theme::load_config().theme);
+                    let theme = crate::theme::get_theme(&tname);
+                    let pairs: Vec<(String, Vec<crate::reader::Point>)> = selected
+                        .iter()
+                        .map(|r| (r.id.clone(), series_map.get(&r.run_dir).cloned().unwrap_or_default()))
+                        .collect();
+                    let svg = crate::cli::render_plot_svg(title, metric, &pairs, &theme, ema);
+                    HttpResponse::text(200, "image/svg+xml; charset=utf-8", svg)
+                }
+                other => HttpResponse::json(
+                    400,
+                    serde_json::json!({ "error": format!("unsupported format '{other}' (expected tsv, jsonl, or svg)") })
+                        .to_string(),
+                ),
+            }
+        }
         _ if path.starts_with("/api/media/") => {
             let rest = &path["/api/media/".len()..];
             let Some((raw_run, raw_rel)) = rest.split_once('/') else {

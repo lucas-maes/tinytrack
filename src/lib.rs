@@ -12,10 +12,12 @@ pub mod writer;
 mod py {
     use crate::crypto::MasterKey;
     use crate::format::LifecycleState;
+    use crate::reader::Store;
     use crate::writer::{RunWriter, WriterConfig};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     #[pyclass]
     struct PyWriter {
@@ -132,6 +134,63 @@ mod py {
         }
     }
 
+    #[pyclass]
+    struct PyStore {
+        inner: Mutex<Store>,
+    }
+
+    #[pymethods]
+    impl PyStore {
+        #[staticmethod]
+        #[pyo3(signature = (root_dir, key_file = None))]
+        fn open(
+            py: Python<'_>,
+            root_dir: String,
+            key_file: Option<String>,
+        ) -> PyResult<Self> {
+            let key = MasterKey::from_env_or_file(key_file.as_deref().map(Path::new))?;
+            let store = py.allow_threads(|| -> std::io::Result<Store> {
+                let mut s = Store::new(PathBuf::from(root_dir), key);
+                s.refresh()?;
+                Ok(s)
+            })?;
+            Ok(Self {
+                inner: Mutex::new(store),
+            })
+        }
+
+        fn refresh(&self, py: Python<'_>) -> PyResult<()> {
+            py.allow_threads(|| self.inner.lock().unwrap().refresh())?;
+            Ok(())
+        }
+
+        fn list_runs_json(&self, py: Python<'_>) -> PyResult<String> {
+            let runs = py.allow_threads(|| self.inner.lock().unwrap().list_runs());
+            serde_json::to_string(&runs)
+                .map_err(|e| PyValueError::new_err(format!("serialize runs failed: {e}")))
+        }
+
+        #[pyo3(signature = (run_dirs, metric, max_points = 1000, ema = 0.0, show_preempted = false))]
+        fn query_series_json(
+            &self,
+            py: Python<'_>,
+            run_dirs: Vec<String>,
+            metric: String,
+            max_points: usize,
+            ema: f64,
+            show_preempted: bool,
+        ) -> PyResult<String> {
+            let map = py.allow_threads(|| {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .query_series(&run_dirs, &metric, max_points, ema, show_preempted)
+            });
+            serde_json::to_string(&map)
+                .map_err(|e| PyValueError::new_err(format!("serialize series failed: {e}")))
+        }
+    }
+
     #[pyfunction]
     fn run_cli(py: Python<'_>, args: Vec<String>) -> i32 {
         py.allow_threads(|| crate::cli::main_with_args(&args))
@@ -140,6 +199,7 @@ mod py {
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<PyWriter>()?;
+        m.add_class::<PyStore>()?;
         m.add_function(wrap_pyfunction!(run_cli, m)?)?;
         Ok(())
     }
