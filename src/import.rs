@@ -342,11 +342,99 @@ fn write_imported_run(
     Ok(run_dir)
 }
 
+/// Lightweight probe checking whether a remote W&B run or project contains image/video media.
+pub fn wandb_has_media(r: &RemoteRef) -> bool {
+    let base = env::var("WANDB_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.wandb.ai".to_string());
+    let base = base.trim_end_matches('/');
+    let host = host_from_url(base);
+
+    let api_key = env::var("WANDB_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| home_dir().and_then(|h| read_netrc_key(h.join(".netrc"), host)));
+    let mut auth_lines = Vec::new();
+    if let Some(ref k) = api_key {
+        auth_lines.push(format!("user = \"api:{}\"", escape_curl_val(k)));
+    }
+
+    let (query, variables) = if let Some(ref run_name) = r.run_id {
+        (
+            "query($entity: String!, $project: String!, $run: String!) { \
+             project(name: $project, entityName: $entity) { \
+             run(name: $run) { summaryMetrics history(samples: 5) } } }",
+            serde_json::json!({ "entity": r.entity, "project": r.project, "run": run_name }),
+        )
+    } else {
+        (
+            "query($entity: String!, $project: String!) { \
+             project(name: $project, entityName: $entity) { \
+             runs(first: 10) { edges { node { summaryMetrics history(samples: 3) } } } } }",
+            serde_json::json!({ "entity": r.entity, "project": r.project }),
+        )
+    };
+
+    let req_body = serde_json::json!({ "query": query, "variables": variables }).to_string();
+    let url = format!("{base}/graphql");
+    let Ok(resp) = curl_json("POST", &url, &auth_lines, Some(&req_body)) else {
+        return false;
+    };
+
+    let mut nodes: Vec<&Value> = Vec::new();
+    if r.run_id.is_some() {
+        if let Some(n) = resp.pointer("/data/project/run").filter(|v| !v.is_null()) {
+            nodes.push(n);
+        }
+    } else if let Some(edges) = resp.pointer("/data/project/runs/edges").and_then(Value::as_array) {
+        for edge in edges {
+            if let Some(n) = edge.get("node").filter(|v| !v.is_null()) {
+                nodes.push(n);
+            }
+        }
+    }
+
+    for node in nodes {
+        let sum = parse_json_object_field(node.get("summaryMetrics"));
+        if let Value::Object(map) = sum {
+            if map.values().any(|v| !extract_wandb_media_paths(v).is_empty()) {
+                return true;
+            }
+        }
+        if let Some(rows) = node.get("history").and_then(Value::as_array) {
+            for row in rows {
+                let parsed = match row {
+                    Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                    v @ Value::Object(_) => Some(v.clone()),
+                    _ => None,
+                };
+                if let Some(Value::Object(map)) = parsed {
+                    if map.values().any(|v| !extract_wandb_media_paths(v).is_empty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Pull one or more runs from Weights & Biases into `out_dir`.
 pub fn pull_wandb(
     r: &RemoteRef,
     out_dir: &Path,
     key: Option<MasterKey>,
+) -> io::Result<Vec<String>> {
+    pull_wandb_with_opts(r, out_dir, key, true)
+}
+
+/// Pull one or more runs from Weights & Biases into `out_dir`, optionally skipping media downloads.
+pub fn pull_wandb_with_opts(
+    r: &RemoteRef,
+    out_dir: &Path,
+    key: Option<MasterKey>,
+    include_media: bool,
 ) -> io::Result<Vec<String>> {
     let base = env::var("WANDB_BASE_URL")
         .ok()
@@ -492,7 +580,7 @@ pub fn pull_wandb(
         }
 
         let mut media_items: Vec<(u64, String, String, Vec<u8>)> = Vec::new();
-        if !media_refs.is_empty() {
+        if include_media && !media_refs.is_empty() {
             if media_refs.len() > 16 {
                 let start = media_refs.len() - 16;
                 media_refs.drain(0..start);

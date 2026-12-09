@@ -4,11 +4,13 @@ use crate::cli::{
 };
 use crate::crypto::MasterKey;
 use crate::import::{
-    convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb,
-    RemoteRef,
+    convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab,
+    pull_wandb_with_opts, wandb_has_media, RemoteRef,
 };
 use crate::reader::{MediaItem, Point, RunInfo, Store};
-use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
+use crate::server::{
+    ssh_master_alive, ssh_remote_has_media, start_ssh_master_pty, SourceManager, SshPtyAuth,
+};
 use crate::theme::{
     builtin_palettes, create_theme_template, get_theme, load_all_themes, load_config,
     parse_hex_rgb, record_recent_entry, record_recent_source, resolve_palette, save_config,
@@ -96,7 +98,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Exit tinytrack"),
 ];
 
-const CONFIG_KEYS: &[&str] = &["theme", "palette", "ema", "sync_secs", "show_preempted", "vim_keys"];
+const CONFIG_KEYS: &[&str] = &["theme", "palette", "ema", "sync_secs", "show_preempted", "vim_keys", "sync_media"];
 
 const DARK_TERM_PALETTE: [(u8, u8, u8); 6] = [
     (96, 165, 250),  // #60a5fa bright cobalt
@@ -2035,6 +2037,10 @@ pub(crate) enum ActionBtn {
     MediaPlayPause,
     MediaOpen,
     MediaSave,
+    MediaPromptToggle,
+    MediaPromptSkip,
+    MediaPromptLoad,
+    MediaPromptCancel,
 }
 
 #[derive(Default, Clone)]
@@ -2102,6 +2108,7 @@ enum Mode {
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
     ErrorModal { scroll: usize },
+    MediaPrompt,
     SshAuth,
 }
 
@@ -2169,10 +2176,23 @@ impl Default for MediaState {
     }
 }
 
+#[derive(Clone)]
+enum PendingMediaSource {
+    Wandb { spec: String },
+    Ssh { spec: String, dir: String },
+}
+
+struct MediaPromptState {
+    source: PendingMediaSource,
+    never_ask: bool,
+    prev_mode: Mode,
+}
+
 struct PullResult {
     provider: &'static str,
     spec: String,
     focus_single: bool,
+    include_media: bool,
     remote_pull: Option<(RemoteRef, PathBuf)>,
     outcome: Result<Vec<String>, String>,
     runs: Option<Vec<RunInfo>>,
@@ -2224,7 +2244,12 @@ struct App {
     kitty_plots: Vec<KittyPlot>,
     kitty_media: Option<(Rect, Vec<u8>)>,
     kitty_media_thumbs: Vec<(Rect, Vec<u8>)>,
-    media_thumbs: BTreeMap<(String, String, u64), Option<Vec<u8>>>,
+    media_thumbs: BTreeMap<(String, String, u64), Vec<Vec<u8>>>,
+    media_thumb_loading: BTreeSet<(String, String, u64)>,
+    media_thumb_tx: mpsc::Sender<((String, String, u64), Vec<Vec<u8>>)>,
+    media_thumb_rx: Receiver<((String, String, u64), Vec<Vec<u8>>)>,
+    media_grid_frame: usize,
+    media_grid_last_frame: Instant,
     media: MediaState,
     cmd_mode: bool,
     cmd_buf: String,
@@ -2246,6 +2271,8 @@ struct App {
     refresh_rx: Option<Receiver<Vec<RunInfo>>>,
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
+    media_check_rx: Option<Receiver<(PendingMediaSource, bool)>>,
+    media_prompt: Option<MediaPromptState>,
     active_remote_pull: Option<ActiveRemotePull>,
     ssh_auth: Option<SshAuthModal>,
     available_update: Option<String>,
@@ -2326,6 +2353,7 @@ impl App {
         let theme = ThemeColors::from_theme_and_palette(&raw_theme, active_palette.as_deref(), no_color);
         let ema = config.ema.clamp(0.0, 0.99);
         let show_preempted = config.show_preempted;
+        let (thumb_tx, thumb_rx) = mpsc::channel();
         let mut app = Self {
             source,
             key,
@@ -2363,6 +2391,11 @@ impl App {
             kitty_media: None,
             kitty_media_thumbs: Vec::new(),
             media_thumbs: BTreeMap::new(),
+            media_thumb_loading: BTreeSet::new(),
+            media_thumb_tx: thumb_tx,
+            media_thumb_rx: thumb_rx,
+            media_grid_frame: 0,
+            media_grid_last_frame: Instant::now(),
             media: MediaState::default(),
             cmd_mode: false,
             cmd_buf: String::new(),
@@ -2384,6 +2417,8 @@ impl App {
             refresh_rx: None,
             pulling_label: None,
             pull_rx: None,
+            media_check_rx: None,
+            media_prompt: None,
             active_remote_pull: None,
             ssh_auth: None,
             available_update: None,
@@ -2476,7 +2511,13 @@ impl App {
         }
     }
 
-    fn start_remote_pull_loop(&mut self, provider: &'static str, remote: RemoteRef, out_dir: PathBuf) {
+    fn start_remote_pull_loop(
+        &mut self,
+        provider: &'static str,
+        remote: RemoteRef,
+        out_dir: PathBuf,
+        include_media: bool,
+    ) {
         self.stop_remote_pull();
         let stop = Arc::new(AtomicBool::new(false));
         let sync_secs = Arc::new(AtomicU64::new(self.source.sync_secs));
@@ -2508,7 +2549,7 @@ impl App {
                 }
                 syncing_bg.store(true, Ordering::Relaxed);
                 let res = if provider == "wandb" {
-                    pull_wandb(&remote_bg, &out_dir, key.clone())
+                    pull_wandb_with_opts(&remote_bg, &out_dir, key.clone(), include_media)
                 } else {
                     pull_swanlab(&remote_bg, &out_dir, key.clone())
                 };
@@ -2535,6 +2576,32 @@ impl App {
     }
 
     fn start_pull(&mut self, provider: &'static str, spec: String) {
+        if self.pull_rx.is_some() || self.media_check_rx.is_some() {
+            self.set_toast("A pull is already in progress", true);
+            return;
+        }
+        let expanded = expand_tilde_path(&spec);
+        if provider == "wandb" && !expanded.exists() {
+            if let Ok(remote) = parse_remote_spec(&spec) {
+                if let Some(inc) = self.config.sync_media {
+                    self.start_pull_with_media(provider, spec, inc);
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.pulling_label = Some("Checking remote media...".into());
+                self.media_check_rx = Some(rx);
+                thread::spawn(move || {
+                    let has = wandb_has_media(&remote);
+                    let _ = tx.send((PendingMediaSource::Wandb { spec }, has));
+                });
+                return;
+            }
+        }
+        let inc = self.config.sync_media.unwrap_or(true);
+        self.start_pull_with_media(provider, spec, inc);
+    }
+
+    fn start_pull_with_media(&mut self, provider: &'static str, spec: String, include_media: bool) {
         if self.pull_rx.is_some() {
             self.set_toast("A pull is already in progress", true);
             return;
@@ -2562,7 +2629,7 @@ impl App {
                         Ok(remote) => {
                             focus_single = remote.run_id.is_some();
                             let res = if provider == "wandb" {
-                                pull_wandb(&remote, &out_dir, key)
+                                pull_wandb_with_opts(&remote, &out_dir, key, include_media)
                             } else {
                                 pull_swanlab(&remote, &out_dir, key)
                             };
@@ -2579,8 +2646,43 @@ impl App {
             } else {
                 None
             };
-            let _ = tx.send(PullResult { provider, spec, focus_single, remote_pull, outcome, runs });
+            let _ = tx.send(PullResult {
+                provider,
+                spec,
+                focus_single,
+                include_media,
+                remote_pull,
+                outcome,
+                runs,
+            });
         });
+    }
+
+    fn execute_pending_media_source(&mut self, src: PendingMediaSource, include_media: bool) {
+        match src {
+            PendingMediaSource::Wandb { spec } => {
+                self.start_pull_with_media("wandb", spec, include_media);
+            }
+            PendingMediaSource::Ssh { spec, dir } => {
+                self.complete_ssh_switch(spec, dir, include_media);
+            }
+        }
+    }
+
+    fn resolve_media_prompt(&mut self, include_media: Option<bool>) {
+        let Some(prompt) = self.media_prompt.take() else {
+            return;
+        };
+        self.mode = prompt.prev_mode;
+        if let Some(inc) = include_media {
+            if prompt.never_ask {
+                self.config.sync_media = Some(inc);
+                let _ = save_config(&self.config);
+            }
+            self.execute_pending_media_source(prompt.source, inc);
+        } else {
+            self.set_toast("Cancelled", false);
+        }
     }
 
     fn record_current_source(&mut self) {
@@ -2679,7 +2781,22 @@ impl App {
             self.set_toast(format!("ssh auth failed: {e}"), true);
             return;
         }
+        if let Some(inc) = self.config.sync_media {
+            self.complete_ssh_switch(spec, dir, inc);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pulling_label = Some("Checking remote media...".into());
+        self.media_check_rx = Some(rx);
+        thread::spawn(move || {
+            let has = ssh_remote_has_media(&spec, &dir);
+            let _ = tx.send((PendingMediaSource::Ssh { spec, dir }, has));
+        });
+    }
+
+    fn complete_ssh_switch(&mut self, spec: String, dir: String, include_media: bool) {
         self.stop_remote_pull();
+        self.source.set_include_media(include_media);
         let secs = self.source.sync_secs;
         match self.source.switch(spec.clone(), dir, secs) {
             Ok(_) => {
@@ -2782,6 +2899,28 @@ impl App {
                 dirty = true;
             }
         }
+        if let Some(rx) = &self.media_check_rx {
+            if let Ok((src, has_media)) = rx.try_recv() {
+                self.media_check_rx = None;
+                self.pulling_label = None;
+                if has_media {
+                    let prev_mode = if self.mode == Mode::MediaPrompt {
+                        Mode::Home
+                    } else {
+                        self.mode.clone()
+                    };
+                    self.media_prompt = Some(MediaPromptState {
+                        source: src,
+                        never_ask: false,
+                        prev_mode,
+                    });
+                    self.mode = Mode::MediaPrompt;
+                } else {
+                    self.execute_pending_media_source(src, true);
+                }
+                dirty = true;
+            }
+        }
         if let Some(rx) = &self.pull_rx {
             if let Ok(res) = rx.try_recv() {
                 self.pull_rx = None;
@@ -2824,7 +2963,7 @@ impl App {
                         );
                         let _ = save_config(&self.config);
                         if let Some((remote, out_dir)) = res.remote_pull {
-                            self.start_remote_pull_loop(res.provider, remote, out_dir);
+                            self.start_remote_pull_loop(res.provider, remote, out_dir, res.include_media);
                             let secs = self.source.sync_secs;
                             if secs == 0 {
                                 self.set_toast(
@@ -2918,10 +3057,24 @@ impl App {
                 dirty = true;
             }
         }
+        while let Ok((key, frames)) = self.media_thumb_rx.try_recv() {
+            self.media_thumb_loading.remove(&key);
+            self.media_thumbs.insert(key, frames);
+            dirty = true;
+        }
+        if self.mode == Mode::Workspace
+            && !self.collapsed_sections.contains("media")
+            && self.media_thumbs.values().any(|f| f.len() > 1)
+            && self.media_grid_last_frame.elapsed() >= Duration::from_millis(125)
+        {
+            self.media_grid_frame = self.media_grid_frame.wrapping_add(1);
+            self.media_grid_last_frame = Instant::now();
+            dirty = true;
+        }
         if self.mode == Mode::Media
             && self.media.playing
             && !self.media.video_frames.is_empty()
-            && self.media.last_frame.elapsed() >= Duration::from_millis(125)
+            && self.media.last_frame.elapsed() >= Duration::from_millis(110)
         {
             self.media.frame_idx = (self.media.frame_idx + 1) % self.media.video_frames.len();
             self.media.last_frame = Instant::now();
@@ -2973,6 +3126,10 @@ impl App {
         }
         self.mode = Mode::Media;
         self.ensure_media_loaded();
+        if !self.media.video_frames.is_empty() {
+            self.media.playing = true;
+            self.media.last_frame = Instant::now();
+        }
     }
 
     fn run_names(&self) -> Vec<String> { self.runs.iter().map(|r| r.id.clone()).collect() }
@@ -3854,6 +4011,14 @@ impl App {
             }
             ActionBtn::MediaOpen => self.media_open_external(),
             ActionBtn::MediaSave => self.media_save_file(),
+            ActionBtn::MediaPromptToggle => {
+                if let Some(ref mut p) = self.media_prompt {
+                    p.never_ask = !p.never_ask;
+                }
+            }
+            ActionBtn::MediaPromptSkip => self.resolve_media_prompt(Some(false)),
+            ActionBtn::MediaPromptLoad => self.resolve_media_prompt(Some(true)),
+            ActionBtn::MediaPromptCancel => self.resolve_media_prompt(None),
         }
         // Record flash timestamp AFTER synchronous actions (e.g. Copy/PNG export) finish
         self.flash_btn = Some((btn, Instant::now()));
@@ -4179,6 +4344,15 @@ impl App {
                     format!("{:<18} {}s", "sync_secs", self.config.sync_secs),
                     format!("{:<18} {}", "show_preempted", self.config.show_preempted),
                     format!("{:<18} {}", "vim_keys", self.config.vim_keys),
+                    format!(
+                        "{:<18} {}",
+                        "sync_media",
+                        match self.config.sync_media {
+                            None => "ask",
+                            Some(true) => "true",
+                            Some(false) => "false",
+                        }
+                    ),
                     String::new(),
                     format!("{:<18} {}", "themes_dir", themes_dir().display()),
                 ];
@@ -4205,6 +4379,26 @@ impl App {
                         self.set_toast("✓ Saved vim_keys=false", false);
                     }
                     _ => self.set_toast("vim_keys expects true or false", true),
+                },
+                "sync_media" => match val.to_ascii_lowercase().as_str() {
+                    "ask" | "prompt" | "auto" | "reset" => {
+                        self.config.sync_media = None;
+                        let _ = save_config(&self.config);
+                        self.set_toast("✓ Saved sync_media=ask", false);
+                    }
+                    "true" | "1" | "on" | "yes" | "load" => {
+                        self.config.sync_media = Some(true);
+                        self.source.set_include_media(true);
+                        let _ = save_config(&self.config);
+                        self.set_toast("✓ Saved sync_media=true (always load)", false);
+                    }
+                    "false" | "0" | "off" | "no" | "skip" => {
+                        self.config.sync_media = Some(false);
+                        self.source.set_include_media(false);
+                        let _ = save_config(&self.config);
+                        self.set_toast("✓ Saved sync_media=false (always skip)", false);
+                    }
+                    _ => self.set_toast("sync_media expects ask, true, or false", true),
                 },
                 "ema" => match val.parse::<f64>() {
                     Ok(v) if (0.0..1.0).contains(&v) => {
@@ -5442,6 +5636,23 @@ impl App {
                 KeyCode::Char('m') => self.toggle_mouse_capture(None),
                 _ => {}
             },
+            Mode::MediaPrompt => match key.code {
+                KeyCode::Char(' ') => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        p.never_ask = !p.never_ask;
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Enter => {
+                    self.resolve_media_prompt(Some(false));
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.resolve_media_prompt(Some(true));
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.resolve_media_prompt(None);
+                }
+                _ => {}
+            },
             Mode::SshAuth => {}
         }
         false
@@ -5453,6 +5664,7 @@ impl App {
             && !matches!(
                 self.mode,
                 Mode::SshAuth
+                    | Mode::MediaPrompt
                     | Mode::ErrorModal { .. }
                     | Mode::ConfigTable { .. }
                     | Mode::RunDetail { .. }
@@ -5520,6 +5732,7 @@ impl App {
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
                 Mode::ErrorModal { scroll } => self.draw_error_modal(f, body_area, scroll),
+                Mode::MediaPrompt => self.draw_media_prompt(f, body_area),
                 Mode::SshAuth => self.draw_ssh_auth(f, body_area),
             }
         }
@@ -6435,23 +6648,114 @@ impl App {
         );
 
         let kitty_ok = !self.theme.no_color && (self.kitty_supported || self.render_mode == RenderMode::Kitty);
-        if kitty_ok && item.mime.eq_ignore_ascii_case("image/png") && parts[1].height >= 3 && parts[1].width >= 6 {
+        if kitty_ok && parts[1].height >= 3 && parts[1].width >= 6 {
             let key = (run_dir.clone(), item.rel_path.clone(), item.step);
-            let cached = if let Some(entry) = self.media_thumbs.get(&key) {
-                entry.clone()
-            } else {
+            if let Some(frames) = self.media_thumbs.get(&key) {
+                if !frames.is_empty() {
+                    let frame = &frames[self.media_grid_frame % frames.len()];
+                    self.kitty_media_thumbs.push((parts[1], frame.clone()));
+                    return;
+                }
+            } else if item.mime.eq_ignore_ascii_case("image/png") {
                 let bytes = self
                     .source
                     .store()
                     .lock()
                     .ok()
                     .and_then(|s| s.read_media(&run_dir, &item.rel_path).ok());
-                self.media_thumbs.insert(key, bytes.clone());
-                bytes
-            };
-            if let Some(png) = cached {
-                self.kitty_media_thumbs.push((parts[1], png));
-                return;
+                if let Some(png) = bytes {
+                    self.media_thumbs.insert(key, vec![png.clone()]);
+                    self.kitty_media_thumbs.push((parts[1], png));
+                    return;
+                } else {
+                    self.media_thumbs.insert(key, Vec::new());
+                }
+            } else if !self.media_thumb_loading.contains(&key) {
+                self.media_thumb_loading.insert(key.clone());
+                let store = self.source.store();
+                let tx = self.media_thumb_tx.clone();
+                let mime = item.mime.to_ascii_lowercase();
+                let rel_path = item.rel_path.clone();
+                let run_dir_bg = run_dir.clone();
+                let step_bg = item.step;
+                thread::spawn(move || {
+                    let bytes = store
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.read_media(&run_dir_bg, &rel_path).ok());
+                    let frames = match bytes {
+                        Some(raw) => {
+                            let ext = mime_to_ext(&mime);
+                            let h = stable_hash_hex(&format!("thumb:{run_dir_bg}:{rel_path}:{step_bg}"));
+                            let dir = env::temp_dir().join(format!("tt-thumb-{h}"));
+                            let _ = fs::create_dir_all(&dir);
+                            let src = dir.join(format!("src.{ext}"));
+                            if fs::write(&src, &raw).is_ok() {
+                                if mime.starts_with("video/") || mime == "image/gif" {
+                                    let pat = dir.join("f_%04d.png");
+                                    let ok = Command::new("ffmpeg")
+                                        .args(["-v", "error", "-y", "-i"])
+                                        .arg(&src)
+                                        .args(["-vf", "fps=8,scale='min(480,iw)':-2", "-frames:v", "24"])
+                                        .arg(&pat)
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status()
+                                        .map(|s| s.success())
+                                        .unwrap_or(false);
+                                    if ok {
+                                        let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+                                            .ok()
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(|e| e.ok().map(|e| e.path()))
+                                            .filter(|p| {
+                                                p.file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .map_or(false, |n| n.starts_with("f_") && n.ends_with(".png"))
+                                            })
+                                            .collect();
+                                        paths.sort();
+                                        paths.into_iter().filter_map(|p| fs::read(p).ok()).collect()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                } else {
+                                    let dst = dir.join("out.png");
+                                    let ok_sips = Command::new("sips")
+                                        .args(["-s", "format", "png"])
+                                        .arg(&src)
+                                        .arg("--out")
+                                        .arg(&dst)
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .status()
+                                        .map(|s| s.success())
+                                        .unwrap_or(false);
+                                    let ok = ok_sips
+                                        || Command::new("ffmpeg")
+                                            .args(["-v", "error", "-y", "-i"])
+                                            .arg(&src)
+                                            .arg(&dst)
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status()
+                                            .map(|s| s.success())
+                                            .unwrap_or(false);
+                                    if ok {
+                                        fs::read(&dst).map(|b| vec![b]).unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    let _ = tx.send((key, frames));
+                });
             }
         }
 
@@ -7712,6 +8016,91 @@ impl App {
             .style(Style::default().bg(self.theme.surface_focus_bg)),
             footer_cols[1],
         );
+    }
+
+    fn draw_media_prompt(&mut self, f: &mut Frame, area: Rect) {
+        let Some(ref prompt) = self.media_prompt else {
+            return;
+        };
+        let never_ask = prompt.never_ask;
+        let box_w = area.width.min(68).max(40);
+        let box_h = area.height.min(12).max(10);
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
+        let block = Block::default()
+            .title(Span::styled(
+                " Media detected (images / videos) ",
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(2),    // explanation
+                Constraint::Length(1), // spacer
+                Constraint::Length(1), // checkbox
+                Constraint::Length(1), // spacer
+                Constraint::Length(2), // action pills
+            ])
+            .split(inner);
+
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "This remote source contains images or videos, which may be slow to download.",
+                Style::default().fg(self.theme.fg),
+            )))
+            .wrap(Wrap { trim: false })
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[0],
+        );
+
+        let box_ch = if never_ask { "[■]" } else { "[ ]" };
+        let cb_line = Line::from(vec![
+            Span::styled(
+                format!("{box_ch} "),
+                Style::default()
+                    .fg(if never_ask { self.theme.accent } else { self.theme.muted })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Never ask again", Style::default().fg(self.theme.fg)),
+            Span::styled("  (Space or click)", Style::default().fg(self.theme.muted)),
+        ]);
+        self.hits.buttons.push((ActionBtn::MediaPromptToggle, parts[2]));
+        f.render_widget(
+            Paragraph::new(cb_line).style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[2],
+        );
+
+        let pill_defs = vec![
+            (ActionBtn::MediaPromptSkip, " [s] Skip media (faster) ".into(), true),
+            (ActionBtn::MediaPromptLoad, " [l] Load media ".into(), false),
+            (ActionBtn::MediaPromptCancel, " [Esc] Cancel ".into(), false),
+        ];
+        let pills = layout_action_pills(parts[4], &pill_defs);
+        for (act, lbl, active, r) in pills {
+            self.hits.buttons.push((act, r));
+            let st = if active {
+                Style::default()
+                    .fg(self.theme.surface_focus_bg)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.fg).bg(self.theme.row_hi_bg)
+            };
+            f.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), r);
+        }
     }
 
     fn draw_error_modal(&mut self, f: &mut Frame, area: Rect, scroll: usize) {

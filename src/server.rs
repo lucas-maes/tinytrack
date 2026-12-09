@@ -44,6 +44,7 @@ pub struct SourceManager {
     pub sync_secs: u64,
     sync_interval_secs: Arc<AtomicU64>,
     sync_now: Arc<AtomicBool>,
+    include_media: Arc<AtomicBool>,
     sync_status: Arc<Mutex<SyncStatus>>,
     stop_flag: Option<Arc<AtomicBool>>,
 }
@@ -66,6 +67,7 @@ impl SourceManager {
             sync_secs,
             sync_interval_secs: Arc::new(AtomicU64::new(sync_secs)),
             sync_now: Arc::new(AtomicBool::new(false)),
+            include_media: Arc::new(AtomicBool::new(true)),
             sync_status: Arc::new(Mutex::new(SyncStatus::default())),
             stop_flag: None,
         }
@@ -74,6 +76,10 @@ impl SourceManager {
     pub fn set_sync_secs(&mut self, secs: u64) {
         self.sync_secs = secs;
         self.sync_interval_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn set_include_media(&mut self, include: bool) {
+        self.include_media.store(include, Ordering::Relaxed);
     }
 
     pub fn trigger_sync(&self) {
@@ -139,6 +145,7 @@ impl SourceManager {
         let stop = Arc::new(AtomicBool::new(false));
         let interval = Arc::new(AtomicU64::new(sync_secs));
         let trigger = Arc::new(AtomicBool::new(false));
+        let inc_media = Arc::clone(&self.include_media);
         let status = Arc::new(Mutex::new(SyncStatus {
             syncing: true,
             last_sync_ms: None,
@@ -155,7 +162,7 @@ impl SourceManager {
         self.sync_status = Arc::clone(&status);
         self.stop_flag = Some(Arc::clone(&stop));
 
-        thread::spawn(move || sync_loop(target, cache_dir, interval, trigger, stop, status));
+        thread::spawn(move || sync_loop(target, cache_dir, interval, trigger, inc_media, stop, status));
         Ok(self.status_json())
     }
 
@@ -790,11 +797,45 @@ fn build_ssh_transport(target: &SshTarget) -> String {
     parts.join(" ")
 }
 
+/// Lightweight probe over the authenticated ControlMaster checking whether any
+/// `media/` subdirectory exists under the remote SSH directory.
+pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
+    let Ok(target) = parse_ssh_spec(ssh_spec, default_dir) else {
+        return false;
+    };
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
+    let quoted_dir = format!("'{}'", target.remote_dir.replace('\'', "'\\''"));
+    let remote_cmd = format!(
+        "find {quoted_dir} -maxdepth 3 -type d -name media -print -quit 2>/dev/null"
+    );
+    Command::new("ssh")
+        .args(&target.ssh_opts)
+        .args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &sock_opt,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            &target.host,
+            &remote_cmd,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn sync_loop(
     target: SshTarget,
     cache_dir: PathBuf,
     sync_interval_secs: Arc<AtomicU64>,
     sync_now: Arc<AtomicBool>,
+    include_media: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<SyncStatus>>,
 ) {
@@ -807,8 +848,13 @@ fn sync_loop(
             st.syncing = true;
         }
 
-        let res = Command::new("rsync")
-            .args(["-az", "--append", "--partial", "-e", &ssh_transport, "--"])
+        let mut cmd = Command::new("rsync");
+        cmd.args(["-az", "--append", "--partial", "-e", &ssh_transport]);
+        if !include_media.load(Ordering::Relaxed) {
+            cmd.arg("--exclude=media/");
+        }
+        let res = cmd
+            .arg("--")
             .arg(&remote_src)
             .arg(&local_dst)
             .output();
