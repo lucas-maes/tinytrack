@@ -435,6 +435,8 @@ pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String
         .args(&target.ssh_opts)
         .args([
             "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
             "ControlMaster=yes",
             "-o",
             &sock_opt,
@@ -460,6 +462,7 @@ pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String
 struct SshPtyState {
     lines: Vec<String>,
     current_prompt: String,
+    pending_cr: bool,
     done: Option<Result<(), String>>,
 }
 
@@ -503,15 +506,16 @@ fn strip_ansi_str(input: &str) -> String {
 
 fn feed_pty_chunk(state: &mut SshPtyState, bytes: &[u8]) {
     let text = strip_ansi_str(&String::from_utf8_lossy(bytes));
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in text.chars() {
         match c {
             '\r' => {
-                if chars.peek() != Some(&'\n') {
-                    state.current_prompt.clear();
-                }
+                // Defer clearing until a new printable char arrives without '\n', so both
+                // OpenSSH's '\r\r\n' (from '\r\n' + PTY ONLCR) and chunk-split '\r' + '\n'
+                // preserve the line intact while progress overwrites ('10%\r20%') still work.
+                state.pending_cr = true;
             }
             '\n' => {
+                state.pending_cr = false;
                 let line = state.current_prompt.trim_end().to_string();
                 state.current_prompt.clear();
                 if !line.trim().is_empty() {
@@ -522,8 +526,20 @@ fn feed_pty_chunk(state: &mut SshPtyState, bytes: &[u8]) {
                     }
                 }
             }
-            '\t' => state.current_prompt.push(' '),
-            c if c >= ' ' => state.current_prompt.push(c),
+            '\t' => {
+                if state.pending_cr {
+                    state.current_prompt.clear();
+                    state.pending_cr = false;
+                }
+                state.current_prompt.push(' ');
+            }
+            c if c >= ' ' => {
+                if state.pending_cr {
+                    state.current_prompt.clear();
+                    state.pending_cr = false;
+                }
+                state.current_prompt.push(c);
+            }
             _ => {}
         }
     }
@@ -700,7 +716,7 @@ fn spawn_in_pty(mut cmd: Command, cmd_display: String) -> Result<SshPtyAuth, Str
     let state_reader = Arc::clone(&state);
     let reader_done_tx = Arc::clone(&reader_done);
     thread::spawn(move || {
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 4096];
         loop {
             match master_read.read(&mut buf) {
                 Ok(0) => break,
@@ -733,7 +749,7 @@ fn spawn_in_pty(mut cmd: Command, cmd_display: String) -> Result<SshPtyAuth, Str
             }
             Ok(status) => {
                 let mut waited = 0u64;
-                while !reader_done_rx.load(Ordering::Acquire) && waited < 250 {
+                while !reader_done_rx.load(Ordering::Acquire) && waited < 500 {
                     thread::sleep(Duration::from_millis(10));
                     waited += 10;
                 }
@@ -780,6 +796,8 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
     cmd_args.extend([
         "-o".to_string(),
         "BatchMode=no".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         "ConnectTimeout=15".to_string(),
         "-o".to_string(),
@@ -1045,6 +1063,62 @@ mod tests {
             "Warning: Permanently added host\nPermission denied (publickey,keyboard-interactive)."
         );
         assert_eq!(format_pty_error(&[], "exit status: 255"), "ssh exited with exit status: 255");
+
+        // OpenSSH writes \r\n which PTY ONLCR turns into \r\r\n; chunks can also split \r and \n.
+        let mut st2 = SshPtyState::default();
+        feed_pty_chunk(&mut st2, b"LINE1\r\r\nLINE2\r");
+        feed_pty_chunk(&mut st2, b"\n10%\r20%\r30%\r\r\n");
+        assert_eq!(st2.lines, vec!["LINE1", "LINE2", "30%"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_multiline_crlf_hostkey_error_captures_all_lines() {
+        let expected = [
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+            "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!",
+            "The fingerprint for the ED25519 key sent by the remote host is",
+            "SHA256:abcdef1234567890TESTKEYFINGERPRINT.",
+            "Offending ED25519 key in /Users/test/.ssh/known_hosts:42",
+            "Host key verification failed.",
+        ];
+        let script = expected
+            .iter()
+            .map(|l| format!("printf '%s\\r\\n' '{l}' > /dev/tty;"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            + " exit 255";
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let pty = spawn_in_pty(cmd, "sh hostkey test".to_string()).unwrap();
+
+        let mut final_lines = Vec::new();
+        let mut final_done = None;
+        for _ in 0..80 {
+            let (lines, _, done) = pty.snapshot();
+            if done.is_some() {
+                final_lines = lines;
+                final_done = done;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let err_msg = match final_done {
+            Some(Err(msg)) => msg,
+            other => panic!("expected Err(...), got {other:?}"),
+        };
+        for line in &expected {
+            assert!(
+                final_lines.iter().any(|l| l == line),
+                "missing line in snapshot: {line:?}\ngot: {final_lines:?}"
+            );
+            assert!(
+                err_msg.contains(line),
+                "missing line in Err message: {line:?}\ngot: {err_msg}"
+            );
+        }
     }
 
     #[cfg(unix)]
