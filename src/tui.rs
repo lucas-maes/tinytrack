@@ -1052,7 +1052,6 @@ pub(crate) fn autocomplete_with_meta(
         return allowed
             .into_iter()
             .filter(|(c, _)| c.starts_with(&lower))
-            .take(6)
             .map(|(c, d)| Suggestion { text: c.into(), desc: d.into() })
             .collect();
     }
@@ -1180,7 +1179,6 @@ pub(crate) fn autocomplete_with_meta(
             themes
                 .iter()
                 .filter(|t| t.to_ascii_lowercase().contains(&p))
-                .take(6)
                 .map(|t| Suggestion { text: format!("/theme {t}"), desc: "theme".into() })
                 .collect()
         }
@@ -1197,7 +1195,6 @@ pub(crate) fn autocomplete_with_meta(
             }
             opts.into_iter()
                 .filter(|(n, _)| n.to_ascii_lowercase().contains(&p))
-                .take(6)
                 .map(|(n, d)| Suggestion { text: format!("/palette {n}"), desc: d })
                 .collect()
         }
@@ -2255,6 +2252,7 @@ struct App {
     cmd_mode: bool,
     cmd_buf: String,
     ac_idx: usize,
+    ac_scroll: usize,
     theme_preview_backup: Option<String>,
     theme_prev_mode: Option<Mode>,
     active_palette: Option<String>,
@@ -2404,6 +2402,7 @@ impl App {
             cmd_mode: false,
             cmd_buf: String::new(),
             ac_idx: 0,
+            ac_scroll: 0,
             theme_preview_backup: None,
             theme_prev_mode: None,
             active_palette,
@@ -4608,7 +4607,7 @@ impl App {
                 }
                 if let Some(ac) = self.hits.ac_popup {
                     if rect_contains(ac, x, y) && y > ac.y && y + 1 < ac.y + ac.height {
-                        let idx = (y - ac.y - 1) as usize;
+                        let idx = self.ac_scroll + (y - ac.y - 1) as usize;
                         let sugs = self.current_suggestions();
                         if let Some(s) = sugs.get(idx) {
                             if s.text.ends_with(' ') || (!s.text.contains(' ') && cmd_takes_args(&s.text)) {
@@ -4781,6 +4780,12 @@ impl App {
             MouseEventKind::ScrollUp => {
                 if self.help_open {
                     self.help_scroll = self.help_scroll.saturating_sub(2);
+                } else if self.cmd_mode && self.hits.ac_popup.is_some() {
+                    let len = self.current_suggestions().len();
+                    if len > 0 {
+                        self.ac_idx = if self.ac_idx == 0 { len - 1 } else { self.ac_idx - 1 };
+                        self.sync_ac_theme_preview();
+                    }
                 } else if let Mode::ThemePicker { themes, idx, prev } = self.mode.clone() {
                     let next = idx.saturating_sub(1);
                     if let Some(t) = themes.get(next) { self.preview_theme(t); }
@@ -4828,6 +4833,12 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if self.help_open {
                     self.help_scroll = self.help_scroll.saturating_add(2);
+                } else if self.cmd_mode && self.hits.ac_popup.is_some() {
+                    let len = self.current_suggestions().len();
+                    if len > 0 {
+                        self.ac_idx = (self.ac_idx + 1) % len;
+                        self.sync_ac_theme_preview();
+                    }
                 } else if let Mode::ThemePicker { themes, idx, prev } = self.mode.clone() {
                     let next = if themes.is_empty() { 0 } else { (idx + 1).min(themes.len() - 1) };
                     if let Some(t) = themes.get(next) { self.preview_theme(t); }
@@ -4978,15 +4989,13 @@ impl App {
                     self.help_open = false;
                     self.help_scroll = 0;
                 }
-                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
-                KeyCode::Char('k') if vim => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Char('j') if vim => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
                 KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
                 KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
                 _ if ctrl_u => self.help_scroll = self.help_scroll.saturating_sub(8),
                 _ if ctrl_d => self.help_scroll = self.help_scroll.saturating_add(8),
-                KeyCode::Char('G') if vim => self.help_scroll = usize::MAX,
+                KeyCode::End | KeyCode::Char('G') => self.help_scroll = usize::MAX,
                 KeyCode::Home => self.help_scroll = 0,
                 _ => {}
             }
@@ -5952,8 +5961,14 @@ impl App {
         if self.cmd_mode {
             let sugs = self.current_suggestions();
             if !sugs.is_empty() {
-                let pop_h = (sugs.len() as u16 + 2).min(chunks[2].height.max(3));
-                let pop_w = input_area.width.min(64);
+                if self.ac_idx >= sugs.len() {
+                    self.ac_idx = sugs.len() - 1;
+                }
+                let max_vis = (chunks[2].height.saturating_sub(2) as usize).clamp(3, 10);
+                let vis = sugs.len().min(max_vis);
+                self.ac_scroll = clamp_scroll(self.ac_idx, self.ac_scroll, sugs.len(), vis);
+                let pop_h = (vis as u16) + 2;
+                let pop_w = input_area.width.min(68);
                 let pop_rect = Rect {
                     x: input_area.x,
                     y: input_area.y.saturating_sub(pop_h + 1),
@@ -5965,6 +5980,8 @@ impl App {
                 let items: Vec<ListItem> = sugs
                     .iter()
                     .enumerate()
+                    .skip(self.ac_scroll)
+                    .take(vis)
                     .map(|(i, s)| {
                         let sel = i == self.ac_idx;
                         let ptr = if sel { "▎ " } else { "  " };
@@ -5986,14 +6003,19 @@ impl App {
                         if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
                     })
                     .collect();
-                let list = List::new(items).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(self.theme.border))
-                        .padding(Padding::new(1, 1, 0, 0))
-                        .style(Style::default().bg(self.theme.surface_focus_bg)),
-                );
+                let mut block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(self.theme.border))
+                    .padding(Padding::new(1, 1, 0, 0))
+                    .style(Style::default().bg(self.theme.surface_focus_bg));
+                if sugs.len() > vis {
+                    block = block.title(Span::styled(
+                        format!(" {}/{}  ↑↓ scroll ", self.ac_idx + 1, sugs.len()),
+                        Style::default().fg(self.theme.muted),
+                    ));
+                }
+                let list = List::new(items).block(block);
                 f.render_widget(list, pop_rect);
             }
         }
