@@ -15,6 +15,25 @@ pub struct RemoteRef {
     pub run_id: Option<String>,
 }
 
+/// Deterministic per-source cache directory under `~/.cache/tinytrack/imports/<hash>/`
+/// (fallback: `$TMPDIR/tinytrack-imports/<hash>/`).
+/// Matches `tui::import_cache_dir` so CLI pulls (`tt wandb ...`) and TUI imports (`/wandb ...`)
+/// share the exact same cache directory and never write `./runs` in the current working directory.
+pub fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
+    let key = format!("{provider}:{}", spec.trim());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let hex = format!("{h:016x}");
+    let base = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("imports"))
+        .unwrap_or_else(|| env::temp_dir().join("tinytrack-imports"));
+    base.join(hex)
+}
+
 /// Parse `entity/project`, `entity/project/run_id`, or full W&B / SwanLab URLs.
 pub fn parse_remote_spec(spec: &str) -> Result<RemoteRef, String> {
     let mut s = spec.trim();
@@ -2074,5 +2093,22 @@ machine api.wandb.ai
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_cache_dir_matches_tui_and_is_deterministic() {
+        let a = import_cache_dir("wandb", "alice/proj-a");
+        let b = import_cache_dir("wandb", "alice/proj-b");
+        let c = import_cache_dir("swanlab", "alice/proj-a");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, import_cache_dir("wandb", " alice/proj-a "));
+        assert_eq!(a, crate::tui::import_cache_dir("wandb", "alice/proj-a"));
+        assert_eq!(c, crate::tui::import_cache_dir("swanlab", "alice/proj-a"));
+        let s = a.to_string_lossy();
+        assert!(
+            s.contains(".cache/tinytrack/imports/") || s.contains("tinytrack-imports/"),
+            "unexpected cache path: {s}"
+        );
     }
 }

@@ -1314,7 +1314,7 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         .first()
         .map(String::as_str)
         .ok_or("usage: tinytrack pull <wandb|swanlab> <entity/project[/run_id]|url> [--dir PATH]")?;
-    let mut dir = default_dir();
+    let mut explicit_dir: Option<PathBuf> = None;
     let mut spec: Option<String> = None;
     let mut entity: Option<String> = None;
     let mut project: Option<String> = None;
@@ -1324,7 +1324,7 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--dir" => {
                 i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir requires a path")?);
+                explicit_dir = Some(PathBuf::from(args.get(i).ok_or("--dir requires a path")?));
             }
             "--entity" => {
                 i += 1;
@@ -1347,6 +1347,8 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
     let key = MasterKey::from_env_or_file(None).map_err(|e| format!("key error: {e}"))?;
     if matches!(provider, "tensorboard" | "tensor-board" | "tb") {
         let src_s = spec.ok_or("usage: tinytrack tensorboard <logdir_or_tfevents_file> [--dir PATH]")?;
+        let dir = explicit_dir
+            .unwrap_or_else(|| crate::import::import_cache_dir("tensorboard", &src_s));
         let p = expand_tilde(&src_s);
         let imported = crate::import::convert_tensorboard_dir(&p, &dir, key).map_err(|e| e.to_string())?;
         let mut cfg = crate::theme::load_config();
@@ -1364,6 +1366,8 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         if let Some(ref s) = spec {
             let p = expand_tilde(s);
             if p.exists() {
+                let dir = explicit_dir
+                    .unwrap_or_else(|| crate::import::import_cache_dir("wandb", s));
                 let imported = crate::import::convert_wandb_dir(&p, &dir, key).map_err(|e| e.to_string())?;
                 let mut cfg = crate::theme::load_config();
                 crate::theme::record_recent_entry(&mut cfg, Some("wandb".to_string()), s.clone(), None);
@@ -1388,16 +1392,18 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
             run_id,
         }
     };
+    let recorded_spec = spec.unwrap_or_else(|| match &remote.run_id {
+        Some(rid) => format!("{}/{}/{rid}", remote.entity, remote.project),
+        None => format!("{}/{}", remote.entity, remote.project),
+    });
+    let dir = explicit_dir
+        .unwrap_or_else(|| crate::import::import_cache_dir(provider, &recorded_spec));
 
     let imported = match provider {
         "wandb" => crate::import::pull_wandb(&remote, &dir, key).map_err(|e| e.to_string())?,
         "swanlab" => crate::import::pull_swanlab(&remote, &dir, key).map_err(|e| e.to_string())?,
         other => return Err(format!("unknown provider '{other}' (expected wandb or swanlab)")),
     };
-    let recorded_spec = spec.unwrap_or_else(|| match &remote.run_id {
-        Some(rid) => format!("{}/{}/{rid}", remote.entity, remote.project),
-        None => format!("{}/{}", remote.entity, remote.project),
-    });
     let mut cfg = crate::theme::load_config();
     crate::theme::record_recent_entry(&mut cfg, Some(provider.to_string()), recorded_spec, None);
     let _ = crate::theme::save_config(&cfg);
