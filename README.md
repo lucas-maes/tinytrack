@@ -14,7 +14,7 @@
 ### Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lucas-maes/tinytrack/main/install.sh | sh
+curl -fsSL https://lucasmaes.me/tinytrack/install.sh | sh
 ```
 
 For Python logging bindings:
@@ -49,4 +49,4 @@ with tinytrack.init(project="llama-8b", id="exp-42", config={"lr": 3e-4, "bs": 6
 
 ### Docs
 
-[CLI](docs/cli.md) · [Integrations](docs/integrations.md) · [API](docs/api.md) · [Distributed](docs/distributed.md) · [Themes](docs/themes.md) · [Architecture](docs/architecture.md)
+[Website](https://lucasmaes.me/tinytrack) · [CLI](docs/cli.md) · [Integrations](docs/integrations.md) · [API](docs/api.md) · [Distributed](docs/distributed.md) · [Themes](docs/themes.md) · [Architecture](docs/architecture.md)

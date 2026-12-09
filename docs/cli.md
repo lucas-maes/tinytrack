@@ -5,7 +5,7 @@
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lucas-maes/tinytrack/main/install.sh | sh
+curl -fsSL https://lucasmaes.me/tinytrack/install.sh | sh
 # or with Python bindings:
 pip install git+https://github.com/lucas-maes/tinytrack
 # or Rust-only:
