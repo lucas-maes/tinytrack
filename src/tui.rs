@@ -475,16 +475,33 @@ pub(crate) struct PlotPane {
     title: Option<String>,
     x_range: Option<(f64, f64)>,
     y_range: Option<(f64, f64)>,
+    zoom_stack: Vec<(Option<(f64, f64)>, Option<(f64, f64)>)>,
     is_media: bool,
 }
 
 impl PlotPane {
     fn new(y_metric: String, x_axis: XAxis) -> Self {
-        Self { y_metric, x_axis, title: None, x_range: None, y_range: None, is_media: false }
+        Self {
+            y_metric,
+            x_axis,
+            title: None,
+            x_range: None,
+            y_range: None,
+            zoom_stack: Vec::new(),
+            is_media: false,
+        }
     }
 
     fn new_media(metric: String) -> Self {
-        Self { y_metric: metric, x_axis: XAxis::Step, title: None, x_range: None, y_range: None, is_media: true }
+        Self {
+            y_metric: metric,
+            x_axis: XAxis::Step,
+            title: None,
+            x_range: None,
+            y_range: None,
+            zoom_stack: Vec::new(),
+            is_media: true,
+        }
     }
 
     fn display_title(&self) -> String {
@@ -1742,6 +1759,7 @@ struct KittyPlot {
     series: Vec<(String, Vec<(f64, f64)>)>,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
+    selection_norm: Option<(f64, f64, f64, f64)>,
 }
 
 fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
@@ -1907,7 +1925,37 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
 fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
     let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
-    let pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
+    let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
+    if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
+        let (ar, ag, ab) = match theme.accent {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => (96, 165, 250),
+        };
+        let x0 = ((fx0.clamp(0.0, 1.0) * (px_w.saturating_sub(1)) as f64).round() as usize).min(px_w.saturating_sub(1));
+        let x1 = ((fx1.clamp(0.0, 1.0) * (px_w.saturating_sub(1)) as f64).round() as usize).min(px_w.saturating_sub(1));
+        let y0 = ((fy0.clamp(0.0, 1.0) * (px_h.saturating_sub(1)) as f64).round() as usize).min(px_h.saturating_sub(1));
+        let y1 = ((fy1.clamp(0.0, 1.0) * (px_h.saturating_sub(1)) as f64).round() as usize).min(px_h.saturating_sub(1));
+        let (lx, rx) = (x0.min(x1), x0.max(x1));
+        let (ty, by) = (y0.min(y1), y0.max(y1));
+        for py in ty..=by {
+            for px in lx..=rx {
+                let border = py <= ty + 1 || py + 1 >= by || px <= lx + 1 || px + 1 >= rx;
+                let idx = (py * px_w + px) * 4;
+                if idx + 3 < pixels.len() {
+                    if border {
+                        pixels[idx] = ar;
+                        pixels[idx + 1] = ag;
+                        pixels[idx + 2] = ab;
+                        pixels[idx + 3] = 255;
+                    } else {
+                        pixels[idx] = ((pixels[idx] as u16 * 78 + ar as u16 * 22) / 100) as u8;
+                        pixels[idx + 1] = ((pixels[idx + 1] as u16 * 78 + ag as u16 * 22) / 100) as u8;
+                        pixels[idx + 2] = ((pixels[idx + 2] as u16 * 78 + ab as u16 * 22) / 100) as u8;
+                    }
+                }
+            }
+        }
+    }
     (px_w, px_h, pixels)
 }
 
@@ -2029,6 +2077,7 @@ pub(crate) enum ActionBtn {
     Tsv,
     PngSvg,
     Copy,
+    ZoomOut,
     Back,
     SelectAll,
     SelectNone,
@@ -2050,6 +2099,24 @@ pub(crate) enum ActionBtn {
     MediaPromptCancel,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlotCanvasHit {
+    pub(crate) plot_idx: usize,
+    pub(crate) rect: Rect,
+    pub(crate) x_bounds: (f64, f64),
+    pub(crate) y_bounds: (f64, f64),
+}
+
+#[derive(Clone, Copy)]
+struct DragZoom {
+    hit: PlotCanvasHit,
+    start_x: u16,
+    start_y: u16,
+    cur_x: u16,
+    cur_y: u16,
+    from_grid: bool,
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Hitboxes {
     pub(crate) recent_list: Option<Rect>,
@@ -2063,6 +2130,7 @@ pub(crate) struct Hitboxes {
     pub(crate) search_clear: Option<Rect>,
     pub(crate) plot_grid: Option<Rect>,
     pub(crate) plot_cards: Vec<(usize, Rect)>,
+    pub(crate) plot_canvases: Vec<PlotCanvasHit>,
     pub(crate) section_headers: Vec<(String, Rect)>,
     pub(crate) input_box: Option<Rect>,
     pub(crate) ac_popup: Option<Rect>,
@@ -2297,6 +2365,7 @@ struct App {
     last_refresh: Instant,
     last_seen_sync_ms: Option<u64>,
     hits: Hitboxes,
+    drag_zoom: Option<DragZoom>,
     last_cols: u16,
 }
 
@@ -2453,6 +2522,7 @@ impl App {
             last_refresh: Instant::now(),
             last_seen_sync_ms: None,
             hits: Hitboxes::default(),
+            drag_zoom: None,
             last_cols: 120,
         };
         app.trigger_refresh();
@@ -4001,6 +4071,64 @@ impl App {
         self.mode = Mode::ErrorModal { scroll: 0 };
     }
 
+    fn zoom_pane_in_2x(&mut self, plot_idx: usize) {
+        let current_bounds = self
+            .hits
+            .plot_canvases
+            .iter()
+            .find(|c| c.plot_idx == plot_idx)
+            .map(|c| (c.x_bounds, c.y_bounds))
+            .or_else(|| {
+                let pane = self.plots.get(plot_idx)?.clone();
+                let series = self.collect_pane_series(&pane, 400);
+                if series.is_empty() {
+                    return None;
+                }
+                let mut b = series_bounds(&series);
+                if let Some((lo, hi)) = pane.x_range { b.0 = lo; b.1 = hi; }
+                if let Some((lo, hi)) = pane.y_range { b.2 = lo; b.3 = hi; }
+                Some(((b.0, b.1), (b.2, b.3)))
+            });
+        let Some(((x0, x1), (y0, y1))) = current_bounds else {
+            return;
+        };
+        if let Some(pane) = self.plots.get_mut(plot_idx) {
+            pane.zoom_stack.push((pane.x_range, pane.y_range));
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            let hx = ((x1 - x0) * 0.25).max(1e-9);
+            let hy = ((y1 - y0) * 0.25).max(1e-9);
+            pane.x_range = Some((cx - hx, cx + hx));
+            pane.y_range = Some((cy - hy, cy + hy));
+            self.set_toast("✓ Zoomed in 2× (- zoom out, 0 reset)", false);
+        }
+    }
+
+    fn zoom_pane_out(&mut self, plot_idx: usize) {
+        if let Some(pane) = self.plots.get_mut(plot_idx) {
+            if let Some((px, py)) = pane.zoom_stack.pop() {
+                pane.x_range = px;
+                pane.y_range = py;
+                self.set_toast("✓ Zoomed out", false);
+            } else if pane.x_range.is_some() || pane.y_range.is_some() {
+                pane.x_range = None;
+                pane.y_range = None;
+                self.set_toast("✓ Zoom reset", false);
+            }
+        }
+    }
+
+    fn zoom_pane_reset(&mut self, plot_idx: usize) {
+        if let Some(pane) = self.plots.get_mut(plot_idx) {
+            if pane.x_range.is_some() || pane.y_range.is_some() || !pane.zoom_stack.is_empty() {
+                pane.zoom_stack.clear();
+                pane.x_range = None;
+                pane.y_range = None;
+                self.set_toast("✓ Zoom reset", false);
+            }
+        }
+    }
+
     fn trigger_action(&mut self, btn: ActionBtn) {
         match btn {
             ActionBtn::Ema => self.cycle_ema(),
@@ -4010,6 +4138,10 @@ impl App {
             ActionBtn::Tsv => self.export_focused_plot("tsv", None),
             ActionBtn::PngSvg => self.export_focused_plot("png", None),
             ActionBtn::Copy => self.copy_plot_to_clipboard(),
+            ActionBtn::ZoomOut => {
+                self.flash_btn = Some((ActionBtn::ZoomOut, Instant::now()));
+                self.zoom_pane_out(self.plot_idx);
+            }
             ActionBtn::Back => match self.mode {
                 Mode::Fullscreen(_) | Mode::ConfigTable { .. } => {
                     self.pending_back = Some((Instant::now(), Mode::Workspace));
@@ -4797,6 +4929,22 @@ impl App {
                         return;
                     }
                 }
+                if !self.delete_mode {
+                    for &ch in &self.hits.plot_canvases.clone() {
+                        if rect_contains(ch.rect, x, y) {
+                            self.focused_section = None;
+                            self.drag_zoom = Some(DragZoom {
+                                hit: ch,
+                                start_x: x,
+                                start_y: y,
+                                cur_x: x,
+                                cur_y: y,
+                                from_grid: self.mode == Mode::Workspace,
+                            });
+                            return;
+                        }
+                    }
+                }
                 for &(idx, r) in &self.hits.plot_cards.clone() {
                     if rect_contains(r, x, y) {
                         self.focused_section = None;
@@ -4819,6 +4967,51 @@ impl App {
                             self.plot_idx = idx;
                         }
                         return;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(ref mut dz) = self.drag_zoom {
+                    let rx = dz.hit.rect.x.saturating_add(dz.hit.rect.width.saturating_sub(1));
+                    let by = dz.hit.rect.y.saturating_add(dz.hit.rect.height.saturating_sub(1));
+                    dz.cur_x = x.clamp(dz.hit.rect.x, rx);
+                    dz.cur_y = y.clamp(dz.hit.rect.y, by);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(dz) = self.drag_zoom.take() {
+                    let dx = dz.cur_x.abs_diff(dz.start_x);
+                    let dy = dz.cur_y.abs_diff(dz.start_y);
+                    if dx >= 2 || dy >= 2 {
+                        let ((nx0, nx1), (ny0, ny1)) = drag_cells_to_bounds(
+                            dz.hit.rect,
+                            dz.hit.x_bounds,
+                            dz.hit.y_bounds,
+                            dz.start_x,
+                            dz.start_y,
+                            dz.cur_x,
+                            dz.cur_y,
+                        );
+                        if (nx1 - nx0).abs() > 1e-12 && (ny1 - ny0).abs() > 1e-12 {
+                            if let Some(pane) = self.plots.get_mut(dz.hit.plot_idx) {
+                                pane.zoom_stack.push((pane.x_range, pane.y_range));
+                                pane.x_range = Some((nx0, nx1));
+                                pane.y_range = Some((ny0, ny1));
+                                self.plot_idx = dz.hit.plot_idx;
+                                if dz.from_grid {
+                                    self.focus = Focus::Grid;
+                                }
+                                self.set_toast("✓ Zoomed in (press - to zoom out, 0 to reset)", false);
+                            }
+                        }
+                    } else if dz.from_grid {
+                        let idx = dz.hit.plot_idx;
+                        if self.focus == Focus::Grid && self.plot_idx == idx {
+                            self.mode = Mode::Fullscreen(idx);
+                        } else {
+                            self.focus = Focus::Grid;
+                            self.plot_idx = idx;
+                        }
                     }
                 }
             }
@@ -5344,6 +5537,15 @@ impl App {
                     }
                     KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
                     KeyCode::Char('e') => self.cycle_ema(),
+                    KeyCode::Char('-') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                        self.trigger_action(ActionBtn::ZoomOut);
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                        self.zoom_pane_in_2x(self.plot_idx);
+                    }
+                    KeyCode::Char('0') if self.focused_section.is_none() && !self.plots.is_empty() => {
+                        self.zoom_pane_reset(self.plot_idx);
+                    }
                     _ => {}
                 },
                 Focus::Grid => match key.code {
@@ -5504,6 +5706,9 @@ impl App {
                     KeyCode::Char('t') => self.trigger_action(ActionBtn::Tsv),
                     KeyCode::Char('g') => self.trigger_action(ActionBtn::PngSvg),
                     KeyCode::Char('c') => self.trigger_action(ActionBtn::Copy),
+                    KeyCode::Char('-') => self.trigger_action(ActionBtn::ZoomOut),
+                    KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_pane_in_2x(self.plot_idx),
+                    KeyCode::Char('0') => self.zoom_pane_reset(self.plot_idx),
                     KeyCode::Char('p') => self.show_preempted = !self.show_preempted,
                     _ => {}
                 }
@@ -6805,7 +7010,7 @@ impl App {
                                 && self.focused_section.is_none()
                                 && idx == self.plot_idx;
                             self.hits.plot_cards.push((idx, col_rects[col]));
-                            self.draw_plot_card(f, col_rects[col], &pane, focused);
+                            self.draw_plot_card(f, col_rects[col], idx, &pane, focused);
                         }
                     }
                     y = y.saturating_add(h + 1);
@@ -7036,7 +7241,7 @@ impl App {
         );
     }
 
-    fn draw_plot_card(&mut self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
+    fn draw_plot_card(&mut self, f: &mut Frame, area: Rect, plot_idx: usize, pane: &PlotPane, focused: bool) {
         if pane.is_media {
             self.draw_media_card(f, area, pane, focused);
             return;
@@ -7093,7 +7298,7 @@ impl App {
         if self.use_kitty() {
             let inner = block.inner(area);
             f.render_widget(block, area);
-            self.draw_kitty_axes_and_record(f, inner, series, bounds, 9, false, None, card_bg, card_rgb);
+            self.draw_kitty_axes_and_record(f, inner, plot_idx, series, bounds, 9, false, None, card_bg, card_rgb);
             return;
         }
         let marker = self.render_mode.chart_marker();
@@ -7133,6 +7338,47 @@ impl App {
                     ]),
             );
         f.render_widget(chart, area);
+        let canvas_rect = Rect {
+            x: area.x.saturating_add(9),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(11),
+            height: area.height.saturating_sub(3),
+        };
+        if canvas_rect.width >= 4 && canvas_rect.height >= 2 {
+            self.hits.plot_canvases.push(PlotCanvasHit {
+                plot_idx,
+                rect: canvas_rect,
+                x_bounds: (x_min, x_max),
+                y_bounds: (y_min, y_max),
+            });
+            self.draw_drag_selection_overlay(f, plot_idx, canvas_rect);
+        }
+    }
+
+    fn draw_drag_selection_overlay(&self, f: &mut Frame, plot_idx: usize, canvas_rect: Rect) {
+        let Some(dz) = self.drag_zoom else {
+            return;
+        };
+        if dz.hit.plot_idx != plot_idx || (dz.cur_x == dz.start_x && dz.cur_y == dz.start_y) {
+            return;
+        }
+        let lx = dz.start_x.min(dz.cur_x).max(canvas_rect.x);
+        let rx = dz.start_x.max(dz.cur_x).min(canvas_rect.x.saturating_add(canvas_rect.width.saturating_sub(1)));
+        let ty = dz.start_y.min(dz.cur_y).max(canvas_rect.y);
+        let by = dz.start_y.max(dz.cur_y).min(canvas_rect.y.saturating_add(canvas_rect.height.saturating_sub(1)));
+        let buf = f.buffer_mut();
+        for y in ty..=by {
+            for x in lx..=rx {
+                if x < buf.area.x + buf.area.width && y < buf.area.y + buf.area.height {
+                    let cell = &mut buf[(x, y)];
+                    let border = x == lx || x == rx || y == ty || y == by;
+                    if border {
+                        cell.set_fg(self.theme.accent);
+                    }
+                    cell.set_bg(self.theme.row_hi_bg);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7140,6 +7386,7 @@ impl App {
         &mut self,
         f: &mut Frame,
         inner: Rect,
+        plot_idx: usize,
         series: Vec<(String, Vec<(f64, f64)>)>,
         bounds: (f64, f64, f64, f64),
         y_col_w: u16,
@@ -7230,7 +7477,27 @@ impl App {
             );
         }
 
-        self.kitty_plots.push(KittyPlot { rect: top[1], series, bounds, bg_rgb });
+        let canvas_rect = top[1];
+        self.hits.plot_canvases.push(PlotCanvasHit {
+            plot_idx,
+            rect: canvas_rect,
+            x_bounds: (x_min, x_max),
+            y_bounds: (y_min, y_max),
+        });
+        let selection_norm = self.drag_zoom.and_then(|dz| {
+            if dz.hit.plot_idx == plot_idx && (dz.cur_x != dz.start_x || dz.cur_y != dz.start_y) {
+                let w = (canvas_rect.width.saturating_sub(1)).max(1) as f64;
+                let h = (canvas_rect.height.saturating_sub(1)).max(1) as f64;
+                let fx0 = dz.start_x.min(dz.cur_x).saturating_sub(canvas_rect.x) as f64 / w;
+                let fx1 = dz.start_x.max(dz.cur_x).saturating_sub(canvas_rect.x) as f64 / w;
+                let fy0 = dz.start_y.min(dz.cur_y).saturating_sub(canvas_rect.y) as f64 / h;
+                let fy1 = dz.start_y.max(dz.cur_y).saturating_sub(canvas_rect.y) as f64 / h;
+                Some((fx0, fy0, fx1, fy1))
+            } else {
+                None
+            }
+        });
+        self.kitty_plots.push(KittyPlot { rect: canvas_rect, series, bounds, bg_rgb, selection_norm });
     }
 
     fn draw_fullscreen(&mut self, f: &mut Frame, area: Rect, idx: usize) {
@@ -7248,7 +7515,7 @@ impl App {
         let inner = outer.inner(area);
         f.render_widget(outer, area);
 
-        let btns: Vec<(ActionBtn, String, bool)> = vec![
+        let mut btns: Vec<(ActionBtn, String, bool)> = vec![
             (ActionBtn::Ema, format!(" [e] EMA {:.2} ", self.ema), self.ema > 0.0),
             (ActionBtn::XAxis, format!(" [x] X:{} ", pane.x_axis.label()), pane.x_axis != XAxis::Step),
             (ActionBtn::YAxis, " [y] Y-axis ".into(), false),
@@ -7256,8 +7523,11 @@ impl App {
             (ActionBtn::Tsv, " [t] TSV ".into(), false),
             (ActionBtn::PngSvg, " [g] PNG ".into(), false),
             (ActionBtn::Copy, " [c] Copy ".into(), false),
-            (ActionBtn::Back, " [Esc] Back ".into(), false),
         ];
+        if pane.x_range.is_some() || pane.y_range.is_some() || !pane.zoom_stack.is_empty() {
+            btns.push((ActionBtn::ZoomOut, " [-] Zoom out ".into(), true));
+        }
+        btns.push((ActionBtn::Back, " [Esc] Back ".into(), false));
         let total_btn_w: u16 = btns
             .iter()
             .map(|(_, lbl, _)| lbl.chars().count() as u16 + 1)
@@ -7339,6 +7609,7 @@ impl App {
                 self.draw_kitty_axes_and_record(
                     f,
                     plot_area[1],
+                    idx,
                     series,
                     bounds,
                     10,
@@ -7389,6 +7660,21 @@ impl App {
                             ]),
                     );
                 f.render_widget(chart, chart_parts[0]);
+                let canvas_rect = Rect {
+                    x: chart_parts[0].x.saturating_add(10),
+                    y: chart_parts[0].y,
+                    width: chart_parts[0].width.saturating_sub(11),
+                    height: chart_parts[0].height.saturating_sub(2),
+                };
+                if canvas_rect.width >= 4 && canvas_rect.height >= 2 {
+                    self.hits.plot_canvases.push(PlotCanvasHit {
+                        plot_idx: idx,
+                        rect: canvas_rect,
+                        x_bounds: (x_min, x_max),
+                        y_bounds: (y_min, y_max),
+                    });
+                    self.draw_drag_selection_overlay(f, idx, canvas_rect);
+                }
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         pane.x_axis.label(),
@@ -8809,6 +9095,34 @@ impl App {
     }
 }
 
+pub(crate) fn drag_cells_to_bounds(
+    rect: Rect,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    x0: u16,
+    y0: u16,
+    x1: u16,
+    y1: u16,
+) -> ((f64, f64), (f64, f64)) {
+    let rx = rect.x.saturating_add(rect.width.saturating_sub(1));
+    let by = rect.y.saturating_add(rect.height.saturating_sub(1));
+    let c0 = x0.min(x1).clamp(rect.x, rx);
+    let c1 = x0.max(x1).clamp(rect.x, rx);
+    let r0 = y0.min(y1).clamp(rect.y, by);
+    let r1 = y0.max(y1).clamp(rect.y, by);
+    let w = (rect.width.saturating_sub(1)).max(1) as f64;
+    let h = (rect.height.saturating_sub(1)).max(1) as f64;
+    let fx0 = (c0 - rect.x) as f64 / w;
+    let fx1 = (c1 - rect.x) as f64 / w;
+    let fy_top = (r0 - rect.y) as f64 / h;
+    let fy_bot = (r1 - rect.y) as f64 / h;
+    let nx0 = x_bounds.0 + (x_bounds.1 - x_bounds.0) * fx0;
+    let nx1 = x_bounds.0 + (x_bounds.1 - x_bounds.0) * fx1;
+    let ny_hi = y_bounds.1 - (y_bounds.1 - y_bounds.0) * fy_top;
+    let ny_lo = y_bounds.1 - (y_bounds.1 - y_bounds.0) * fy_bot;
+    ((nx0, nx1), (ny_lo, ny_hi))
+}
+
 fn series_bounds(series: &[(String, Vec<(f64, f64)>)]) -> (f64, f64, f64, f64) {
     let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -9277,6 +9591,7 @@ mod tests {
             series: vec![],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: midnight.surface_focus_rgb,
+            selection_norm: None,
         };
         let (_, _, rgba) = render_rgba_plot(&kp, &midnight);
         // Top-right pixel (away from left/bottom axes and horizontal gridlines) matches card bg
@@ -9286,6 +9601,39 @@ mod tests {
         let series = vec![("exp-01".to_string(), vec![(0.0, 2.5), (50.0, 1.1), (100.0, 0.4)])];
         let svg = render_plot_svg("train/loss", "step", &series, &get_theme("paper"));
         assert!(svg.starts_with("<svg ") && svg.contains("<polyline ") && svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
+    fn drag_zoom_bounds_mapping_and_stack() {
+        let rect = Rect { x: 10, y: 5, width: 21, height: 11 };
+        let ((nx0, nx1), (ny0, ny1)) = drag_cells_to_bounds(
+            rect,
+            (0.0, 100.0),
+            (0.0, 10.0),
+            15, // 25% of width
+            7,  // 20% from top -> y = 8.0
+            25, // 75% of width
+            13, // 80% from top -> y = 2.0
+        );
+        assert!((nx0 - 25.0).abs() < 1e-6);
+        assert!((nx1 - 75.0).abs() < 1e-6);
+        assert!((ny0 - 2.0).abs() < 1e-6);
+        assert!((ny1 - 8.0).abs() < 1e-6);
+
+        let mut pane = PlotPane::new("train/loss".into(), XAxis::Step);
+        assert!(pane.zoom_stack.is_empty());
+        pane.zoom_stack.push((pane.x_range, pane.y_range));
+        pane.x_range = Some((nx0, nx1));
+        pane.y_range = Some((ny0, ny1));
+        pane.zoom_stack.push((pane.x_range, pane.y_range));
+        pane.x_range = Some((40.0, 60.0));
+        pane.y_range = Some((4.0, 6.0));
+        let (px, py) = pane.zoom_stack.pop().unwrap();
+        assert_eq!(px, Some((nx0, nx1)));
+        assert_eq!(py, Some((ny0, ny1)));
+        let (rx, ry) = pane.zoom_stack.pop().unwrap();
+        assert_eq!(rx, None);
+        assert_eq!(ry, None);
     }
 
     #[test]
