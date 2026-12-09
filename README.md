@@ -26,7 +26,7 @@ with tinytrack.init(project="gpt-tiny", id="exp-42", config={"lr": 3e-4, "bs": 6
     run.summary({"best_val_loss": best_val})
 ```
 
-Launch the interactive terminal harness (`/` slash commands with inline ghost-text autocomplete, smooth Kitty Graphics / Braille plots, `/select` filtering, themes, and W&B/SwanLab converters):
+Launch the interactive terminal harness (`/` slash commands with inline ghost-text autocomplete, smooth Kitty Graphics / Braille plots, `/filter` filtering, themes, and W&B/SwanLab converters):
 
 ```bash
 tt                                                    # interactive TUI (local ./runs)
@@ -56,7 +56,7 @@ tt ui --ssh user@cluster --dir /shared/runs
 
 ### Why tinytrack
 
-- **Terminal-first.** Interactive `tt` harness with smooth 2px anti-aliased Kitty Graphics plots (auto-enabled on Ghostty/Kitty/WezTerm, Braille fallback), inline `/` ghost-text autocomplete, `/select` config/tag/regex filtering, and customizable JSON themes.
+- **Terminal-first.** Interactive `tt` harness with smooth 2px anti-aliased Kitty Graphics plots (auto-enabled on Ghostty/Kitty/WezTerm, Braille fallback), inline `/` ghost-text autocomplete, `/filter` config/tag/regex filtering, and customizable JSON themes.
 - **Filesystem-simple, cluster-safe.** Append-only single-writer files — zero SQLite locks, safe on NFS, Lustre, GPFS, and local SSDs.
 - **Encrypted at rest.** Per-file XChaCha20-Poly1305 + keyed BLAKE3 folder hashing; torn writes from `SIGKILL` recover cleanly.
 - **No preemption sawtooths.** Resuming `id="exp-42"` appends a new attempt and stitches curves automatically (last-attempt-wins).

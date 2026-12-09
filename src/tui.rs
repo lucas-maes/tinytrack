@@ -48,7 +48,7 @@ const BITMAP_LOGO: [&str; 5] = [
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/ls", "Show workspace / runs"),
-    ("/select", "Select runs: /select <all|none|tag:..|key=val|pat|+|-..>"),
+    ("/filter", "Filter runs: /filter <all|none|tag:..|key=val|pat|+|-..>"),
     ("/show", "Inspect run: /show <run>"),
     ("/plot", "Zoom metric plot: /plot <metric>"),
     ("/newplot", "Add custom plot pane: /newplot <y> [x]"),
@@ -366,9 +366,9 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
 
     match cmd.as_str() {
         "ls" | "runs" => Ok(SlashCmd::Ls),
-        "select" => {
+        "filter" | "select" => {
             if rest.is_empty() {
-                Err("usage: /select <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into())
+                Err("usage: /filter <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into())
             } else {
                 Ok(SlashCmd::Select(rest.into()))
             }
@@ -479,7 +479,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
 fn cmd_takes_args(cmd: &str) -> bool {
     matches!(
         cmd,
-        "/select"
+        "/filter"
+            | "/select"
             | "/show"
             | "/plot"
             | "/newplot"
@@ -656,7 +657,7 @@ pub(crate) fn apply_select_expr(
 ) -> Result<usize, String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
-        return Err("usage: /select <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into());
+        return Err("usage: /filter <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into());
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "all" | "*" => {
@@ -748,7 +749,7 @@ pub(crate) fn autocomplete_with_meta(
                 .map(|o| Suggestion { text: format!("/xaxis {o}"), desc: "x-axis".into() })
                 .collect()
         }
-        "/select" => {
+        "/filter" | "/select" => {
             let raw_arg = cur_arg(1);
             let (sign, body) = if let Some(b) = raw_arg.strip_prefix('+') {
                 ("+", b)
@@ -782,7 +783,7 @@ pub(crate) fn autocomplete_with_meta(
                     v_lc.starts_with(&raw_arg.to_ascii_lowercase()) || body_lc.contains(&p)
                 })
                 .take(6)
-                .map(|(val, desc)| Suggestion { text: format!("/select {val}"), desc })
+                .map(|(val, desc)| Suggestion { text: format!("{cmd} {val}"), desc })
                 .collect()
         }
         "/show" => {
@@ -4285,8 +4286,10 @@ mod tests {
         assert_eq!(apply_select_expr(&runs, &mut sel, "none").unwrap(), 0);
 
         // Autocomplete includes tags, projects, status, and config keys
+        assert_eq!(parse_slash_command("/filter tag:prod").unwrap(), SlashCmd::Select("tag:prod".into()));
+        assert_eq!(parse_slash_command("/select tag:prod").unwrap(), SlashCmd::Select("tag:prod".into()));
         let sugs = autocomplete_with_meta(
-            "/select ",
+            "/filter ",
             &[],
             &[],
             &[],
@@ -4294,10 +4297,10 @@ mod tests {
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
         );
-        assert!(sugs.iter().any(|s| s.text == "/select all"));
-        assert!(sugs.iter().any(|s| s.text == "/select tag:prod"));
+        assert!(sugs.iter().any(|s| s.text == "/filter all"));
+        assert!(sugs.iter().any(|s| s.text == "/filter tag:prod"));
         let cfg_sugs = autocomplete_with_meta(
-            "/select lr",
+            "/filter lr",
             &[],
             &[],
             &[],
@@ -4305,6 +4308,6 @@ mod tests {
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
         );
-        assert_eq!(cfg_sugs[0].text, "/select lr=");
+        assert_eq!(cfg_sugs[0].text, "/filter lr=");
     }
 }

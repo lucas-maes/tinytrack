@@ -39,7 +39,7 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 | Command | Description |
 | --- | --- |
 | `/ls` (or `/runs`) | Switch to the navigable Runs list |
-| `/select <expr>` | Multi-select runs by `all`, `none`, `tag:...`, `project:...`, `status:...`, config comparisons (`lr=3e-4`, `batch_size>=512`), glob/regex, or `+expr`/`-expr` deltas |
+| `/filter <expr>` | Multi-select runs by `all`, `none`, `tag:...`, `project:...`, `status:...`, config comparisons (`lr=3e-4`, `batch_size>=512`), glob/regex, or `+expr`/`-expr` deltas |
 | `/show <run>` | Inspect a single run's config, summary, and metric sparklines |
 | `/plot <metric>` | Open high-res multi-run chart (autocompletes metrics) |
 | `/render <auto\|kitty\|braille\|halfblock>` | Choose plot renderer (smooth 2px anti-aliased Kitty Graphics auto-enabled on Ghostty/Kitty/WezTerm; Braille fallback) |
