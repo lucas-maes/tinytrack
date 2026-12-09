@@ -2185,6 +2185,7 @@ enum PendingMediaSource {
 struct MediaPromptState {
     source: PendingMediaSource,
     never_ask: bool,
+    focus: u8,
     prev_mode: Mode,
 }
 
@@ -2912,6 +2913,7 @@ impl App {
                     self.media_prompt = Some(MediaPromptState {
                         source: src,
                         never_ask: false,
+                        focus: 1,
                         prev_mode,
                     });
                     self.mode = Mode::MediaPrompt;
@@ -5637,12 +5639,60 @@ impl App {
                 _ => {}
             },
             Mode::MediaPrompt => match key.code {
-                KeyCode::Char(' ') => {
+                KeyCode::Up | KeyCode::Char('k') => {
                     if let Some(ref mut p) = self.media_prompt {
-                        p.never_ask = !p.never_ask;
+                        p.focus = 0;
                     }
                 }
-                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Enter => {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        if p.focus == 0 {
+                            p.focus = 1;
+                        }
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        if p.focus > 0 {
+                            p.focus = if p.focus <= 1 { 3 } else { p.focus - 1 };
+                        }
+                    }
+                }
+                KeyCode::Right => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        p.focus = if p.focus == 0 {
+                            1
+                        } else if p.focus >= 3 {
+                            1
+                        } else {
+                            p.focus + 1
+                        };
+                    }
+                }
+                KeyCode::Tab => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        p.focus = (p.focus + 1) % 4;
+                    }
+                }
+                KeyCode::BackTab => {
+                    if let Some(ref mut p) = self.media_prompt {
+                        p.focus = (p.focus + 3) % 4;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let cur = self.media_prompt.as_ref().map(|p| p.focus).unwrap_or(1);
+                    match cur {
+                        0 => {
+                            if let Some(ref mut p) = self.media_prompt {
+                                p.never_ask = !p.never_ask;
+                            }
+                        }
+                        1 => self.resolve_media_prompt(Some(false)),
+                        2 => self.resolve_media_prompt(Some(true)),
+                        _ => self.resolve_media_prompt(None),
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
                     self.resolve_media_prompt(Some(false));
                 }
                 KeyCode::Char('l') | KeyCode::Char('L') => {
@@ -5715,6 +5765,18 @@ impl App {
             height: chunks[2].height,
         };
         if self.help_open {
+            let underlay = match self.mode {
+                Mode::Home => Mode::Home,
+                Mode::Fullscreen(i) => Mode::Fullscreen(i),
+                Mode::ConfigTable { row, col_scroll, diff_only } => Mode::ConfigTable { row, col_scroll, diff_only },
+                Mode::RunDetail { ref run_dir, scroll, from_table } => {
+                    Mode::RunDetail { run_dir: run_dir.clone(), scroll, from_table }
+                }
+                Mode::Media => Mode::Media,
+                _ if self.runs.is_empty() => Mode::Home,
+                _ => Mode::Workspace,
+            };
+            self.draw_backdrop_underlay(f, body_area, underlay);
             self.draw_help(f, body_area);
         } else {
             match self.mode.clone() {
@@ -5729,11 +5791,37 @@ impl App {
                 }
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
                 Mode::Media => self.draw_media(f, body_area),
-                Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
+                Mode::ThemePicker { themes, idx, .. } => {
+                    let underlay = self.theme_prev_mode.clone().unwrap_or_else(|| {
+                        if self.runs.is_empty() { Mode::Home } else { Mode::Workspace }
+                    });
+                    self.draw_backdrop_underlay(f, body_area, underlay);
+                    self.draw_theme_picker(f, body_area, &themes, idx);
+                }
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
-                Mode::ErrorModal { scroll } => self.draw_error_modal(f, body_area, scroll),
-                Mode::MediaPrompt => self.draw_media_prompt(f, body_area),
-                Mode::SshAuth => self.draw_ssh_auth(f, body_area),
+                Mode::ErrorModal { scroll } => {
+                    let underlay = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                    self.draw_backdrop_underlay(f, body_area, underlay);
+                    self.draw_error_modal(f, body_area, scroll);
+                }
+                Mode::MediaPrompt => {
+                    let underlay = self
+                        .media_prompt
+                        .as_ref()
+                        .map(|p| p.prev_mode.clone())
+                        .unwrap_or_else(|| if self.runs.is_empty() { Mode::Home } else { Mode::Workspace });
+                    self.draw_backdrop_underlay(f, body_area, underlay);
+                    self.draw_media_prompt(f, body_area);
+                }
+                Mode::SshAuth => {
+                    let underlay = self
+                        .ssh_auth
+                        .as_ref()
+                        .map(|m| m.prev_mode.clone())
+                        .unwrap_or_else(|| if self.runs.is_empty() { Mode::Home } else { Mode::Workspace });
+                    self.draw_backdrop_underlay(f, body_area, underlay);
+                    self.draw_ssh_auth(f, body_area);
+                }
             }
         }
 
@@ -7739,17 +7827,52 @@ impl App {
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)).block(block), area);
     }
 
+    fn draw_backdrop_underlay(&mut self, f: &mut Frame, area: Rect, underlay: Mode) {
+        match underlay {
+            Mode::Home => self.draw_home(f, area),
+            Mode::Fullscreen(idx) => self.draw_fullscreen(f, area, idx),
+            Mode::ConfigTable { row, col_scroll, diff_only } => {
+                self.draw_config_table(f, area, row, col_scroll, diff_only);
+            }
+            Mode::RunDetail { run_dir, scroll, from_table } => {
+                self.draw_run_detail(f, area, &run_dir, scroll, from_table);
+            }
+            Mode::Media => self.draw_media(f, area),
+            _ => self.draw_workspace(f, area),
+        }
+        self.hits = Hitboxes::default();
+        self.kitty_plots.clear();
+        self.kitty_media = None;
+        self.kitty_media_thumbs.clear();
+        dim_backdrop(f.buffer_mut(), area, self.theme.canvas_bg);
+    }
+
     fn draw_theme_picker(&mut self, f: &mut Frame, area: Rect, themes: &[Theme], idx: usize) {
+        let box_w = ((area.width as usize * 80) / 100)
+            .max(48)
+            .min(area.width as usize) as u16;
+        let box_h = ((area.height as usize * 80) / 100)
+            .max(12)
+            .min(area.height as usize) as u16;
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
         let block = Block::default()
             .title(Span::styled(
-                format!("  Themes ({})  ↑↓ live preview  Enter save  Esc cancel  ", themes.len()),
+                format!(" Themes ({})  ↑↓ live preview  Enter save  Esc cancel ", themes.len()),
                 Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
             ))
-            .borders(Borders::NONE)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_focus_bg));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let inner = block.inner(card);
+        f.render_widget(block, card);
 
         let parts = RLayout::default()
             .direction(Direction::Vertical)
@@ -8023,6 +8146,7 @@ impl App {
             return;
         };
         let never_ask = prompt.never_ask;
+        let focus = prompt.focus;
         let box_w = area.width.min(68).max(40);
         let box_h = area.height.min(12).max(10);
         let card = Rect {
@@ -8066,27 +8190,43 @@ impl App {
             parts[0],
         );
 
+        let cb_focused = focus == 0;
         let box_ch = if never_ask { "[■]" } else { "[ ]" };
         let cb_line = Line::from(vec![
             Span::styled(
+                if cb_focused { "▎ " } else { "  " },
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
                 format!("{box_ch} "),
                 Style::default()
-                    .fg(if never_ask { self.theme.accent } else { self.theme.muted })
+                    .fg(if never_ask || cb_focused { self.theme.accent } else { self.theme.muted })
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("Never ask again", Style::default().fg(self.theme.fg)),
-            Span::styled("  (Space or click)", Style::default().fg(self.theme.muted)),
+            Span::styled(
+                "Never ask again",
+                if cb_focused {
+                    Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.fg)
+                },
+            ),
+            Span::styled("  (↑↓/Tab navigate  Space toggle)", Style::default().fg(self.theme.muted)),
         ]);
         self.hits.buttons.push((ActionBtn::MediaPromptToggle, parts[2]));
         f.render_widget(
-            Paragraph::new(cb_line).style(Style::default().bg(self.theme.surface_focus_bg)),
+            Paragraph::new(cb_line).style(Style::default().bg(if cb_focused {
+                self.theme.row_hi_bg
+            } else {
+                self.theme.surface_focus_bg
+            })),
             parts[2],
         );
 
         let pill_defs = vec![
-            (ActionBtn::MediaPromptSkip, " [s] Skip media (faster) ".into(), true),
-            (ActionBtn::MediaPromptLoad, " [l] Load media ".into(), false),
-            (ActionBtn::MediaPromptCancel, " [Esc] Cancel ".into(), false),
+            (ActionBtn::MediaPromptSkip, " [s] Skip media (faster) ".into(), focus == 1),
+            (ActionBtn::MediaPromptLoad, " [l] Load media ".into(), focus == 2),
+            (ActionBtn::MediaPromptCancel, " [Esc] Cancel ".into(), focus == 3),
         ];
         let pills = layout_action_pills(parts[4], &pill_defs);
         for (act, lbl, active, r) in pills {
@@ -8351,27 +8491,42 @@ impl App {
             ]));
         }
 
-        let inner_h = area.height.saturating_sub(2) as usize;
+        let box_w = ((area.width as usize * 86) / 100)
+            .max(56)
+            .min(area.width as usize) as u16;
+        let box_h = ((area.height as usize * 84) / 100)
+            .max(14)
+            .min(area.height as usize) as u16;
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
+        let inner_h = card.height.saturating_sub(4) as usize;
         let max_scroll = lines.len().saturating_sub(inner_h.max(1));
         self.help_scroll = self.help_scroll.min(max_scroll);
 
         let title = if max_scroll > 0 {
             format!(
-                "  tinytrack Help ({}/{})  ↑↓/wheel scroll  Esc/?/q close  ",
+                " tinytrack Help ({}/{})  ↑↓/wheel scroll  Esc/?/q close ",
                 self.help_scroll + 1,
                 max_scroll + 1
             )
         } else {
-            "  tinytrack Help (Esc/?/q to close)  ".into()
+            " tinytrack Help (Esc/?/q to close) ".into()
         };
         let block = Block::default()
             .title(Span::styled(title, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
-            .borders(Borders::NONE)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_focus_bg));
         f.render_widget(
             Paragraph::new(lines).scroll((self.help_scroll as u16, 0)).block(block),
-            area,
+            card,
         );
     }
 
@@ -8483,6 +8638,34 @@ fn series_bounds(series: &[(String, Vec<(f64, f64)>)]) -> (f64, f64, f64, f64) {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop_remote_pull();
+    }
+}
+
+fn blend_toward_rgb(c: Color, (tr, tg, tb): (u8, u8, u8)) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            ((r as u16 * 4 + tr as u16 * 6) / 10) as u8,
+            ((g as u16 * 4 + tg as u16 * 6) / 10) as u8,
+            ((b as u16 * 4 + tb as u16 * 6) / 10) as u8,
+        ),
+        other => other,
+    }
+}
+
+fn dim_backdrop(buf: &mut ratatui::buffer::Buffer, area: Rect, canvas_bg: Color) {
+    let target = match canvas_bg {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (12, 12, 14),
+    };
+    let x_end = area.x.saturating_add(area.width).min(buf.area.x.saturating_add(buf.area.width));
+    let y_end = area.y.saturating_add(area.height).min(buf.area.y.saturating_add(buf.area.height));
+    for y in area.y..y_end {
+        for x in area.x..x_end {
+            let cell = &mut buf[(x, y)];
+            cell.set_fg(blend_toward_rgb(cell.fg, target));
+            cell.set_bg(blend_toward_rgb(cell.bg, target));
+            cell.modifier.insert(Modifier::DIM);
+        }
     }
 }
 
