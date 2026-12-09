@@ -5,7 +5,7 @@
   <img alt="tinytrack" src="assets/logo.svg" height="72">
 </picture>
 
-<p>fast deep learning experiment tracker CLI</p>
+<p>fast open-source deep learning experiment tracker CLI</p>
 
 <img alt="tinytrack terminal UI" src="assets/cli.gif" width="840">
 
