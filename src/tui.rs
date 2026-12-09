@@ -57,7 +57,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/diff", "Compare selected runs"),
     ("/ema", "Set EMA smoothing: /ema <0.0..0.99>"),
     ("/preempted", "Toggle preempted tails"),
-    ("/render", "Plot marker: /render <braille|halfblock>"),
+    ("/render", "Plot renderer: /render <auto|kitty|braille|halfblock>"),
     ("/theme", "List or switch theme: /theme [name]"),
     ("/config", "Show persisted options & themes dir"),
     ("/set", "Persist option: /set <key> <val>"),
@@ -156,25 +156,41 @@ pub(crate) fn grid_move(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RenderMarker {
+pub(crate) enum RenderMode {
+    Auto,
+    Kitty,
     Braille,
     HalfBlock,
 }
 
-impl RenderMarker {
-    fn to_marker(self) -> Marker {
+impl RenderMode {
+    fn label(self) -> &'static str {
         match self {
-            RenderMarker::Braille => Marker::Braille,
-            RenderMarker::HalfBlock => Marker::HalfBlock,
+            RenderMode::Auto => "auto",
+            RenderMode::Kitty => "kitty",
+            RenderMode::Braille => "braille",
+            RenderMode::HalfBlock => "halfblock",
         }
     }
 
-    fn label(self) -> &'static str {
+    fn chart_marker(self) -> Marker {
         match self {
-            RenderMarker::Braille => "braille",
-            RenderMarker::HalfBlock => "halfblock",
+            RenderMode::HalfBlock => Marker::HalfBlock,
+            _ => Marker::Braille,
         }
     }
+}
+
+fn detect_kitty_graphics() -> bool {
+    if env::var("KITTY_WINDOW_ID").map(|v| !v.is_empty()).unwrap_or(false) {
+        return true;
+    }
+    let tp = env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+    if tp.contains("ghostty") || tp.contains("wezterm") || tp.contains("kitty") {
+        return true;
+    }
+    let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    term.contains("kitty") || term.contains("ghostty")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +249,7 @@ pub(crate) enum SlashCmd {
     Diff,
     Ema(f64),
     Preempted,
-    Render(RenderMarker),
+    Render(RenderMode),
     Theme(Option<String>),
     Config,
     Set { key: String, val: String },
@@ -298,9 +314,11 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         }
         "preempted" => Ok(SlashCmd::Preempted),
         "render" => match rest.to_ascii_lowercase().as_str() {
-            "braille" => Ok(SlashCmd::Render(RenderMarker::Braille)),
-            "halfblock" | "block" | "plain" | "line" => Ok(SlashCmd::Render(RenderMarker::HalfBlock)),
-            _ => Err("usage: /render <plain|halfblock|braille>".into()),
+            "auto" => Ok(SlashCmd::Render(RenderMode::Auto)),
+            "kitty" | "pixel" | "pixels" => Ok(SlashCmd::Render(RenderMode::Kitty)),
+            "braille" => Ok(SlashCmd::Render(RenderMode::Braille)),
+            "halfblock" | "block" | "plain" | "line" => Ok(SlashCmd::Render(RenderMode::HalfBlock)),
+            _ => Err("usage: /render <auto|kitty|braille|halfblock>".into()),
         },
         "theme" => Ok(SlashCmd::Theme(if rest.is_empty() { None } else { Some(rest.into()) })),
         "config" => Ok(SlashCmd::Config),
@@ -448,10 +466,10 @@ pub(crate) fn autocomplete(
         }
         "/render" => {
             let p = cur_arg(1).to_ascii_lowercase();
-            ["braille", "halfblock"]
+            ["auto", "kitty", "braille", "halfblock"]
                 .iter()
                 .filter(|m| m.starts_with(&p))
-                .map(|m| Suggestion { text: format!("/render {m}"), desc: "marker".into() })
+                .map(|m| Suggestion { text: format!("/render {m}"), desc: "renderer".into() })
                 .collect()
         }
         "/set" => {
@@ -530,6 +548,10 @@ pub(crate) fn autocomplete(
 
 struct ThemeColors {
     name: String,
+    canvas_rgb: (u8, u8, u8),
+    grid_rgb: (u8, u8, u8),
+    axis_rgb: (u8, u8, u8),
+    palette_rgb: Vec<(u8, u8, u8)>,
     canvas_bg: Color,
     surface_bg: Color,
     surface_focus_bg: Color,
@@ -559,6 +581,10 @@ impl ThemeColors {
         if no_color {
             return Self {
                 name: t.name.clone(),
+                canvas_rgb: (18, 18, 18),
+                grid_rgb: (36, 36, 36),
+                axis_rgb: (72, 72, 72),
+                palette_rgb: DARK_TERM_PALETTE.to_vec(),
                 canvas_bg: Color::Reset,
                 surface_bg: Color::Reset,
                 surface_focus_bg: Color::Reset,
@@ -582,23 +608,33 @@ impl ThemeColors {
             let (r, g, b) = parse_hex_rgb(hex).unwrap_or(fb);
             Color::Rgb(r, g, b)
         };
-        let parsed_pal: Vec<Color> = t
-            .palette
-            .iter()
-            .filter_map(|h| parse_hex_rgb(h))
-            .map(|(r, g, b)| Color::Rgb(r, g, b))
-            .collect();
-        let palette = if !parsed_pal.is_empty() {
-            parsed_pal
+        let parsed_rgb: Vec<(u8, u8, u8)> = t.palette.iter().filter_map(|h| parse_hex_rgb(h)).collect();
+        let palette_rgb = if !parsed_rgb.is_empty() {
+            parsed_rgb
         } else if is_light {
-            PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
+            PALETTE.to_vec()
         } else {
-            DARK_TERM_PALETTE.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect()
+            DARK_TERM_PALETTE.to_vec()
         };
+        let palette: Vec<Color> = palette_rgb.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect();
         let is_midnight = t.name.eq_ignore_ascii_case("midnight");
         let base = if is_midnight { (18, 18, 18) } else { bg_rgb };
+        let grid_rgb = if is_light {
+            (base.0.saturating_sub(22), base.1.saturating_sub(22), base.2.saturating_sub(22))
+        } else {
+            (base.0.saturating_add(18), base.1.saturating_add(20), base.2.saturating_add(24))
+        };
+        let axis_rgb = if is_light {
+            (base.0.saturating_sub(68), base.1.saturating_sub(68), base.2.saturating_sub(68))
+        } else {
+            (base.0.saturating_add(50), base.1.saturating_add(54), base.2.saturating_add(62))
+        };
         Self {
             name: t.name.clone(),
+            canvas_rgb: base,
+            grid_rgb,
+            axis_rgb,
+            palette_rgb,
             canvas_bg: Color::Rgb(base.0, base.1, base.2),
             surface_bg: if is_midnight {
                 Color::Rgb(18, 18, 18)
@@ -654,6 +690,10 @@ impl ThemeColors {
         self.palette[idx % self.palette.len()]
     }
 
+    fn series_rgb(&self, idx: usize) -> (u8, u8, u8) {
+        self.palette_rgb[idx % self.palette_rgb.len()]
+    }
+
     fn status_color(&self, status: &str) -> Color {
         match status {
             "running" => self.green,
@@ -662,6 +702,169 @@ impl ThemeColors {
             _ => self.muted,
         }
     }
+}
+
+pub(crate) struct RgbaCanvas {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u8>,
+}
+
+impl RgbaCanvas {
+    pub(crate) fn new(width: usize, height: usize, bg: (u8, u8, u8)) -> Self {
+        let (w, h) = (width.max(4), height.max(4));
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for _ in 0..(w * h) {
+            pixels.extend_from_slice(&[bg.0, bg.1, bg.2, 255]);
+        }
+        Self { width: w, height: h, pixels }
+    }
+
+    fn blend_px(&mut self, x: isize, y: isize, rgb: (u8, u8, u8), alpha: f32) {
+        if x < 0 || y < 0 || x >= self.width as isize || y >= self.height as isize || alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let idx = (y as usize * self.width + x as usize) * 4;
+        let inv = 1.0 - a;
+        self.pixels[idx] = (rgb.0 as f32 * a + self.pixels[idx] as f32 * inv).round() as u8;
+        self.pixels[idx + 1] = (rgb.1 as f32 * a + self.pixels[idx + 1] as f32 * inv).round() as u8;
+        self.pixels[idx + 2] = (rgb.2 as f32 * a + self.pixels[idx + 2] as f32 * inv).round() as u8;
+        self.pixels[idx + 3] = 255;
+    }
+
+    fn hline(&mut self, y: usize, rgb: (u8, u8, u8)) {
+        for x in 0..self.width {
+            self.blend_px(x as isize, y as isize, rgb, 1.0);
+        }
+    }
+
+    fn vline(&mut self, x: usize, rgb: (u8, u8, u8)) {
+        for y in 0..self.height {
+            self.blend_px(x as isize, y as isize, rgb, 1.0);
+        }
+    }
+
+    /// Smooth 2px anti-aliased line segment using distance-to-segment coverage.
+    pub(crate) fn draw_aa_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: (u8, u8, u8), radius: f32) {
+        let pad = (radius + 1.5).ceil() as isize;
+        let min_x = (x0.min(x1).floor() as isize - pad).max(0);
+        let max_x = (x0.max(x1).ceil() as isize + pad).min(self.width as isize - 1);
+        let min_y = (y0.min(y1).floor() as isize - pad).max(0);
+        let max_y = (y0.max(y1).ceil() as isize + pad).min(self.height as isize - 1);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len_sq = dx * dx + dy * dy;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let (fx, fy) = (px as f32, py as f32);
+                let t = if len_sq > 1e-6 {
+                    (((fx - x0) * dx + (fy - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = ((fx - (x0 + t * dx)).powi(2) + (fy - (y0 + t * dy)).powi(2)).sqrt();
+                let cov = (radius + 0.65 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, rgb, cov);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub(crate) fn kitty_transmit_rgba(
+    rgba: &[u8],
+    px_w: usize,
+    px_h: usize,
+    cols: usize,
+    rows: usize,
+) -> String {
+    let b64 = base64_encode(rgba);
+    let bytes = b64.as_bytes();
+    let mut out = String::with_capacity(b64.len() + 128);
+    let mut offset = 0;
+    let mut first = true;
+    while offset < bytes.len() {
+        let end = (offset + 4096).min(bytes.len());
+        let more = usize::from(end < bytes.len());
+        let chunk = std::str::from_utf8(&bytes[offset..end]).unwrap_or("");
+        if first {
+            out.push_str(&format!(
+                "\x1b_Ga=T,f=32,s={px_w},v={px_h},c={cols},r={rows},q=2,C=1,m={more};{chunk}\x1b\\"
+            ));
+            first = false;
+        } else {
+            out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
+        }
+        offset = end;
+    }
+    out
+}
+
+struct KittyPlot {
+    rect: Rect,
+    series: Vec<(String, Vec<(f64, f64)>)>,
+    bounds: (f64, f64, f64, f64),
+}
+
+fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
+    let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
+    let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
+    let mut cv = RgbaCanvas::new(px_w, px_h, theme.canvas_rgb);
+    for frac in [0.25f32, 0.50, 0.75] {
+        let gy = ((px_h - 1) as f32 * frac).round() as usize;
+        cv.hline(gy, theme.grid_rgb);
+    }
+    cv.vline(0, theme.axis_rgb);
+    cv.hline(px_h - 1, theme.axis_rgb);
+
+    let (x_min, x_max, y_min, y_max) = kp.bounds;
+    let (pad_x, pad_y) = (4.0f32, 6.0f32);
+    let pw = (px_w as f32 - pad_x * 2.0).max(1.0);
+    let ph = (px_h as f32 - pad_y * 2.0).max(1.0);
+    for (idx, (_, pts)) in kp.series.iter().enumerate() {
+        let color = theme.series_rgb(idx);
+        let mut prev: Option<(f32, f32)> = None;
+        for &(xv, yv) in pts {
+            if !xv.is_finite() || !yv.is_finite() { continue; }
+            let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32).clamp(0.0, 1.0) * pw;
+            let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32).clamp(0.0, 1.0)) * ph;
+            if let Some((px, py)) = prev {
+                cv.draw_aa_line(px, py, x, y, color, 1.05);
+            } else {
+                cv.draw_aa_line(x, y, x, y, color, 1.5);
+            }
+            prev = Some((x, y));
+        }
+        if let Some((lx, ly)) = prev {
+            cv.draw_aa_line(lx, ly, lx, ly, color, 2.0);
+        }
+    }
+    (px_w, px_h, cv.pixels)
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -749,8 +952,11 @@ impl TermGuard {
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+        let _ = stdout.flush();
         let _ = execute!(
-            io::stdout(),
+            stdout,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
@@ -823,10 +1029,13 @@ struct App {
     mode: Mode,
     ema: f64,
     show_preempted: bool,
-    marker: RenderMarker,
+    render_mode: RenderMode,
+    kitty_supported: bool,
+    kitty_plots: Vec<KittyPlot>,
     cmd_mode: bool,
     cmd_buf: String,
     ac_idx: usize,
+    theme_preview_backup: Option<String>,
     help_open: bool,
     toast: Option<(String, bool, Instant)>,
     ui_url: Option<String>,
@@ -910,10 +1119,13 @@ impl App {
             mode: Mode::Home,
             ema,
             show_preempted,
-            marker: RenderMarker::HalfBlock,
+            render_mode: RenderMode::Auto,
+            kitty_supported: detect_kitty_graphics(),
+            kitty_plots: Vec::new(),
             cmd_mode: false,
             cmd_buf: String::new(),
             ac_idx: 0,
+            theme_preview_backup: None,
             help_open: false,
             toast: None,
             ui_url: None,
@@ -1290,6 +1502,34 @@ impl App {
         self.raw_theme = t.clone();
     }
 
+    fn restore_theme_preview(&mut self) {
+        if let Some(prev) = self.theme_preview_backup.take() {
+            let t = get_theme(&prev);
+            self.preview_theme(&t);
+        }
+    }
+
+    fn sync_ac_theme_preview(&mut self) {
+        let sugs = self.current_suggestions();
+        let target_name = sugs.get(self.ac_idx).and_then(|s| {
+            s.text
+                .strip_prefix("/theme ")
+                .or_else(|| s.text.strip_prefix("/set theme "))
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+        });
+        if let Some(name) = target_name {
+            if self.theme_preview_backup.is_none() {
+                self.theme_preview_backup = Some(self.theme.name.clone());
+            }
+            let t = get_theme(&name);
+            self.preview_theme(&t);
+        } else {
+            self.restore_theme_preview();
+        }
+    }
+
     fn apply_theme_by_name(&mut self, name: &str) -> Result<String, String> {
         let found = load_all_themes()
             .into_iter()
@@ -1439,8 +1679,15 @@ impl App {
                 self.set_toast(format!("Preempted tails: {}", if self.show_preempted { "shown" } else { "masked" }), false);
             }
             Ok(SlashCmd::Render(m)) => {
-                self.marker = m;
-                self.set_toast(format!("✓ Marker → {}", m.label()), false);
+                self.render_mode = m;
+                self.set_toast(
+                    format!(
+                        "✓ Renderer → {} ({})",
+                        m.label(),
+                        if self.use_kitty() { "kitty" } else { m.label() }
+                    ),
+                    false,
+                );
             }
             Ok(SlashCmd::Theme(None)) => {
                 let themes = load_all_themes();
@@ -1593,8 +1840,10 @@ impl App {
                             if s.text.ends_with(' ') || (!s.text.contains(' ') && cmd_takes_args(&s.text)) {
                                 self.cmd_buf = if s.text.ends_with(' ') { s.text.clone() } else { format!("{} ", s.text) };
                                 self.ac_idx = 0;
+                                self.sync_ac_theme_preview();
                             } else {
                                 let cmd = s.text.clone();
+                                self.theme_preview_backup = None;
                                 self.cmd_mode = false;
                                 self.cmd_buf.clear();
                                 self.ac_idx = 0;
@@ -1626,7 +1875,10 @@ impl App {
                         return;
                     }
                 }
-                self.cmd_mode = false;
+                if self.cmd_mode {
+                    self.cmd_mode = false;
+                    self.restore_theme_preview();
+                }
                 for &(btn, r) in &self.hits.buttons.clone() {
                     if rect_contains(r, x, y) {
                         self.trigger_action(btn);
@@ -1726,7 +1978,12 @@ impl App {
         }
         if self.cmd_mode {
             match key.code {
-                KeyCode::Esc => { self.cmd_mode = false; self.cmd_buf.clear(); self.ac_idx = 0; }
+                KeyCode::Esc => {
+                    self.cmd_mode = false;
+                    self.cmd_buf.clear();
+                    self.ac_idx = 0;
+                    self.restore_theme_preview();
+                }
                 KeyCode::Enter => {
                     let sugs = self.current_suggestions();
                     if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
@@ -1734,9 +1991,11 @@ impl App {
                             if cmd_takes_args(&s.text) {
                                 self.cmd_buf = format!("{} ", s.text);
                                 self.ac_idx = 0;
+                                self.sync_ac_theme_preview();
                                 return false;
                             }
                             let cmd = s.text.clone();
+                            self.theme_preview_backup = None;
                             self.cmd_mode = false;
                             self.cmd_buf.clear();
                             self.ac_idx = 0;
@@ -1744,9 +2003,11 @@ impl App {
                         } else if s.text.ends_with(' ') {
                             self.cmd_buf = s.text.clone();
                             self.ac_idx = 0;
+                            self.sync_ac_theme_preview();
                             return false;
                         } else {
                             let cmd = s.text.clone();
+                            self.theme_preview_backup = None;
                             self.cmd_mode = false;
                             self.cmd_buf.clear();
                             self.ac_idx = 0;
@@ -1754,6 +2015,7 @@ impl App {
                         }
                     }
                     let cmd = std::mem::take(&mut self.cmd_buf);
+                    self.theme_preview_backup = None;
                     self.cmd_mode = false;
                     self.ac_idx = 0;
                     return self.execute_slash(&cmd);
@@ -1766,19 +2028,35 @@ impl App {
                             self.cmd_buf.push(' ');
                         }
                         self.ac_idx = 0;
+                        self.sync_ac_theme_preview();
                     }
                 }
-                KeyCode::Up => self.ac_idx = self.ac_idx.saturating_sub(1),
+                KeyCode::Up => {
+                    self.ac_idx = self.ac_idx.saturating_sub(1);
+                    self.sync_ac_theme_preview();
+                }
                 KeyCode::Down => {
                     let len = self.current_suggestions().len();
-                    if len > 0 { self.ac_idx = (self.ac_idx + 1).min(len - 1); }
+                    if len > 0 {
+                        self.ac_idx = (self.ac_idx + 1).min(len - 1);
+                        self.sync_ac_theme_preview();
+                    }
                 }
                 KeyCode::Backspace => {
                     self.cmd_buf.pop();
                     self.ac_idx = 0;
-                    if self.cmd_buf.is_empty() { self.cmd_mode = false; }
+                    if self.cmd_buf.is_empty() {
+                        self.cmd_mode = false;
+                        self.restore_theme_preview();
+                    } else {
+                        self.sync_ac_theme_preview();
+                    }
                 }
-                KeyCode::Char(c) => { self.cmd_buf.push(c); self.ac_idx = 0; }
+                KeyCode::Char(c) => {
+                    self.cmd_buf.push(c);
+                    self.ac_idx = 0;
+                    self.sync_ac_theme_preview();
+                }
                 _ => {}
             }
             return false;
@@ -1943,10 +2221,21 @@ impl App {
         false
     }
 
+    fn use_kitty(&self) -> bool {
+        !self.theme.no_color
+            && !self.help_open
+            && match self.render_mode {
+                RenderMode::Auto => self.kitty_supported,
+                RenderMode::Kitty => true,
+                RenderMode::Braille | RenderMode::HalfBlock => false,
+            }
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.last_cols = area.width;
         self.hits = Hitboxes::default();
+        self.kitty_plots.clear();
 
         // Fill root canvas background cleanly
         f.render_widget(
@@ -2363,8 +2652,8 @@ impl App {
         }
     }
 
-    fn draw_plot_card(&self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
-        let series = self.collect_pane_series(pane, (area.width as usize) * 3);
+    fn draw_plot_card(&mut self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
+        let series = self.collect_pane_series(pane, (area.width as usize) * 4);
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
         let card_bg = self.theme.surface_bg;
         let border_col = if focused { self.theme.border_focus } else { self.theme.border };
@@ -2401,14 +2690,22 @@ impl App {
             );
             return;
         }
-        let (x_min, x_max, y_min, y_max) = series_bounds(&series);
+        let bounds = series_bounds(&series);
+        let (x_min, x_max, y_min, y_max) = bounds;
+        if self.use_kitty() {
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            self.draw_kitty_axes_and_record(f, inner, series, bounds, 8, false);
+            return;
+        }
+        let marker = self.render_mode.chart_marker();
         let datasets: Vec<Dataset> = series
             .iter()
             .enumerate()
             .map(|(i, (name, pts))| {
                 Dataset::default()
                     .name(truncate(name, 14))
-                    .marker(self.marker.to_marker())
+                    .marker(marker)
                     .graph_type(GraphType::Line)
                     .style(Style::default().fg(self.theme.series(i)))
                     .data(pts)
@@ -2434,6 +2731,77 @@ impl App {
                     ]),
             );
         f.render_widget(chart, area);
+    }
+
+    fn draw_kitty_axes_and_record(
+        &mut self,
+        f: &mut Frame,
+        inner: Rect,
+        series: Vec<(String, Vec<(f64, f64)>)>,
+        bounds: (f64, f64, f64, f64),
+        y_col_w: u16,
+        show_mid_x: bool,
+    ) {
+        if inner.width <= y_col_w + 6 || inner.height < 4 {
+            return;
+        }
+        let vparts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(1)])
+            .split(inner);
+        let top = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(y_col_w), Constraint::Min(6)])
+            .split(vparts[0]);
+        let bot = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(y_col_w), Constraint::Min(6)])
+            .split(vparts[1]);
+
+        let (x_min, x_max, y_min, y_max) = bounds;
+        let h = top[0].height as usize;
+        let mid_r = h / 2;
+        let mut y_lines = Vec::with_capacity(h);
+        for r in 0..h {
+            let lbl = if r == 0 {
+                fmt_num(y_max)
+            } else if r + 1 == h {
+                fmt_num(y_min)
+            } else if r == mid_r && h >= 5 {
+                fmt_num((y_min + y_max) * 0.5)
+            } else {
+                String::new()
+            };
+            y_lines.push(Line::from(Span::styled(
+                format!("{lbl:>w$} ", w = (y_col_w.saturating_sub(1)) as usize),
+                Style::default().fg(self.theme.muted),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(y_lines).style(Style::default().bg(self.theme.surface_bg)),
+            top[0],
+        );
+
+        let xw = bot[1].width as usize;
+        let xl = fmt_num(x_min);
+        let xr = fmt_num(x_max);
+        let x_text = if show_mid_x && xw >= xl.len() + xr.len() + 12 {
+            let xm = fmt_num((x_min + x_max) * 0.5);
+            let rem = xw.saturating_sub(xl.len() + xm.len() + xr.len());
+            let left_g = rem / 2;
+            let right_g = rem - left_g;
+            format!("{xl}{}{xm}{}{xr}", " ".repeat(left_g), " ".repeat(right_g))
+        } else {
+            let gap = xw.saturating_sub(xl.len() + xr.len());
+            format!("{xl}{}{xr}", " ".repeat(gap))
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(x_text, Style::default().fg(self.theme.muted))))
+                .style(Style::default().bg(self.theme.surface_bg)),
+            bot[1],
+        );
+
+        self.kitty_plots.push(KittyPlot { rect: top[1], series, bounds });
     }
 
     fn draw_fullscreen(&mut self, f: &mut Frame, area: Rect, idx: usize) {
@@ -2490,43 +2858,8 @@ impl App {
                 parts[1],
             );
         } else {
-            let (x_min, x_max, y_min, y_max) = series_bounds(&series);
-            let datasets: Vec<Dataset> = series
-                .iter()
-                .enumerate()
-                .map(|(i, (name, pts))| {
-                    Dataset::default()
-                        .name(truncate(name, 16))
-                        .marker(self.marker.to_marker())
-                        .graph_type(GraphType::Line)
-                        .style(Style::default().fg(self.theme.series(i)))
-                        .data(pts)
-                })
-                .collect();
-            let chart = Chart::new(datasets)
-                .style(Style::default().bg(bg))
-                .x_axis(
-                    Axis::default()
-                        .style(Style::default().fg(self.theme.muted))
-                        .bounds([x_min, x_max])
-                        .labels(vec![
-                            Span::raw(fmt_num(x_min)),
-                            Span::raw(fmt_num((x_min + x_max) * 0.5)),
-                            Span::raw(fmt_num(x_max)),
-                        ]),
-                )
-                .y_axis(
-                    Axis::default()
-                        .style(Style::default().fg(self.theme.muted))
-                        .bounds([y_min, y_max])
-                        .labels(vec![
-                            Span::raw(fmt_num(y_min)),
-                            Span::raw(fmt_num((y_min + y_max) * 0.5)),
-                            Span::raw(fmt_num(y_max)),
-                        ]),
-                );
-            f.render_widget(chart, parts[1]);
-
+            let bounds = series_bounds(&series);
+            let (x_min, x_max, y_min, y_max) = bounds;
             let mut leg_spans = vec![];
             for (i, (id, pts)) in series.iter().enumerate() {
                 let ls = pts.last().map(|p| p.1).unwrap_or(f64::NAN);
@@ -2536,6 +2869,46 @@ impl App {
                     format!("{}   ", fmt_num(ls)),
                     Style::default().fg(if i == 0 { self.theme.accent } else { self.theme.muted }),
                 ));
+            }
+            if self.use_kitty() {
+                self.draw_kitty_axes_and_record(f, parts[1], series, bounds, 10, true);
+            } else {
+                let marker = self.render_mode.chart_marker();
+                let datasets: Vec<Dataset> = series
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, pts))| {
+                        Dataset::default()
+                            .name(truncate(name, 16))
+                            .marker(marker)
+                            .graph_type(GraphType::Line)
+                            .style(Style::default().fg(self.theme.series(i)))
+                            .data(pts)
+                    })
+                    .collect();
+                let chart = Chart::new(datasets)
+                    .style(Style::default().bg(bg))
+                    .x_axis(
+                        Axis::default()
+                            .style(Style::default().fg(self.theme.muted))
+                            .bounds([x_min, x_max])
+                            .labels(vec![
+                                Span::raw(fmt_num(x_min)),
+                                Span::raw(fmt_num((x_min + x_max) * 0.5)),
+                                Span::raw(fmt_num(x_max)),
+                            ]),
+                    )
+                    .y_axis(
+                        Axis::default()
+                            .style(Style::default().fg(self.theme.muted))
+                            .bounds([y_min, y_max])
+                            .labels(vec![
+                                Span::raw(fmt_num(y_min)),
+                                Span::raw(fmt_num((y_min + y_max) * 0.5)),
+                                Span::raw(fmt_num(y_max)),
+                            ]),
+                    );
+                f.render_widget(chart, parts[1]);
             }
             f.render_widget(Paragraph::new(Line::from(leg_spans)), parts[2]);
         }
@@ -2826,8 +3199,11 @@ pub fn run_tui(
 
     loop {
         if let Some((spec, dir)) = app.pending_ssh.take() {
+            let mut stdout = io::stdout();
+            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+            let _ = stdout.flush();
             let _ = execute!(
-                io::stdout(),
+                stdout,
                 DisableMouseCapture,
                 DisableBracketedPaste,
                 LeaveAlternateScreen
@@ -2851,6 +3227,38 @@ pub fn run_tui(
         }
         if needs_draw {
             terminal.draw(|f| app.draw(f))?;
+            if app.kitty_supported || app.render_mode == RenderMode::Kitty {
+                let mut kbuf = String::with_capacity(4096);
+                kbuf.push_str("\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\");
+                for kp in &app.kitty_plots {
+                    if kp.rect.width < 6 || kp.rect.height < 3 {
+                        continue;
+                    }
+                    if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
+                        continue;
+                    }
+                    let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme);
+                    kbuf.push_str(&format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1));
+                    kbuf.push_str(&kitty_transmit_rgba(
+                        &rgba,
+                        px_w,
+                        px_h,
+                        kp.rect.width as usize,
+                        kp.rect.height as usize,
+                    ));
+                }
+                if app.cmd_mode {
+                    if let Some(ib) = app.hits.input_box {
+                        let cx = (ib.x + 4 + app.cmd_buf.chars().count() as u16)
+                            .min(ib.x + ib.width.saturating_sub(2));
+                        kbuf.push_str(&format!("\x1b[{};{}H", ib.y + 2, cx + 1));
+                    }
+                }
+                kbuf.push_str("\x1b[?2026l");
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(kbuf.as_bytes());
+                let _ = stdout.flush();
+            }
             needs_draw = false;
         }
         if event::poll(Duration::from_millis(80))? {
@@ -2892,8 +3300,10 @@ mod tests {
         assert_eq!(parse_slash_command("/xaxis time").unwrap(), SlashCmd::XAxis("time".into()));
         assert_eq!(parse_slash_command("/yaxis train/lr").unwrap(), SlashCmd::YAxis("train/lr".into()));
         assert_eq!(parse_slash_command("/rename Loss Curve").unwrap(), SlashCmd::Rename("Loss Curve".into()));
-        assert_eq!(parse_slash_command("/render halfblock").unwrap(), SlashCmd::Render(RenderMarker::HalfBlock));
-        assert_eq!(parse_slash_command("/render braille").unwrap(), SlashCmd::Render(RenderMarker::Braille));
+        assert_eq!(parse_slash_command("/render auto").unwrap(), SlashCmd::Render(RenderMode::Auto));
+        assert_eq!(parse_slash_command("/render kitty").unwrap(), SlashCmd::Render(RenderMode::Kitty));
+        assert_eq!(parse_slash_command("/render halfblock").unwrap(), SlashCmd::Render(RenderMode::HalfBlock));
+        assert_eq!(parse_slash_command("/render braille").unwrap(), SlashCmd::Render(RenderMode::Braille));
         assert_eq!(parse_slash_command("/export svg").unwrap(), SlashCmd::ExportPlot("svg".into()));
         assert_eq!(parse_slash_command("/export png").unwrap(), SlashCmd::ExportPlot("png".into()));
         assert_eq!(parse_slash_command("/theme nord").unwrap(), SlashCmd::Theme(Some("nord".into())));
@@ -2973,6 +3383,20 @@ mod tests {
         let dir = env::temp_dir().join(format!("tt-tui-theme-{}", std::process::id()));
         let src = SourceManager::new_local(dir, None, 3);
         let mut app = App::new(src, None, UserConfig::default());
+        let orig = app.theme.name.clone();
+        app.cmd_mode = true;
+        app.cmd_buf = "/theme ".into();
+        app.ac_idx = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let previewed = app.current_suggestions()[1]
+            .text
+            .strip_prefix("/theme ")
+            .unwrap()
+            .to_string();
+        assert_eq!(app.theme.name.to_ascii_lowercase(), previewed.to_ascii_lowercase());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.theme.name.to_ascii_lowercase(), orig.to_ascii_lowercase());
+
         app.cmd_mode = true;
         app.cmd_buf = "/theme ".into();
         app.ac_idx = 2;
@@ -2981,5 +3405,22 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.cmd_mode);
         assert_eq!(app.theme.name.to_ascii_lowercase(), expected_name.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn rgba_aa_line_rasterizer_and_kitty_chunking() {
+        let mut cv = RgbaCanvas::new(32, 32, (18, 18, 18));
+        cv.draw_aa_line(2.0, 2.0, 29.0, 29.0, (96, 165, 250), 1.05);
+        let mid = (15 * 32 + 15) * 4;
+        assert_eq!((cv.pixels[mid], cv.pixels[mid + 1], cv.pixels[mid + 2]), (96, 165, 250));
+        let bg = (29 * 32 + 2) * 4;
+        assert_eq!((cv.pixels[bg], cv.pixels[bg + 1], cv.pixels[bg + 2]), (18, 18, 18));
+
+        assert_eq!(base64_encode(b"tinytrack"), "dGlueXRyYWNr");
+        let rgba = vec![42u8; 40 * 40 * 4];
+        let seq = kitty_transmit_rgba(&rgba, 40, 40, 4, 2);
+        assert!(seq.starts_with("\x1b_Ga=T,f=32,s=40,v=40,c=4,r=2,q=2,C=1,m=1;"));
+        assert!(seq.contains("\x1b_Gm=0;"));
+        assert!(seq.ends_with("\x1b\\"));
     }
 }
