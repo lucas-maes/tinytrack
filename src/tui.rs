@@ -3904,10 +3904,22 @@ impl App {
                     Style::default().fg(if i == 0 { self.theme.accent } else { self.theme.muted }),
                 ));
             }
+            let plot_area = RLayout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(5)])
+                .split(parts[2]);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("y: ", Style::default().fg(self.theme.muted)),
+                    Span::styled(pane.y_metric.clone(), Style::default().fg(self.theme.fg)),
+                ]))
+                .style(Style::default().bg(bg)),
+                plot_area[0],
+            );
             if self.use_kitty() {
                 self.draw_kitty_axes_and_record(
                     f,
-                    parts[2],
+                    plot_area[1],
                     series,
                     bounds,
                     10,
@@ -3919,8 +3931,8 @@ impl App {
             } else {
                 let chart_parts = RLayout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(5), Constraint::Length(1)])
-                    .split(parts[2]);
+                    .constraints([Constraint::Min(4), Constraint::Length(1)])
+                    .split(plot_area[1]);
                 let marker = self.render_mode.chart_marker();
                 let tick_st = Style::default().fg(self.theme.fg);
                 let datasets: Vec<Dataset> = series
