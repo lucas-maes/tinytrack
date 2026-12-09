@@ -361,6 +361,28 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
     }
 }
 
+fn cmd_takes_args(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "/show"
+            | "/plot"
+            | "/newplot"
+            | "/xaxis"
+            | "/yaxis"
+            | "/rename"
+            | "/ema"
+            | "/render"
+            | "/theme"
+            | "/set"
+            | "/ssh"
+            | "/dir"
+            | "/wandb"
+            | "/swanlab"
+            | "/export"
+            | "/ui"
+    )
+}
+
 pub(crate) fn autocomplete(
     input: &str,
     runs: &[String],
@@ -1447,8 +1469,19 @@ impl App {
                         let idx = (y - ac.y - 1) as usize;
                         let sugs = self.current_suggestions();
                         if let Some(s) = sugs.get(idx) {
-                            self.cmd_buf = s.text.clone();
-                            self.ac_idx = 0;
+                            if !s.text.contains(' ') && cmd_takes_args(&s.text) {
+                                self.cmd_buf = format!("{} ", s.text);
+                                self.ac_idx = 0;
+                            } else if !s.text.contains(' ') {
+                                let cmd = s.text.clone();
+                                self.cmd_mode = false;
+                                self.cmd_buf.clear();
+                                self.ac_idx = 0;
+                                let _ = self.execute_slash(&cmd);
+                            } else {
+                                self.cmd_buf = s.text.clone();
+                                self.ac_idx = 0;
+                            }
                         }
                         return;
                     }
@@ -1558,22 +1591,31 @@ impl App {
             match key.code {
                 KeyCode::Esc => { self.cmd_mode = false; self.cmd_buf.clear(); self.ac_idx = 0; }
                 KeyCode::Enter => {
+                    if !self.cmd_buf.contains(' ') {
+                        let sugs = self.current_suggestions();
+                        if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
+                            if cmd_takes_args(&s.text) {
+                                self.cmd_buf = format!("{} ", s.text);
+                                self.ac_idx = 0;
+                                return false;
+                            }
+                            let cmd = s.text.clone();
+                            self.cmd_mode = false;
+                            self.cmd_buf.clear();
+                            self.ac_idx = 0;
+                            return self.execute_slash(&cmd);
+                        }
+                    }
                     let cmd = std::mem::take(&mut self.cmd_buf);
-                    self.cmd_mode = false; self.ac_idx = 0;
+                    self.cmd_mode = false;
+                    self.ac_idx = 0;
                     return self.execute_slash(&cmd);
                 }
                 KeyCode::Tab => {
                     let sugs = self.current_suggestions();
                     if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
                         self.cmd_buf = s.text.clone();
-                        if !self.cmd_buf.contains(' ')
-                            && matches!(
-                                self.cmd_buf.as_str(),
-                                "/show" | "/plot" | "/newplot" | "/xaxis" | "/yaxis" | "/rename"
-                                    | "/ema" | "/render" | "/theme" | "/set" | "/ssh" | "/dir"
-                                    | "/wandb" | "/swanlab" | "/export" | "/ui"
-                            )
-                        {
+                        if !self.cmd_buf.contains(' ') && cmd_takes_args(&self.cmd_buf) {
                             self.cmd_buf.push(' ');
                         }
                         self.ac_idx = 0;
@@ -2517,6 +2559,12 @@ mod tests {
         assert_eq!(autocomplete("/theme no", &runs, &metrics, &themes)[0].text, "/theme nord");
         assert_eq!(autocomplete("/export sv", &runs, &metrics, &themes)[0].text, "/export svg");
         assert_eq!(autocomplete("/wa", &runs, &metrics, &themes)[0].text, "/wandb");
+        assert!(cmd_takes_args("/dir"));
+        assert!(cmd_takes_args("/ssh"));
+        assert!(cmd_takes_args("/wandb"));
+        assert!(!cmd_takes_args("/ls"));
+        assert!(!cmd_takes_args("/diff"));
+        assert!(!cmd_takes_args("/quit"));
     }
 
     #[test]
