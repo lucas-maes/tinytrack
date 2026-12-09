@@ -2513,6 +2513,7 @@ struct App {
     mouse_capture: bool,
     pending_mouse_toggle: Option<bool>,
     last_refresh: Instant,
+    started_at: Instant,
     last_seen_sync_ms: Option<u64>,
     hits: Hitboxes,
     drag_zoom: Option<DragZoom>,
@@ -2681,6 +2682,7 @@ impl App {
             mouse_capture: true,
             pending_mouse_toggle: None,
             last_refresh: Instant::now(),
+            started_at: Instant::now(),
             last_seen_sync_ms: None,
             hits: Hitboxes::default(),
             drag_zoom: None,
@@ -3478,15 +3480,23 @@ impl App {
             dirty = true;
         }
         let busy = self.is_busy();
-        let empty_shimmer = self.mode == Mode::Workspace
-            && self.runs.is_empty()
-            && !self.help_open;
+        let empty_shimmer = self.is_empty_shimmer();
         if busy || empty_shimmer {
             self.tick = self.tick.wrapping_add(1);
             dirty = true;
         }
         self.spinner_hold = self.spinner_hold.saturating_sub(1);
         dirty
+    }
+
+    fn is_empty_shimmer(&self) -> bool {
+        self.mode == Mode::Workspace
+            && !self.help_open
+            && (self.runs.is_empty() || (self.selected.is_empty() && self.focused_run.is_none()))
+    }
+
+    fn is_animating_smooth(&self) -> bool {
+        (self.mode == Mode::Home && self.logo_anim_start.is_some()) || self.is_empty_shimmer()
     }
 
     fn is_busy(&self) -> bool {
@@ -7089,10 +7099,11 @@ impl App {
             format!("No runs selected{dots}")
         };
 
-        // Cute gentle character-by-character shimmer wave gliding across the headline
+        // Smooth wall-clock character-by-character shimmer wave gliding across the headline
         let chars: Vec<char> = headline.chars().collect();
         let span_len = (chars.len() + 14) as f32;
-        let glint = ((self.tick as f32 * 0.7) % span_len) - 5.0;
+        let elapsed_ms = self.started_at.elapsed().as_millis() as f32;
+        let glint = ((elapsed_ms / 45.0) % span_len) - 5.0;
         let shimmer_spans: Vec<Span> = chars
             .into_iter()
             .enumerate()
@@ -9823,7 +9834,8 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
             }
             needs_draw = false;
         }
-        if event::poll(Duration::from_millis(80))? {
+        let poll_ms = if app.is_animating_smooth() { 40 } else { 80 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             match event::read()? {
                 Event::Key(k) => {
                     if app.handle_key(k) { break; }
