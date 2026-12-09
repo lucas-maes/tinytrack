@@ -566,54 +566,396 @@ fn parse_wandb_config_yaml(raw: &str) -> Value {
     Value::Object(out)
 }
 
+const LEVELDB_BLOCK_SIZE: usize = 32768;
+const LEVELDB_REC_HDR: usize = 7;
+
+fn read_pb_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let len = read_pb_varint(buf, pos)? as usize;
+    if *pos + len > buf.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[*pos..*pos + len]).ok()?;
+    *pos += len;
+    Some(s)
+}
+
+fn read_pb_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_pb_varint(buf, pos)? as usize;
+    if *pos + len > buf.len() {
+        return None;
+    }
+    let slice = &buf[*pos..*pos + len];
+    *pos += len;
+    Some(slice)
+}
+
+/// Shared decoder for W&B ConfigItem, HistoryItem, and SummaryItem:
+/// field 1 = key (string), field 16 = value_json (string).
+fn decode_wandb_kv_item(buf: &[u8]) -> Option<(String, Value)> {
+    let mut pos = 0;
+    let mut key = String::new();
+    let mut val_json: Option<String> = None;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 2) => key = read_pb_str(buf, &mut pos)?.to_string(),
+            (16, 2) => val_json = Some(read_pb_str(buf, &mut pos)?.to_string()),
+            _ => skip_pb_field(buf, &mut pos, wire)?,
+        }
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let raw = val_json?;
+    let val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+    Some((key, val))
+}
+
+#[derive(Default)]
+struct WandbBinaryData {
+    run_id: Option<String>,
+    display_name: Option<String>,
+    project: Option<String>,
+    tags: Vec<String>,
+    config: Map<String, Value>,
+    summary: Map<String, Value>,
+    steps: BTreeMap<u64, Vec<(String, f64)>>,
+    row_counter: u64,
+}
+
+fn decode_wandb_record(buf: &[u8], out: &mut WandbBinaryData) {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Some(tag) = read_pb_varint(buf, &mut pos) else {
+            break;
+        };
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            // field 1: RunRecord
+            (1, 2) => {
+                let Some(sub) = read_pb_bytes(buf, &mut pos) else {
+                    break;
+                };
+                let mut sp = 0;
+                while sp < sub.len() {
+                    let Some(st) = read_pb_varint(sub, &mut sp) else {
+                        break;
+                    };
+                    let sf = st >> 3;
+                    let sw = (st & 7) as u8;
+                    match (sf, sw) {
+                        (1, 2) => {
+                            if let Some(s) = read_pb_str(sub, &mut sp) {
+                                if !s.is_empty() {
+                                    out.run_id = Some(s.to_string());
+                                }
+                            }
+                        }
+                        (4, 2) => {
+                            if let Some(cfg_buf) = read_pb_bytes(sub, &mut sp) {
+                                let mut cp = 0;
+                                while cp < cfg_buf.len() {
+                                    let Some(ct) = read_pb_varint(cfg_buf, &mut cp) else {
+                                        break;
+                                    };
+                                    let cf = ct >> 3;
+                                    let cw = (ct & 7) as u8;
+                                    if cf == 1 && cw == 2 {
+                                        if let Some(item_buf) = read_pb_bytes(cfg_buf, &mut cp) {
+                                            if let Some((k, v)) = decode_wandb_kv_item(item_buf) {
+                                                if !k.starts_with('_') {
+                                                    out.config.insert(k, v);
+                                                }
+                                            }
+                                        }
+                                    } else if skip_pb_field(cfg_buf, &mut cp, cw).is_none() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        (6, 2) => {
+                            if let Some(s) = read_pb_str(sub, &mut sp) {
+                                if !s.is_empty() {
+                                    out.display_name = Some(s.to_string());
+                                }
+                            }
+                        }
+                        (8, 2) => {
+                            if let Some(s) = read_pb_str(sub, &mut sp) {
+                                if !s.is_empty() && !out.tags.iter().any(|t| t == s) {
+                                    out.tags.push(s.to_string());
+                                }
+                            }
+                        }
+                        (15, 2) => {
+                            if let Some(s) = read_pb_str(sub, &mut sp) {
+                                if !s.is_empty() {
+                                    out.project = Some(s.to_string());
+                                }
+                            }
+                        }
+                        _ => {
+                            if skip_pb_field(sub, &mut sp, sw).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // field 2: HistoryRecord
+            (2, 2) => {
+                let Some(sub) = read_pb_bytes(buf, &mut pos) else {
+                    break;
+                };
+                let mut sp = 0;
+                let mut step: Option<u64> = None;
+                let mut pairs: Vec<(String, f64)> = Vec::new();
+                while sp < sub.len() {
+                    let Some(st) = read_pb_varint(sub, &mut sp) else {
+                        break;
+                    };
+                    let sf = st >> 3;
+                    let sw = (st & 7) as u8;
+                    match (sf, sw) {
+                        (1, 2) => {
+                            if let Some(item_buf) = read_pb_bytes(sub, &mut sp) {
+                                if let Some((k, v)) = decode_wandb_kv_item(item_buf) {
+                                    if k == "_step" {
+                                        if let Some(u) = v
+                                            .as_u64()
+                                            .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                                        {
+                                            step = Some(u);
+                                        }
+                                    } else if !k.starts_with('_') {
+                                        if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+                                            pairs.push((k, f));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (2, 2) => {
+                            if let Some(step_buf) = read_pb_bytes(sub, &mut sp) {
+                                let mut tp = 0;
+                                while tp < step_buf.len() {
+                                    let Some(tt) = read_pb_varint(step_buf, &mut tp) else {
+                                        break;
+                                    };
+                                    let tf = tt >> 3;
+                                    let tw = (tt & 7) as u8;
+                                    if tf == 1 && tw == 0 {
+                                        if let Some(n) = read_pb_varint(step_buf, &mut tp) {
+                                            step = Some((n as i64).max(0) as u64);
+                                        }
+                                    } else if skip_pb_field(step_buf, &mut tp, tw).is_none() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            if skip_pb_field(sub, &mut sp, sw).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    let s = step.unwrap_or(out.row_counter);
+                    out.row_counter = out.row_counter.max(s + 1);
+                    out.steps.entry(s).or_default().extend(pairs);
+                }
+            }
+            // field 3: SummaryRecord
+            (3, 2) => {
+                let Some(sub) = read_pb_bytes(buf, &mut pos) else {
+                    break;
+                };
+                let mut sp = 0;
+                while sp < sub.len() {
+                    let Some(st) = read_pb_varint(sub, &mut sp) else {
+                        break;
+                    };
+                    let sf = st >> 3;
+                    let sw = (st & 7) as u8;
+                    if sf == 1 && sw == 2 {
+                        if let Some(item_buf) = read_pb_bytes(sub, &mut sp) {
+                            if let Some((k, v)) = decode_wandb_kv_item(item_buf) {
+                                if !k.starts_with('_') {
+                                    out.summary.insert(k, v);
+                                }
+                            }
+                        }
+                    } else if skip_pb_field(sub, &mut sp, sw).is_none() {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                if skip_pb_field(buf, &mut pos, wire).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn parse_wandb_binary_file(path: &Path) -> io::Result<WandbBinaryData> {
+    let raw = fs::read(path)?;
+    let mut data = WandbBinaryData::default();
+    let mut pos = if raw.starts_with(b":W&B") && raw.len() >= 7 {
+        7
+    } else {
+        0
+    };
+    let mut frag: Vec<u8> = Vec::new();
+    let mut in_frag = false;
+
+    while pos < raw.len() {
+        let block_rem = LEVELDB_BLOCK_SIZE - (pos % LEVELDB_BLOCK_SIZE);
+        if block_rem < LEVELDB_REC_HDR {
+            pos = pos.saturating_add(block_rem);
+            continue;
+        }
+        if pos + LEVELDB_REC_HDR > raw.len() {
+            break;
+        }
+        let len = u16::from_le_bytes([raw[pos + 4], raw[pos + 5]]) as usize;
+        let rec_type = raw[pos + 6];
+        if rec_type == 0 {
+            pos = pos.saturating_add(block_rem);
+            continue;
+        }
+        pos += LEVELDB_REC_HDR;
+        if pos + len > raw.len() {
+            break;
+        }
+        let chunk = &raw[pos..pos + len];
+        pos += len;
+        match rec_type {
+            1 => {
+                in_frag = false;
+                frag.clear();
+                decode_wandb_record(chunk, &mut data);
+            }
+            2 => {
+                frag.clear();
+                frag.extend_from_slice(chunk);
+                in_frag = true;
+            }
+            3 => {
+                if in_frag {
+                    frag.extend_from_slice(chunk);
+                }
+            }
+            4 => {
+                if in_frag {
+                    frag.extend_from_slice(chunk);
+                    in_frag = false;
+                    decode_wandb_record(&frag, &mut data);
+                    frag.clear();
+                }
+            }
+            _ => {
+                in_frag = false;
+                frag.clear();
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn find_wandb_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("wandb"))
+        .collect();
+    files.sort();
+    files.into_iter().next()
+}
+
 fn convert_single_wandb_dir(
     run_path: &Path,
     out_dir: &Path,
     key: Option<MasterKey>,
 ) -> io::Result<String> {
-    let files_dir = if run_path.join("files").is_dir() {
+    let mut bin_data = if run_path.is_file() {
+        parse_wandb_binary_file(run_path)?
+    } else if let Some(wb_file) = find_wandb_binary_in_dir(run_path) {
+        parse_wandb_binary_file(&wb_file).unwrap_or_default()
+    } else {
+        WandbBinaryData::default()
+    };
+
+    let files_dir = if run_path.is_file() {
+        run_path.parent().map(|p| p.join("files")).unwrap_or_else(|| PathBuf::from("."))
+    } else if run_path.join("files").is_dir() {
         run_path.join("files")
     } else {
         run_path.to_path_buf()
     };
 
-    let run_id = run_path
-        .file_name()
+    let fallback_id = run_path
+        .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("wandb-local")
         .to_string();
+    let run_id = bin_data
+        .display_name
+        .or(bin_data.run_id)
+        .unwrap_or(fallback_id);
+    let project = bin_data
+        .project
+        .map(|p| format!("wandb/{p}"))
+        .unwrap_or_else(|| "wandb/local".to_string());
 
-    let config = fs::read_to_string(files_dir.join("config.yaml"))
-        .map(|s| parse_wandb_config_yaml(&s))
-        .unwrap_or_else(|_| Value::Object(Map::new()));
-
-    let summary = fs::read_to_string(files_dir.join("wandb-summary.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .map(|v| parse_json_object_field(Some(&v)))
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    let mut steps: BTreeMap<u64, Vec<(String, f64)>> = BTreeMap::new();
-    let history_path = files_dir.join("wandb-history.jsonl");
-    if let Ok(raw) = fs::read_to_string(&history_path) {
-        for (idx, line) in raw.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+    if let Ok(raw_cfg) = fs::read_to_string(files_dir.join("config.yaml")) {
+        if let Value::Object(map) = parse_wandb_config_yaml(&raw_cfg) {
+            for (k, v) in map {
+                bin_data.config.entry(k).or_insert(v);
             }
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                let step = map
-                    .get("_step")
-                    .and_then(Value::as_u64)
-                    .or_else(|| map.get("_step").and_then(Value::as_f64).map(|f| f.max(0.0) as u64))
-                    .unwrap_or(idx as u64);
-                let entry = steps.entry(step).or_default();
+        }
+    }
+
+    if let Ok(raw_sum) = fs::read_to_string(files_dir.join("wandb-summary.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw_sum) {
+            if let Value::Object(map) = parse_json_object_field(Some(&v)) {
                 for (k, v) in map {
-                    if k.starts_with('_') {
-                        continue;
-                    }
-                    if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
-                        entry.push((k, f));
+                    bin_data.summary.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    let history_path = files_dir.join("wandb-history.jsonl");
+    if bin_data.steps.is_empty() {
+        if let Ok(raw) = fs::read_to_string(&history_path) {
+            for (idx, line) in raw.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                    let step = map
+                        .get("_step")
+                        .and_then(Value::as_u64)
+                        .or_else(|| map.get("_step").and_then(Value::as_f64).map(|f| f.max(0.0) as u64))
+                        .unwrap_or(idx as u64);
+                    let entry = bin_data.steps.entry(step).or_default();
+                    for (k, v) in map {
+                        if k.starts_with('_') {
+                            continue;
+                        }
+                        if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+                            entry.push((k, f));
+                        }
                     }
                 }
             }
@@ -622,26 +964,30 @@ fn convert_single_wandb_dir(
 
     write_imported_run(
         out_dir,
-        "wandb/local".to_string(),
+        project,
         run_id,
-        config,
-        Vec::new(),
-        summary,
+        Value::Object(bin_data.config),
+        bin_data.tags,
+        Value::Object(bin_data.summary),
         LifecycleState::Finished,
-        steps,
+        bin_data.steps,
         key,
     )
 }
 
-/// Convert a local W&B run directory (or a parent `wandb/` folder of runs) into `out_dir`.
+/// Convert a local W&B run directory, offline `.wandb` binary file, or parent `wandb/` folder into `out_dir`.
 pub fn convert_wandb_dir(
     src_dir: &Path,
     out_dir: &Path,
     key: Option<MasterKey>,
 ) -> io::Result<Vec<String>> {
+    if src_dir.is_file() {
+        return Ok(vec![convert_single_wandb_dir(src_dir, out_dir, key)?]);
+    }
     let is_single = src_dir.join("files").is_dir()
         || src_dir.join("wandb-history.jsonl").is_file()
-        || src_dir.join("wandb-summary.json").is_file();
+        || src_dir.join("wandb-summary.json").is_file()
+        || find_wandb_binary_in_dir(src_dir).is_some();
     if is_single {
         return Ok(vec![convert_single_wandb_dir(src_dir, out_dir, key)?]);
     }
@@ -653,7 +999,8 @@ pub fn convert_wandb_dir(
             p.is_dir()
                 && (p.join("files").is_dir()
                     || p.join("wandb-history.jsonl").is_file()
-                    || p.join("wandb-summary.json").is_file())
+                    || p.join("wandb-summary.json").is_file()
+                    || find_wandb_binary_in_dir(p).is_some())
         })
         .collect();
     run_dirs.sort();
@@ -1187,6 +1534,99 @@ machine api.wandb.ai
         let s_acc = store.query_series(&[runs[0].run_dir.clone()], "val/acc", 0, 0.0, false);
         assert_eq!(s_acc[&runs[0].run_dir][0].step, 10);
         assert!((s_acc[&runs[0].run_dir][0].value - 0.875).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn convert_offline_wandb_binary_file() {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn kv_item(key: &str, val_json: &str) -> Vec<u8> {
+            let mut buf = Vec::new();
+            pb_bytes(1, key.as_bytes(), &mut buf);
+            pb_bytes(16, val_json.as_bytes(), &mut buf);
+            buf
+        }
+        fn ldb_full(payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.push(1); // FULL
+            out.extend_from_slice(payload);
+        }
+
+        // 1. RunRecord: run_id, display_name, project, config(lr=0.0003), tag="offline"
+        let mut cfg_rec = Vec::new();
+        pb_bytes(1, &kv_item("lr", "0.0003"), &mut cfg_rec);
+        let mut run_rec = Vec::new();
+        pb_bytes(1, b"abc999", &mut run_rec);
+        pb_bytes(4, &cfg_rec, &mut run_rec);
+        pb_bytes(6, b"llama-offline-1", &mut run_rec);
+        pb_bytes(8, b"offline", &mut run_rec);
+        pb_bytes(15, b"pretrain", &mut run_rec);
+        let mut rec1 = Vec::new();
+        pb_bytes(1, &run_rec, &mut rec1);
+
+        // 2. HistoryRecord: step=7, train/loss=1.75
+        let mut step_rec = Vec::new();
+        pb_varint(1 << 3, &mut step_rec);
+        pb_varint(7, &mut step_rec);
+        let mut hist_rec = Vec::new();
+        pb_bytes(1, &kv_item("train/loss", "1.75"), &mut hist_rec);
+        pb_bytes(2, &step_rec, &mut hist_rec);
+        let mut rec2 = Vec::new();
+        pb_bytes(2, &hist_rec, &mut rec2);
+
+        // 3. SummaryRecord: best_loss=1.75
+        let mut sum_rec = Vec::new();
+        pb_bytes(1, &kv_item("best_loss", "1.75"), &mut sum_rec);
+        let mut rec3 = Vec::new();
+        pb_bytes(3, &sum_rec, &mut rec3);
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b":W&B\x00\x00\x00");
+        ldb_full(&rec1, &mut blob);
+        ldb_full(&rec2, &mut blob);
+        ldb_full(&rec3, &mut blob);
+
+        let base = env::temp_dir().join(format!("tinytrack-wb-bin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let off_dir = base.join("wandb/offline-run-20260101-abc999");
+        fs::create_dir_all(&off_dir).unwrap();
+        let wb_file = off_dir.join("run-abc999.wandb");
+        fs::write(&wb_file, &blob).unwrap();
+
+        let out = base.join("out");
+        let imported = convert_wandb_dir(&base.join("wandb"), &out, None).unwrap();
+        assert_eq!(imported.len(), 1);
+
+        let mut store = crate::reader::Store::new(out.clone(), None);
+        store.refresh().unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].project, "wandb/pretrain");
+        assert_eq!(runs[0].id, "llama-offline-1");
+        assert_eq!(runs[0].tags, vec!["offline"]);
+        assert_eq!(runs[0].config["lr"], serde_json::json!(0.0003));
+        assert_eq!(runs[0].summary["best_loss"], serde_json::json!(1.75));
+        let s = store.query_series(&[runs[0].run_dir.clone()], "train/loss", 0, 0.0, false);
+        assert_eq!(s[&runs[0].run_dir][0].step, 7);
+        assert!((s[&runs[0].run_dir][0].value - 1.75).abs() < 1e-6);
         let _ = fs::remove_dir_all(&base);
     }
 }

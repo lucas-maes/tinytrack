@@ -3,7 +3,10 @@ use crate::cli::{
     run_update_silent, sparkline, truncate, PALETTE,
 };
 use crate::crypto::MasterKey;
-use crate::import::{convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
+use crate::import::{
+    convert_tensorboard_dir, convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb,
+    RemoteRef,
+};
 use crate::reader::{Point, RunInfo, Store};
 use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
@@ -25,7 +28,7 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Axis, Block, BorderType, Borders, Chart, Clear, Dataset, GraphType, List, ListItem, Padding,
-    Paragraph,
+    Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +36,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,6 +82,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
     ("/swanlab", "Pull SwanLab runs: /swanlab <spec|url>"),
     ("/tensorboard", "Import TensorBoard .tfevents: /tensorboard <path>"),
+    ("/tensor-board", "Alias for /tensorboard <path>"),
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
     ("/refresh", "Refresh runs / SSH sync now"),
@@ -208,62 +212,71 @@ fn build_grid_rows(
     rows
 }
 
-fn move_visible_plot(
+fn move_grid_nav(
     plots: &[PlotPane],
     collapsed: &BTreeSet<String>,
     plot_idx: usize,
+    focused_section: Option<&str>,
     grid_cols: usize,
     dir: NavDir,
-) -> (Focus, usize, bool) {
-    let plot_rows: Vec<Vec<usize>> = build_grid_rows(plots, collapsed, grid_cols)
-        .into_iter()
-        .filter_map(|r| match r {
-            GridRow::Plots(v) => Some(v),
-            GridRow::Header { .. } => None,
-        })
-        .collect();
-    if plot_rows.is_empty() {
+) -> (Focus, usize, Option<String>, bool) {
+    let rows = build_grid_rows(plots, collapsed, grid_cols);
+    if rows.is_empty() {
         return match dir {
-            NavDir::Left => (Focus::Sidebar, plot_idx, false),
-            NavDir::Right => (Focus::Grid, plot_idx, true),
-            _ => (Focus::Grid, plot_idx, false),
+            NavDir::Left => (Focus::Sidebar, plot_idx, focused_section.map(String::from), false),
+            NavDir::Right => (Focus::Grid, plot_idx, focused_section.map(String::from), true),
+            _ => (Focus::Grid, plot_idx, focused_section.map(String::from), false),
         };
     }
-    let pos = plot_rows
-        .iter()
-        .enumerate()
-        .find_map(|(r, row)| row.iter().position(|&id| id == plot_idx).map(|c| (r, c)))
-        .unwrap_or((0, 0));
-    let (r, c) = pos;
+    let (r, c) = if let Some(sec) = focused_section {
+        rows.iter()
+            .position(|row| matches!(row, GridRow::Header { section, .. } if section == sec))
+            .map(|i| (i, 0))
+            .unwrap_or((0, 0))
+    } else {
+        rows.iter()
+            .enumerate()
+            .find_map(|(ri, row)| match row {
+                GridRow::Plots(ids) => ids.iter().position(|&id| id == plot_idx).map(|ci| (ri, ci)),
+                GridRow::Header { .. } => None,
+            })
+            .unwrap_or((0, 0))
+    };
+    let on_header = matches!(rows[r], GridRow::Header { .. });
     match dir {
         NavDir::Left => {
-            if c == 0 {
-                (Focus::Sidebar, plot_rows[r][c], false)
+            if on_header || c == 0 {
+                (Focus::Sidebar, plot_idx, focused_section.map(String::from), false)
+            } else if let GridRow::Plots(ref ids) = rows[r] {
+                (Focus::Grid, ids[c - 1], None, false)
             } else {
-                (Focus::Grid, plot_rows[r][c - 1], false)
+                (Focus::Sidebar, plot_idx, None, false)
             }
         }
         NavDir::Right => {
-            if c + 1 >= plot_rows[r].len() {
-                (Focus::Grid, plot_rows[r][c], true)
-            } else {
-                (Focus::Grid, plot_rows[r][c + 1], false)
+            if let GridRow::Plots(ref ids) = rows[r] {
+                if c + 1 < ids.len() {
+                    return (Focus::Grid, ids[c + 1], None, false);
+                }
             }
+            (Focus::Grid, plot_idx, focused_section.map(String::from), true)
         }
         NavDir::Up => {
             if r == 0 {
-                (Focus::Grid, plot_rows[0][c.min(plot_rows[0].len() - 1)], false)
-            } else {
-                let nr = r - 1;
-                (Focus::Grid, plot_rows[nr][c.min(plot_rows[nr].len() - 1)], false)
+                return (Focus::Grid, plot_idx, focused_section.map(String::from), false);
+            }
+            match &rows[r - 1] {
+                GridRow::Header { section, .. } => (Focus::Grid, plot_idx, Some(section.clone()), false),
+                GridRow::Plots(ids) => (Focus::Grid, ids[c.min(ids.len() - 1)], None, false),
             }
         }
         NavDir::Down => {
-            if r + 1 >= plot_rows.len() {
-                (Focus::Grid, plot_rows[r][c], false)
-            } else {
-                let nr = r + 1;
-                (Focus::Grid, plot_rows[nr][c.min(plot_rows[nr].len() - 1)], false)
+            if r + 1 >= rows.len() {
+                return (Focus::Grid, plot_idx, focused_section.map(String::from), false);
+            }
+            match &rows[r + 1] {
+                GridRow::Header { section, .. } => (Focus::Grid, plot_idx, Some(section.clone()), false),
+                GridRow::Plots(ids) => (Focus::Grid, ids[c.min(ids.len() - 1)], None, false),
             }
         }
     }
@@ -606,7 +619,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "swanlab" => {
             if rest.is_empty() { Err("usage: /swanlab <entity/project[/run] | url>".into()) } else { Ok(SlashCmd::Swanlab(rest.into())) }
         }
-        "tensorboard" | "tb" => {
+        "tensorboard" | "tensor-board" | "tb" => {
             if rest.is_empty() {
                 Err("usage: /tensorboard <logdir|events.out.tfevents...>".into())
             } else {
@@ -679,6 +692,7 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/wandb"
             | "/swanlab"
             | "/tensorboard"
+            | "/tensor-board"
             | "/export"
             | "/rate"
     )
@@ -946,7 +960,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
                 v.push("/ls");
             }
             v.extend([
-                "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/palette",
+                "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette",
                 "/vim", "/config", "/set", "/rate", "/error", "/mouse", "/update", "/help",
                 "/quit",
             ]);
@@ -955,7 +969,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
-            "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/theme", "/palette", "/vim",
+            "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette", "/vim",
             "/config", "/set", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
@@ -964,7 +978,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
             "/quit", "/ls", "/plot", "/newplot", "/diff", "/show", "/config", "/set", "/dir",
-            "/ssh", "/wandb", "/swanlab", "/tensorboard", "/update",
+            "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -1996,6 +2010,7 @@ enum Mode {
     Diff { scroll: usize },
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
+    ErrorModal { scroll: usize },
     SshAuth,
 }
 
@@ -2025,8 +2040,18 @@ pub(crate) fn is_secret_prompt(prompt: &str, lines: &[String]) -> bool {
 struct PullResult {
     provider: &'static str,
     focus_single: bool,
+    remote_pull: Option<(RemoteRef, PathBuf)>,
     outcome: Result<Vec<String>, String>,
     runs: Option<Vec<RunInfo>>,
+}
+
+struct ActiveRemotePull {
+    provider: &'static str,
+    remote: RemoteRef,
+    stop: Arc<AtomicBool>,
+    sync_secs: Arc<AtomicU64>,
+    force_now: Arc<AtomicBool>,
+    syncing: Arc<AtomicBool>,
 }
 
 struct App {
@@ -2052,6 +2077,7 @@ struct App {
     explicit_home: bool,
     plots: Vec<PlotPane>,
     plot_idx: usize,
+    focused_section: Option<String>,
     plot_row_scroll: usize,
     plot_visible_rows: usize,
     collapsed_sections: BTreeSet<String>,
@@ -2081,6 +2107,7 @@ struct App {
     refresh_rx: Option<Receiver<Vec<RunInfo>>>,
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
+    active_remote_pull: Option<ActiveRemotePull>,
     ssh_auth: Option<SshAuthModal>,
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
@@ -2176,6 +2203,7 @@ impl App {
             explicit_home: false,
             plots: Vec::new(),
             plot_idx: 0,
+            focused_section: None,
             plot_row_scroll: 0,
             plot_visible_rows: 2,
             collapsed_sections: BTreeSet::new(),
@@ -2205,6 +2233,7 @@ impl App {
             refresh_rx: None,
             pulling_label: None,
             pull_rx: None,
+            active_remote_pull: None,
             ssh_auth: None,
             available_update: None,
             update_check_rx: None,
@@ -2274,11 +2303,72 @@ impl App {
         });
     }
 
+    fn stop_remote_pull(&mut self) {
+        if let Some(active) = self.active_remote_pull.take() {
+            active.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn start_remote_pull_loop(&mut self, provider: &'static str, remote: RemoteRef, out_dir: PathBuf) {
+        self.stop_remote_pull();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sync_secs = Arc::new(AtomicU64::new(self.source.sync_secs));
+        let force_now = Arc::new(AtomicBool::new(false));
+        let syncing = Arc::new(AtomicBool::new(false));
+
+        let stop_bg = Arc::clone(&stop);
+        let sync_bg = Arc::clone(&sync_secs);
+        let force_bg = Arc::clone(&force_now);
+        let syncing_bg = Arc::clone(&syncing);
+        let remote_bg = remote.clone();
+        let key = self.key.clone();
+        let store = self.source.store();
+
+        thread::spawn(move || {
+            let mut last_pull = Instant::now();
+            while !stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let forced = force_bg.swap(false, Ordering::SeqCst);
+                let secs = sync_bg.load(Ordering::Relaxed);
+                let due = secs > 0 && last_pull.elapsed() >= Duration::from_secs(secs.max(10));
+                if !forced && !due {
+                    continue;
+                }
+                syncing_bg.store(true, Ordering::Relaxed);
+                let res = if provider == "wandb" {
+                    pull_wandb(&remote_bg, &out_dir, key.clone())
+                } else {
+                    pull_swanlab(&remote_bg, &out_dir, key.clone())
+                };
+                if res.is_ok() {
+                    if let Ok(mut s) = store.lock() {
+                        let _ = s.refresh();
+                    }
+                }
+                syncing_bg.store(false, Ordering::Relaxed);
+                last_pull = Instant::now();
+            }
+        });
+
+        self.active_remote_pull = Some(ActiveRemotePull {
+            provider,
+            remote,
+            stop,
+            sync_secs,
+            force_now,
+            syncing,
+        });
+    }
+
     fn start_pull(&mut self, provider: &'static str, spec: String) {
         if self.pull_rx.is_some() {
             self.set_toast("A pull is already in progress", true);
             return;
         }
+        self.stop_remote_pull();
         let snap = self.source.status();
         let out_dir = snap.cache_dir.unwrap_or_else(|| PathBuf::from(&snap.dir));
         let key = self.key.clone();
@@ -2289,12 +2379,13 @@ impl App {
 
         thread::spawn(move || {
             let mut focus_single = false;
+            let mut remote_pull: Option<(RemoteRef, PathBuf)> = None;
+            let expanded = expand_tilde_path(&spec);
             let outcome: Result<Vec<String>, String> =
                 if provider == "tensorboard" {
-                    let src_path = expand_tilde_path(&spec);
-                    convert_tensorboard_dir(&src_path, &out_dir, key).map_err(|e| e.to_string())
-                } else if provider == "wandb" && Path::new(&spec).exists() {
-                    convert_wandb_dir(Path::new(&spec), &out_dir, key).map_err(|e| e.to_string())
+                    convert_tensorboard_dir(&expanded, &out_dir, key).map_err(|e| e.to_string())
+                } else if provider == "wandb" && expanded.exists() {
+                    convert_wandb_dir(&expanded, &out_dir, key).map_err(|e| e.to_string())
                 } else {
                     match parse_remote_spec(&spec) {
                         Ok(remote) => {
@@ -2304,6 +2395,9 @@ impl App {
                             } else {
                                 pull_swanlab(&remote, &out_dir, key)
                             };
+                            if res.is_ok() {
+                                remote_pull = Some((remote, out_dir.clone()));
+                            }
                             res.map_err(|e| e.to_string())
                         }
                         Err(e) => Err(e),
@@ -2314,7 +2408,7 @@ impl App {
             } else {
                 None
             };
-            let _ = tx.send(PullResult { provider, focus_single, outcome, runs });
+            let _ = tx.send(PullResult { provider, focus_single, remote_pull, outcome, runs });
         });
     }
 
@@ -2367,6 +2461,7 @@ impl App {
     }
 
     fn open_recent(&mut self, src: RecentSource) {
+        self.stop_remote_pull();
         if let Some(ssh) = src.ssh.filter(|s| !s.trim().is_empty()) {
             self.begin_ssh_connect(ssh, src.dir);
             return;
@@ -2398,6 +2493,7 @@ impl App {
             self.set_toast(format!("ssh auth failed: {e}"), true);
             return;
         }
+        self.stop_remote_pull();
         let secs = self.source.sync_secs;
         match self.source.switch(spec.clone(), dir, secs) {
             Ok(_) => {
@@ -2510,19 +2606,56 @@ impl App {
                     if self.run_cursor >= self.runs.len() {
                         self.run_cursor = self.runs.len().saturating_sub(1);
                     }
-                    self.sync_plots();
                 }
                 match res.outcome {
                     Ok(ids) => {
                         let n = ids.len();
-                        if (res.focus_single || n == 1) && !ids.is_empty() {
+                        self.active_filter = None;
+                        self.search_query.clear();
+                        self.search_mode = false;
+                        self.user_cleared_all = false;
+                        self.explicit_home = false;
+                        self.focused_run = None;
+                        for id in &ids {
+                            if let Ok(r) = resolve_run(&self.runs, id) {
+                                self.selected.insert(r.run_dir.clone());
+                                self.known_runs.insert(r.run_dir.clone());
+                            }
+                        }
+                        if res.focus_single && ids.len() == 1 {
                             if let Ok(r) = resolve_run(&self.runs, &ids[0]) {
                                 self.focused_run = Some(r.run_dir.clone());
                             }
                         }
-                        self.set_toast(format!("✓ Loaded {n} run(s) from {}", res.provider), false);
+                        self.sync_plots();
+                        self.mode = Mode::Workspace;
+                        self.focus = Focus::Sidebar;
+                        if let Some((remote, out_dir)) = res.remote_pull {
+                            self.start_remote_pull_loop(res.provider, remote, out_dir);
+                            let secs = self.source.sync_secs;
+                            if secs == 0 {
+                                self.set_toast(
+                                    format!("✓ Loaded {n} run(s) from {} (auto-sync paused)", res.provider),
+                                    false,
+                                );
+                            } else {
+                                self.set_toast(
+                                    format!(
+                                        "✓ Loaded {n} run(s) from {} (live sync every {}s)",
+                                        res.provider,
+                                        secs.max(10)
+                                    ),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.set_toast(format!("✓ Loaded {n} run(s) from {}", res.provider), false);
+                        }
                     }
-                    Err(e) => self.set_toast(format!("{} error: {e}", res.provider), true),
+                    Err(e) => {
+                        self.sync_plots();
+                        self.set_toast(format!("{} error: {e}", res.provider), true);
+                    }
                 }
                 dirty = true;
             }
@@ -2567,6 +2700,7 @@ impl App {
     fn is_busy(&self) -> bool {
         self.refreshing.load(Ordering::Relaxed)
             || self.source.status().syncing
+            || self.active_remote_pull.as_ref().map_or(false, |p| p.syncing.load(Ordering::Relaxed))
             || self.spinner_hold > 0
             || self.pulling_label.is_some()
     }
@@ -3125,31 +3259,7 @@ impl App {
     }
 
     fn open_error_modal(&mut self) {
-        let snap = self.source.status();
-        let mut lines = vec![
-            format!("Mode:   {}", snap.mode),
-            format!("Dir:    {}", snap.dir),
-        ];
-        if !snap.ssh.is_empty() {
-            lines.push(format!("SSH:    {}", snap.ssh));
-        }
-        if let Some(ref c) = snap.cache_dir {
-            lines.push(format!("Cache:  {}", c.display()));
-        }
-        lines.push(String::new());
-        if let Some(ref err) = snap.last_error {
-            lines.push("Last error:".into());
-            for raw_line in err.lines() {
-                for chunk in wrap_text(raw_line, 84) {
-                    lines.push(format!("  {chunk}"));
-                }
-            }
-        } else {
-            lines.push("No sync or connection errors reported.".into());
-        }
-        lines.push(String::new());
-        lines.push("Tip: press m to toggle mouse capture and drag-copy text, or /ssh to reconnect.".into());
-        self.mode = Mode::Info { title: "Sync & Connection Error Details".into(), lines };
+        self.mode = Mode::ErrorModal { scroll: 0 };
     }
 
     fn trigger_action(&mut self, btn: ActionBtn) {
@@ -3598,6 +3708,7 @@ impl App {
                 self.begin_ssh_connect(spec, String::new());
             }
             Ok(SlashCmd::Dir(path)) => {
+                self.stop_remote_pull();
                 let secs = self.source.sync_secs;
                 match self.source.switch(String::new(), path.clone(), secs) {
                     Ok(_) => {
@@ -3631,11 +3742,17 @@ impl App {
             Ok(SlashCmd::Refresh) => {
                 self.spinner_hold = 4;
                 self.source.trigger_sync();
+                if let Some(ref active) = self.active_remote_pull {
+                    active.force_now.store(true, Ordering::SeqCst);
+                }
                 self.trigger_refresh();
                 self.set_toast("Refreshing...", false);
             }
             Ok(SlashCmd::Rate(secs)) => {
                 self.source.set_sync_secs(secs);
+                if let Some(ref active) = self.active_remote_pull {
+                    active.sync_secs.store(secs, Ordering::Relaxed);
+                }
                 self.config.sync_secs = secs;
                 let _ = save_config(&self.config);
                 if secs == 0 {
@@ -3822,6 +3939,7 @@ impl App {
                 }
                 for &(idx, r) in &self.hits.plot_cards.clone() {
                     if rect_contains(r, x, y) {
+                        self.focused_section = None;
                         if self.delete_mode {
                             self.delete_pane(idx);
                             return;
@@ -3845,6 +3963,14 @@ impl App {
                     self.mode = Mode::ThemePicker { themes, idx: next, prev };
                 } else if self.mode == Mode::Home {
                     self.recent_cursor = self.recent_cursor.saturating_sub(1);
+                } else if self.mode == Mode::SshAuth {
+                    if let Some(ref mut m) = self.ssh_auth {
+                        if m.failed.is_some() {
+                            m.scroll = m.scroll.saturating_sub(3);
+                        }
+                    }
+                } else if let Mode::ErrorModal { scroll } = self.mode {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_sub(3) };
                 } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_sub(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
@@ -3881,6 +4007,14 @@ impl App {
                     if len > 0 {
                         self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
                     }
+                } else if self.mode == Mode::SshAuth {
+                    if let Some(ref mut m) = self.ssh_auth {
+                        if m.failed.is_some() {
+                            m.scroll = m.scroll.saturating_add(3);
+                        }
+                    }
+                } else if let Mode::ErrorModal { scroll } = self.mode {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_add(3) };
                 } else if let Mode::RunDetail { run_dir, scroll, from_table } = self.mode.clone() {
                     self.mode = Mode::RunDetail { run_dir, scroll: scroll.saturating_add(2), from_table };
                 } else if let Mode::Diff { scroll } = self.mode {
@@ -3951,6 +4085,16 @@ impl App {
                     KeyCode::PageDown => {
                         if let Some(ref mut m) = self.ssh_auth {
                             m.scroll = m.scroll.saturating_add(8);
+                        }
+                    }
+                    KeyCode::Home => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = 0;
+                        }
+                    }
+                    KeyCode::End => {
+                        if let Some(ref mut m) = self.ssh_auth {
+                            m.scroll = usize::MAX;
                         }
                     }
                     KeyCode::Char('m') => self.toggle_mouse_capture(None),
@@ -4297,52 +4441,63 @@ impl App {
                 },
                 Focus::Grid => match key.code {
                     KeyCode::Left => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Left);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('h') if vim => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Left);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Right => {
-                        let (nf, ni, hit_right) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Right);
+                        let (nf, ni, ns, hit_right) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
                         if hit_right {
                             self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
                         } else {
-                            self.focus = nf; self.plot_idx = ni;
+                            self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                         }
                     }
                     KeyCode::Char('l') if vim => {
-                        let (nf, ni, hit_right) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Right);
+                        let (nf, ni, ns, hit_right) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
                         if hit_right {
                             self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
                         } else {
-                            self.focus = nf; self.plot_idx = ni;
+                            self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                         }
                     }
                     KeyCode::Up => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Up);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('k') if vim => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Up);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Down => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Down);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('j') if vim => {
-                        let (nf, ni, _) = move_visible_plot(&self.plots, &self.collapsed_sections, self.plot_idx, spec.grid_cols, NavDir::Down);
-                        self.focus = nf; self.plot_idx = ni;
+                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
+                        self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('G') if vim && !self.plots.is_empty() => {
+                        self.focused_section = None;
                         self.plot_idx = self.plots.len() - 1;
                     }
+                    KeyCode::Enter | KeyCode::Char(' ') if self.focused_section.is_some() => {
+                        if let Some(sec) = self.focused_section.clone() {
+                            self.toggle_section_fold(&sec, None);
+                        }
+                    }
                     KeyCode::Char('z') => {
-                        if let Some(p) = self.plots.get(self.plot_idx) {
+                        if let Some(sec) = self.focused_section.clone() {
+                            self.toggle_section_fold(&sec, None);
+                        } else if let Some(p) = self.plots.get(self.plot_idx) {
                             let sec = plot_section_name(p);
                             self.toggle_section_fold(&sec, None);
+                            if self.collapsed_sections.contains(&sec) {
+                                self.focused_section = Some(sec);
+                            }
                         }
                     }
                     KeyCode::Char('Z') => {
@@ -4633,6 +4788,37 @@ impl App {
                     self.mode = Mode::Workspace;
                 }
             }
+            Mode::ErrorModal { scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') | KeyCode::Enter => {
+                    self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_sub(1) };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_add(1) };
+                }
+                _ if ctrl_u => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_sub(8) };
+                }
+                _ if ctrl_d => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_add(8) };
+                }
+                KeyCode::PageUp => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_sub(8) };
+                }
+                KeyCode::PageDown => {
+                    self.mode = Mode::ErrorModal { scroll: scroll.saturating_add(8) };
+                }
+                KeyCode::Home => {
+                    self.mode = Mode::ErrorModal { scroll: 0 };
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.mode = Mode::ErrorModal { scroll: usize::MAX };
+                }
+                KeyCode::Char('m') => self.toggle_mouse_capture(None),
+                _ => {}
+            },
             Mode::SshAuth => {}
         }
         false
@@ -4641,7 +4827,10 @@ impl App {
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
             && !self.help_open
-            && !matches!(self.mode, Mode::SshAuth | Mode::ConfigTable { .. } | Mode::RunDetail { .. })
+            && !matches!(
+                self.mode,
+                Mode::SshAuth | Mode::ErrorModal { .. } | Mode::ConfigTable { .. } | Mode::RunDetail { .. }
+            )
             && !self.selected.is_empty()
             && match self.render_mode {
                 RenderMode::Auto => self.kitty_supported,
@@ -4697,6 +4886,7 @@ impl App {
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
+                Mode::ErrorModal { scroll } => self.draw_error_modal(f, body_area, scroll),
                 Mode::SshAuth => self.draw_ssh_auth(f, body_area),
             }
         }
@@ -4789,7 +4979,13 @@ impl App {
 
     fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
-        let src = if snap.mode == "ssh" {
+        let src = if let Some(ref rp) = self.active_remote_pull {
+            let target = match rp.remote.run_id {
+                Some(ref rid) => format!("{}/{}/{}", rp.remote.entity, rp.remote.project, rid),
+                None => format!("{}/{}", rp.remote.entity, rp.remote.project),
+            };
+            format!("{} {}", rp.provider, truncate(&target, 36))
+        } else if snap.mode == "ssh" {
             format!("ssh: {}", truncate(&snap.ssh, 36))
         } else {
             format!("local: {}", truncate(&snap.dir, 36))
@@ -4873,7 +5069,15 @@ impl App {
         }
         let right = if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
-            let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
+            let remote_syncing = self
+                .active_remote_pull
+                .as_ref()
+                .map_or(false, |p| p.syncing.load(Ordering::Relaxed));
+            let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing || remote_syncing {
+                "Syncing"
+            } else {
+                "Refreshing"
+            });
             Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.accent)))
         } else {
             None
@@ -5379,11 +5583,16 @@ impl App {
             area.height.saturating_sub(2).max(8)
         };
 
-        // Find the GridRow index containing the focused plot_idx
-        let focus_grid_row = rows
-            .iter()
-            .position(|r| matches!(r, GridRow::Plots(ids) if ids.contains(&self.plot_idx)))
-            .unwrap_or(0);
+        // Find the GridRow index containing the focused section header or plot_idx
+        let focus_grid_row = if let Some(ref fsec) = self.focused_section {
+            rows.iter()
+                .position(|r| matches!(r, GridRow::Header { section, .. } if section == fsec))
+                .unwrap_or(0)
+        } else {
+            rows.iter()
+                .position(|r| matches!(r, GridRow::Plots(ids) if ids.contains(&self.plot_idx)))
+                .unwrap_or(0)
+        };
         // Ensure focused row (and its immediately preceding header if any) fits in viewport
         let mut start = self.plot_row_scroll.min(rows.len().saturating_sub(1));
         if focus_grid_row < start {
@@ -5419,27 +5628,47 @@ impl App {
             match row {
                 GridRow::Header { section, count, folded } => {
                     let h_rect = Rect { x: area.x, y, width: area.width, height: 1 };
+                    let is_hdr_focused = self.focus == Focus::Grid
+                        && self.focused_section.as_deref() == Some(section.as_str());
                     let icon = if *folded { "+" } else { "−" };
-                    let lbl = format!(" {icon} {section} ({count}) ");
-                    let hint = if *folded { " click / [z] unfold " } else { " click / [z] fold " };
+                    let lbl = if is_hdr_focused {
+                        format!("▎ {icon} {section} ({count}) ")
+                    } else {
+                        format!(" {icon} {section} ({count}) ")
+                    };
+                    let hint = if is_hdr_focused {
+                        if *folded { " [Enter] unfold " } else { " [Enter] fold " }
+                    } else if *folded {
+                        " click / [z] unfold "
+                    } else {
+                        " click / [z] fold "
+                    };
                     let lbl_w = lbl.chars().count();
                     let hint_w = hint.chars().count();
                     let avail = area.width as usize;
-                    let lbl_st = if *folded {
-                        Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)
+                    let row_bg = if is_hdr_focused { self.theme.row_hi_bg } else { self.theme.canvas_bg };
+                    let lbl_st = if is_hdr_focused {
+                        Style::default().fg(self.focus_border_color()).bg(row_bg).add_modifier(Modifier::BOLD)
+                    } else if *folded {
+                        Style::default().fg(self.theme.muted).bg(row_bg).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
+                        Style::default().fg(self.theme.fg).bg(row_bg).add_modifier(Modifier::BOLD)
+                    };
+                    let hint_st = if is_hdr_focused {
+                        Style::default().fg(self.theme.fg).bg(row_bg)
+                    } else {
+                        Style::default().fg(self.theme.muted).bg(row_bg)
                     };
                     let mut spans = vec![Span::styled(lbl, lbl_st)];
                     if avail > lbl_w + hint_w + 2 {
                         let rule_w = avail - lbl_w - hint_w;
-                        spans.push(Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border)));
-                        spans.push(Span::styled(hint, Style::default().fg(self.theme.muted)));
+                        spans.push(Span::styled("─".repeat(rule_w), Style::default().fg(self.theme.border).bg(row_bg)));
+                        spans.push(Span::styled(hint, hint_st));
                     } else if avail > lbl_w {
-                        spans.push(Span::styled("─".repeat(avail - lbl_w), Style::default().fg(self.theme.border)));
+                        spans.push(Span::styled("─".repeat(avail - lbl_w), Style::default().fg(self.theme.border).bg(row_bg)));
                     }
                     f.render_widget(
-                        Paragraph::new(Line::from(spans)).style(Style::default().bg(self.theme.canvas_bg)),
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(row_bg)),
                         h_rect,
                     );
                     self.hits.section_headers.push((section.clone(), h_rect));
@@ -5460,7 +5689,9 @@ impl App {
                         .split(row_rect);
                     for (col, &idx) in indices.iter().enumerate() {
                         if let Some(pane) = self.plots.get(idx).cloned() {
-                            let focused = self.focus == Focus::Grid && idx == self.plot_idx;
+                            let focused = self.focus == Focus::Grid
+                                && self.focused_section.is_none()
+                                && idx == self.plot_idx;
                             self.hits.plot_cards.push((idx, col_rects[col]));
                             self.draw_plot_card(f, col_rects[col], &pane, focused);
                         }
@@ -6267,8 +6498,12 @@ impl App {
         let (lines, prompt, _) = modal.pty.snapshot();
         if let Some(ref err) = modal.failed {
             let red = Color::Rgb(239, 68, 68);
-            let box_w = area.width.min(88).max(40);
-            let box_h = area.height.min(24).max(12);
+            let box_w = ((area.width as usize * 86) / 100)
+                .max(52)
+                .min(area.width as usize) as u16;
+            let box_h = ((area.height as usize * 80) / 100)
+                .max(14)
+                .min(area.height as usize) as u16;
             let card = Rect {
                 x: area.x + area.width.saturating_sub(box_w) / 2,
                 y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -6278,7 +6513,7 @@ impl App {
             f.render_widget(Clear, card);
             let block = Block::default()
                 .title(Span::styled(
-                    format!(" SSH authentication failed  {} ", truncate(&modal.spec, 36)),
+                    format!(" SSH authentication failed  {} ", modal.spec),
                     Style::default().fg(red).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
@@ -6298,22 +6533,21 @@ impl App {
                 ])
                 .split(inner);
 
-            let wrap_w = parts[0].width.saturating_sub(2).max(20) as usize;
             let mut body: Vec<Line> = Vec::new();
-            for (i, chunk) in wrap_text(&modal.pty.cmd_display, wrap_w.saturating_sub(5)).into_iter().enumerate() {
-                let prefix = if i == 0 { "cmd: " } else { "     " };
-                body.push(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(self.theme.muted)),
-                    Span::styled(chunk, Style::default().fg(self.theme.muted)),
-                ]));
-            }
+            body.push(Line::from(vec![
+                Span::styled("cmd: ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(modal.pty.cmd_display.clone(), Style::default().fg(self.theme.muted)),
+            ]));
             body.push(Line::default());
-            for (i, chunk) in wrap_text(err, wrap_w.saturating_sub(8)).into_iter().enumerate() {
-                let prefix = if i == 0 { "Failed: " } else { "        " };
-                body.push(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(red).add_modifier(Modifier::BOLD)),
-                    Span::styled(chunk, Style::default().fg(red).add_modifier(Modifier::BOLD)),
-                ]));
+            body.push(Line::from(Span::styled(
+                "Failed:",
+                Style::default().fg(red).add_modifier(Modifier::BOLD),
+            )));
+            for err_line in err.lines() {
+                body.push(Line::from(Span::styled(
+                    format!("  {err_line}"),
+                    Style::default().fg(red).add_modifier(Modifier::BOLD),
+                )));
             }
             body.push(Line::default());
             body.push(Line::from(Span::styled(
@@ -6331,23 +6565,35 @@ impl App {
                 )));
             } else {
                 for l in &all_pty {
-                    for chunk in wrap_text(l, wrap_w.saturating_sub(2)) {
-                        body.push(Line::from(Span::styled(format!("  {chunk}"), Style::default().fg(self.theme.fg))));
-                    }
+                    body.push(Line::from(Span::styled(
+                        format!("  {l}"),
+                        Style::default().fg(self.theme.fg),
+                    )));
                 }
             }
             let view_h = parts[0].height as usize;
-            let max_scroll = body.len().saturating_sub(view_h.max(1));
+            let total_visual = wrapped_visual_lines(&body, parts[0].width);
+            let max_scroll = total_visual.saturating_sub(view_h.max(1));
             modal.scroll = modal.scroll.min(max_scroll);
             f.render_widget(
                 Paragraph::new(body)
-                    .scroll((modal.scroll as u16, 0))
+                    .wrap(Wrap { trim: false })
+                    .scroll((modal.scroll.min(u16::MAX as usize) as u16, 0))
                     .style(Style::default().bg(self.theme.surface_focus_bg)),
                 parts[0],
             );
+            let footer_text = if max_scroll > 0 {
+                format!(
+                    "Enter retry   ↑↓/PgUp/PgDn/wheel scroll ({}/{})   m toggle mouse to copy   Esc close",
+                    modal.scroll + 1,
+                    max_scroll + 1
+                )
+            } else {
+                "Enter retry   ↑↓/PgUp/PgDn scroll   m toggle mouse to copy   Esc close".into()
+            };
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    "Enter retry   ↑↓ scroll   m toggle mouse to copy   Esc close",
+                    footer_text,
                     Style::default().fg(self.theme.muted),
                 )))
                 .style(Style::default().bg(self.theme.surface_focus_bg)),
@@ -6465,6 +6711,125 @@ impl App {
             .alignment(Alignment::Right)
             .style(Style::default().bg(self.theme.surface_focus_bg)),
             footer_cols[1],
+        );
+    }
+
+    fn draw_error_modal(&mut self, f: &mut Frame, area: Rect, scroll: usize) {
+        let snap = self.source.status();
+        let has_err = snap.last_error.is_some();
+        let red = Color::Rgb(239, 68, 68);
+        let accent = if has_err { red } else { self.theme.accent };
+        let box_w = ((area.width as usize * 86) / 100)
+            .max(52)
+            .min(area.width as usize) as u16;
+        let box_h = ((area.height as usize * 80) / 100)
+            .max(14)
+            .min(area.height as usize) as u16;
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
+        let block = Block::default()
+            .title(Span::styled(
+                " Sync & Connection Error Details ",
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(accent))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),    // metadata + full wrapped error lines
+                Constraint::Length(1), // spacer
+                Constraint::Length(1), // footer hint
+            ])
+            .split(inner);
+
+        let mut body: Vec<Line> = vec![
+            Line::from(vec![
+                Span::styled("Mode:   ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(snap.mode.clone(), Style::default().fg(self.theme.fg)),
+            ]),
+            Line::from(vec![
+                Span::styled("Dir:    ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(snap.dir.clone(), Style::default().fg(self.theme.fg)),
+            ]),
+        ];
+        if !snap.ssh.is_empty() {
+            body.push(Line::from(vec![
+                Span::styled("SSH:    ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(snap.ssh.clone(), Style::default().fg(self.theme.fg)),
+            ]));
+        }
+        if let Some(ref c) = snap.cache_dir {
+            body.push(Line::from(vec![
+                Span::styled("Cache:  ", Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+                Span::styled(c.display().to_string(), Style::default().fg(self.theme.fg)),
+            ]));
+        }
+        body.push(Line::default());
+        if let Some(ref err) = snap.last_error {
+            body.push(Line::from(Span::styled(
+                "Failed:",
+                Style::default().fg(red).add_modifier(Modifier::BOLD),
+            )));
+            for raw_line in err.lines() {
+                body.push(Line::from(Span::styled(
+                    format!("  {raw_line}"),
+                    Style::default().fg(self.theme.fg),
+                )));
+            }
+        } else {
+            body.push(Line::from(Span::styled(
+                "No sync or connection errors reported.",
+                Style::default().fg(self.theme.muted),
+            )));
+        }
+        body.push(Line::default());
+        body.push(Line::from(Span::styled(
+            "Tip: press m to toggle mouse capture and drag-copy text, or run /ssh to reconnect.",
+            Style::default().fg(self.theme.muted),
+        )));
+
+        let view_h = parts[0].height as usize;
+        let total_visual = wrapped_visual_lines(&body, parts[0].width);
+        let max_scroll = total_visual.saturating_sub(view_h.max(1));
+        let clamped = scroll.min(max_scroll);
+        if clamped != scroll {
+            self.mode = Mode::ErrorModal { scroll: clamped };
+        }
+        f.render_widget(
+            Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .scroll((clamped.min(u16::MAX as usize) as u16, 0))
+                .style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[0],
+        );
+        let footer_text = if max_scroll > 0 {
+            format!(
+                "↑↓/PgUp/PgDn/wheel scroll ({}/{})   m toggle mouse to copy   Esc close",
+                clamped + 1,
+                max_scroll + 1
+            )
+        } else {
+            "↑↓/PgUp/PgDn scroll   m toggle mouse to copy   Esc close".into()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                footer_text,
+                Style::default().fg(self.theme.muted),
+            )))
+            .style(Style::default().bg(self.theme.surface_focus_bg)),
+            parts[2],
         );
     }
 
@@ -6708,13 +7073,27 @@ fn series_bounds(series: &[(String, Vec<(f64, f64)>)]) -> (f64, f64, f64, f64) {
     (x_min, x_max, y_min, y_max)
 }
 
-fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
-    let w = max_w.max(12);
-    let chars: Vec<char> = s.chars().collect();
-    if chars.is_empty() {
-        return vec![String::new()];
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_remote_pull();
     }
-    chars.chunks(w).map(|c| c.iter().collect()).collect()
+}
+
+fn wrapped_visual_lines(lines: &[Line<'_>], width: u16) -> usize {
+    let w = (width as usize).max(1);
+    let mut total = 0usize;
+    for line in lines {
+        let lw = line.width();
+        if lw == 0 {
+            total += 1;
+        } else {
+            // Word-wrap can break slightly earlier than exact char width; add 1 extra
+            // line slack on multi-line wrapped paragraphs so the bottom line is always reachable.
+            let exact = lw.div_ceil(w);
+            total += if exact > 1 { exact + 1 } else { 1 };
+        }
+    }
+    total
 }
 
 fn sanitize_filename(s: &str) -> String {
@@ -7562,9 +7941,39 @@ mod tests {
         assert_eq!(parse_slash_command("/fold sys").unwrap(), SlashCmd::Fold(Some("sys".into())));
         assert_eq!(parse_slash_command("/unfold all").unwrap(), SlashCmd::Unfold(Some("all".into())));
         assert_eq!(parse_slash_command("/tensorboard ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
+        assert_eq!(parse_slash_command("/tensor-board ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
         assert_eq!(parse_slash_command("/tb ./tb_logs").unwrap(), SlashCmd::Tensorboard("./tb_logs".into()));
         assert_eq!(parse_slash_command("/palette viridis").unwrap(), SlashCmd::Palette(Some("viridis".into())));
         assert_eq!(parse_slash_command("/vim on").unwrap(), SlashCmd::Vim(Some(true)));
         assert_eq!(parse_slash_command("/vim off").unwrap(), SlashCmd::Vim(Some(false)));
+
+        // Arrow traversal across section headers + Enter fold/unfold
+        let dir = env::temp_dir().join(format!("tt-tui-secnav-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        app.plots = vec![
+            PlotPane::new("train/loss".into(), XAxis::Step),
+            PlotPane::new("val/loss".into(), XAxis::Step),
+        ];
+        app.mode = Mode::Workspace;
+        app.focus = Focus::Grid;
+        app.plot_idx = 0; // train/loss
+        // Up from train/loss lands on "train" section header
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.focused_section.as_deref(), Some("train"));
+        // Enter folds "train"
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.collapsed_sections.contains("train"));
+        // Down from folded "train" header jumps directly to "val" header
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.focused_section.as_deref(), Some("val"));
+        // Down from unfolded "val" header enters val/loss (plot_idx = 1)
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.focused_section, None);
+        assert_eq!(app.plot_idx, 1);
+        // Left from header returns to Sidebar
+        app.focused_section = Some("val".into());
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sidebar);
     }
 }

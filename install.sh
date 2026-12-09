@@ -64,10 +64,16 @@ install_from_release() {
 
 install_from_cargo() {
   if command -v cargo >/dev/null 2>&1; then
-    say "No prebuilt release found for ${TARGET}; building from source via cargo..."
-    cargo install --git "https://github.com/${REPO}" --force
-    INSTALL_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
-    return 0
+    say "Installing tinytrack..."
+    err_log="$(mktemp)"
+    if cargo install --quiet --git "https://github.com/${REPO}" --force >/dev/null 2>"$err_log"; then
+      rm -f "$err_log"
+      INSTALL_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
+      return 0
+    fi
+    last_err="$(tail -n 5 "$err_log" 2>/dev/null || true)"
+    rm -f "$err_log"
+    err "cargo install failed: ${last_err}"
   fi
   say "No prebuilt release found for ${TARGET}, and cargo is not installed."
   say "Install Rust in one line, then re-run:"

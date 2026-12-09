@@ -487,8 +487,8 @@ fn feed_pty_chunk(state: &mut SshPtyState, bytes: &[u8]) {
                 state.current_prompt.clear();
                 if !line.trim().is_empty() {
                     state.lines.push(line);
-                    if state.lines.len() > 32 {
-                        let excess = state.lines.len() - 32;
+                    if state.lines.len() > 200 {
+                        let excess = state.lines.len() - 200;
                         state.lines.drain(0..excess);
                     }
                 }
@@ -753,20 +753,15 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
 }
 
 fn format_pty_error(lines: &[String], status_str: &str) -> String {
-    let tail: Vec<&str> = lines
+    let non_empty: Vec<&str> = lines
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
         .collect();
-    if tail.is_empty() {
+    if non_empty.is_empty() {
         format!("ssh exited with {status_str}")
     } else {
-        tail.join(" | ")
+        non_empty.join("\n").chars().take(4096).collect()
     }
 }
 
@@ -838,7 +833,7 @@ fn sync_loop(
                     let err = if combined.is_empty() {
                         format!("rsync exited with {}", out.status)
                     } else {
-                        combined.join("\n").chars().take(500).collect()
+                        combined.join("\n").chars().take(8192).collect()
                     };
                     st.last_error = Some(err);
                 }
@@ -944,7 +939,7 @@ mod tests {
                 ],
                 "exit status: 255",
             ),
-            "Warning: Permanently added host | Permission denied (publickey,keyboard-interactive)."
+            "Warning: Permanently added host\nPermission denied (publickey,keyboard-interactive)."
         );
         assert_eq!(format_pty_error(&[], "exit status: 255"), "ssh exited with exit status: 255");
     }
