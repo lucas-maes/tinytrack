@@ -79,3 +79,4 @@ tinytrack/
   - Preemption rewind stitching (no sawtooths)
   - Multi-rank / multi-shard merging
 - **Never break local macOS/CPU builds:** GPU telemetry (`nvml-wrapper`) must remain behind an optional feature or gracefully no-op when NVML is absent.
+- **Visual proof on every PR:** Every PR must include a GIF or screenshot illustrating the change for easy visual review.
