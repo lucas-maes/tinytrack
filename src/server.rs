@@ -382,6 +382,22 @@ fn ssh_sock_path(target: &SshTarget) -> PathBuf {
     PathBuf::from(format!("/tmp/tt-ssh-{}.sock", hex_encode(&h.as_bytes()[..8])))
 }
 
+/// Cleanly close and remove any existing SSH ControlMaster socket for `ssh_spec`.
+pub fn reset_ssh_master(ssh_spec: &str, default_dir: &str) {
+    if let Ok(target) = parse_ssh_spec(ssh_spec, default_dir) {
+        let sock = ssh_sock_path(&target);
+        let sock_opt = format!("ControlPath={}", sock.display());
+        let _ = Command::new("ssh")
+            .args(&target.ssh_opts)
+            .args(["-O", "exit", "-o", &sock_opt, &target.host])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(&sock);
+    }
+}
+
 /// Check quietly whether an authenticated SSH ControlMaster socket is already open.
 pub fn ssh_master_alive(ssh_spec: &str, default_dir: &str) -> Result<bool, String> {
     let target = parse_ssh_spec(ssh_spec, default_dir)?;
@@ -705,27 +721,39 @@ fn spawn_in_pty(mut cmd: Command, cmd_display: String) -> Result<SshPtyAuth, Str
     thread::spawn(move || {
         let mut child = child;
         let wait_res = child.wait();
-        let max_wait_ms = match &wait_res {
-            Ok(s) if s.success() => 200,
-            _ => 600,
-        };
-        let mut waited = 0u64;
-        while !reader_done_rx.load(Ordering::Acquire) && waited < max_wait_ms {
-            thread::sleep(Duration::from_millis(10));
-            waited += 10;
-        }
-        if let Ok(mut st) = state_waiter.lock() {
-            let trailing = st.current_prompt.trim().to_string();
-            if !trailing.is_empty() {
-                st.lines.push(trailing);
-                st.current_prompt.clear();
+        match wait_res {
+            Ok(status) if status.success() => {
+                // On macOS, `ControlPersist=12h` can fork a background master that keeps the
+                // slave PTY fd open; mark `done = Ok(())` immediately on exit 0.
+                if let Ok(mut st) = state_waiter.lock() {
+                    if st.done.is_none() {
+                        st.done = Some(Ok(()));
+                    }
+                }
             }
-            if st.done.is_none() {
-                st.done = Some(match wait_res {
-                    Ok(status) if status.success() => Ok(()),
-                    Ok(status) => Err(format_pty_error(&st.lines, &status.to_string())),
-                    Err(e) => Err(format!("ssh wait error: {e}")),
-                });
+            Ok(status) => {
+                let mut waited = 0u64;
+                while !reader_done_rx.load(Ordering::Acquire) && waited < 250 {
+                    thread::sleep(Duration::from_millis(10));
+                    waited += 10;
+                }
+                if let Ok(mut st) = state_waiter.lock() {
+                    let trailing = st.current_prompt.trim().to_string();
+                    if !trailing.is_empty() {
+                        st.lines.push(trailing);
+                        st.current_prompt.clear();
+                    }
+                    if st.done.is_none() {
+                        st.done = Some(Err(format_pty_error(&st.lines, &status.to_string())));
+                    }
+                }
+            }
+            Err(e) => {
+                if let Ok(mut st) = state_waiter.lock() {
+                    if st.done.is_none() {
+                        st.done = Some(Err(format!("ssh wait error: {e}")));
+                    }
+                }
             }
         }
     });
@@ -752,6 +780,12 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
     cmd_args.extend([
         "-o".to_string(),
         "BatchMode=no".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=2".to_string(),
         "-o".to_string(),
         "ControlMaster=yes".to_string(),
         "-o".to_string(),
@@ -803,6 +837,12 @@ fn build_ssh_transport(target: &SshTarget) -> String {
         "ControlPersist=12h".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=2".to_string(),
     ];
     for opt in &target.ssh_opts {
         parts.push(quote_rsync_arg(opt));
@@ -832,7 +872,11 @@ pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=5",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=2",
             &target.host,
             &remote_cmd,
         ])
@@ -862,7 +906,7 @@ fn sync_loop(
         }
 
         let mut cmd = Command::new("rsync");
-        cmd.args(["-az", "--append", "--partial", "-e", &ssh_transport]);
+        cmd.args(["-az", "--append", "--partial", "--timeout=25", "-e", &ssh_transport]);
         if !include_media.load(Ordering::Relaxed) {
             cmd.arg("--exclude=media/");
         }

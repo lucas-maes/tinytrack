@@ -2271,6 +2271,7 @@ struct App {
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
     media_check_rx: Option<Receiver<(PendingMediaSource, bool)>>,
+    media_check_pending: Option<(PendingMediaSource, Instant)>,
     media_prompt: Option<MediaPromptState>,
     active_remote_pull: Option<ActiveRemotePull>,
     active_session: Option<RecentSource>,
@@ -2421,6 +2422,7 @@ impl App {
             pulling_label: None,
             pull_rx: None,
             media_check_rx: None,
+            media_check_pending: None,
             media_prompt: None,
             active_remote_pull: None,
             active_session: None,
@@ -2592,8 +2594,10 @@ impl App {
                     return;
                 }
                 let (tx, rx) = mpsc::channel();
+                let pending = PendingMediaSource::Wandb { spec: spec.clone() };
                 self.pulling_label = Some("Checking remote media...".into());
                 self.media_check_rx = Some(rx);
+                self.media_check_pending = Some((pending, Instant::now()));
                 thread::spawn(move || {
                     let has = wandb_has_media(&remote);
                     let _ = tx.send((PendingMediaSource::Wandb { spec }, has));
@@ -2811,8 +2815,10 @@ impl App {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let pending = PendingMediaSource::Ssh { spec: spec.clone(), dir: dir.clone() };
         self.pulling_label = Some("Checking remote media...".into());
         self.media_check_rx = Some(rx);
+        self.media_check_pending = Some((pending, Instant::now()));
         thread::spawn(move || {
             let has = ssh_remote_has_media(&spec, &dir);
             let _ = tx.send((PendingMediaSource::Ssh { spec, dir }, has));
@@ -2939,6 +2945,7 @@ impl App {
         if let Some(rx) = &self.media_check_rx {
             if let Ok((src, has_media)) = rx.try_recv() {
                 self.media_check_rx = None;
+                self.media_check_pending = None;
                 self.pulling_label = None;
                 if has_media {
                     let prev_mode = if self.mode == Mode::MediaPrompt {
@@ -2954,6 +2961,17 @@ impl App {
                     });
                     self.mode = Mode::MediaPrompt;
                 } else {
+                    self.execute_pending_media_source(src, true);
+                }
+                dirty = true;
+            } else if self
+                .media_check_pending
+                .as_ref()
+                .map_or(false, |(_, t)| t.elapsed() >= Duration::from_secs(15))
+            {
+                self.media_check_rx = None;
+                self.pulling_label = None;
+                if let Some((src, _)) = self.media_check_pending.take() {
                     self.execute_pending_media_source(src, true);
                 }
                 dirty = true;
@@ -8427,6 +8445,25 @@ impl App {
                 body.push(Line::from(Span::styled(
                     format!("  {raw_line}"),
                     Style::default().fg(self.theme.fg),
+                )));
+            }
+            let lc = err.to_ascii_lowercase();
+            if lc.contains("permission denied")
+                || lc.contains("authentication failed")
+                || lc.contains("host key")
+                || lc.contains("controlpath")
+                || lc.contains("connection closed")
+                || lc.contains("timed out")
+            {
+                body.push(Line::default());
+                let reauth = if !snap.ssh.is_empty() {
+                    format!("Hint: SSH session may have expired — run /ssh {} to re-authenticate.", snap.ssh)
+                } else {
+                    "Hint: SSH session may have expired — run /ssh <spec> to re-authenticate.".into()
+                };
+                body.push(Line::from(Span::styled(
+                    reauth,
+                    Style::default().fg(self.theme.filter_accent).add_modifier(Modifier::BOLD),
                 )));
             }
         } else {
