@@ -5,7 +5,7 @@
 ## Design Philosophy
 
 - **Single Cargo crate**: library + unified `tinytrack` / `tt` binary built on 4 core storage/crypto crates (`blake3`, `chacha20poly1305` with `OsRng`, `serde`, `serde_json`) plus `ratatui` + `crossterm` for the interactive TUI, and optional `python` (`PyO3`) and `gpu` (`nvml-wrapper`) features.
-- **Terminal-first**: no web server, no browser build pipeline, no JavaScript. High-DPI plots render directly in the terminal via Kitty Graphics (Ghostty/Kitty/WezTerm) with crisp Braille/half-block fallback, or export cleanly to SVG/PNG/TSV/JSONL.
+- **Terminal-first**: no web server, no browser build pipeline, no JavaScript. High-DPI plots render directly in the terminal via Retina 2x Kitty Graphics (`o=z` zlib-compressed RGBA payloads, per-series max-coverage AA rasterizer, per-plot cache on Ghostty/Kitty/WezTerm; automatic Braille fallback on `Apple_Terminal`/`dumb`), or export cleanly to SVG/PNG/TSV/JSONL.
 - **Zero database on shared storage**: no SQLite or locks on NFS/Lustre/GPFS. Every logging process writes to its own exclusive append-only binary shard.
 - **Zero async runtime**: plain `std::thread` and `std::sync::mpsc` for fast compile times and easy debugging.
 
@@ -34,9 +34,9 @@ Terminal / Agent / Scripts
 - `src/writer.rs` — Non-blocking background writer thread, fork-guard (`pid` check), periodic flushing, optional NVML/CPU telemetry.
 - `src/reader.rs` — Directory scanner, incremental tailer, last-attempt-wins preemption stitcher, LTTB downsampler, EMA smoother.
 - `src/server.rs` — SSH `SourceManager` (`rsync` over `ControlMaster=auto`, `ControlPersist=12h`) and POSIX PTY auth helper (`SshPtyAuth`) for password & Duo 2FA push clusters.
-- `src/tui.rs` — Interactive split-pane terminal harness (`ratatui` + `crossterm`), Kitty Graphics / Braille plots, `/` slash commands, and inline ghost-text autocomplete.
-- `src/cli.rs` — Unified `tinytrack` / `tt` CLI, scriptable subcommands (`ls`, `show`, `plot`, `diff`, `query`, `export`, `export-plot`, `convert`, `keygen`, `update`), and SVG plot renderer.
-- `src/theme.rs` — Built-in themes (`midnight`, `paper`, `terminal`, `nord`, `gruvbox`), custom JSON theme discovery, and persisted `UserConfig`.
-- `src/import.rs` — W&B and SwanLab run converter (remote API + local W&B run directories).
+- `src/tui.rs` — Interactive split-pane terminal harness (`ratatui` + `crossterm`), Retina 2x Kitty Graphics (`o=z`) / Braille plots, drag-to-zoom, 2-phase W&B loading, live looping image/video media viewer, `/` slash commands, and inline ghost-text autocomplete.
+- `src/cli.rs` — Unified `tinytrack` / `tt` CLI, declarative deep-link flags, `tt view`, `tt skill`, scriptable subcommands (`ls`, `show`, `plot`, `diff`, `query`, `export`, `export-plot`, `convert`, `keys`, `keygen`, `update`), and SVG plot renderer.
+- `src/theme.rs` — 36 built-in themes (36 unique 12-color palettes), 9 standalone plot palettes, custom `.toml`/`.json` theme discovery, `keybindings.toml`, and persisted `UserConfig`.
+- `src/import.rs` — 2-phase W&B (online + offline `.wandb` LevelDB/protobuf + media), SwanLab, TensorBoard (`.tfevents` scalars + images), and CSV/TSV/JSONL table converter writing to isolated `~/.cache/tinytrack/imports/` & `views/`.
 - `src/lib.rs` — Crate exports + optional `PyO3` Python module (`PyWriter`, `PyStore`, `run_cli`).
 - `python/tinytrack/__init__.py` — Thin Python logging & read/query wrapper (`.item()`, nested dict flattening, distributed env auto-detection, `atexit` flush).

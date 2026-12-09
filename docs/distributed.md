@@ -27,7 +27,7 @@ Background threads do not survive `os.fork()`. The Rust `Writer` records the `pi
 
 1. Pass a deterministic `id` (e.g., `id="llama8b-lr3e4"`).
 2. On start, `tinytrack` scans `events/` for the highest attempt index for this shard and opens `a(N+1)` (e.g., `r0000_a0002.bin`). Previous attempt files are never mutated.
-3. If the resumed job restarts from an earlier checkpoint (e.g., Attempt 1 reached step `10,500`, Attempt 2 resumes at step `10,000`), the server stitches attempts using **last-attempt-wins**:
+3. If the resumed job restarts from an earlier checkpoint (e.g., Attempt 1 reached step `10,500`, Attempt 2 resumes at step `10,000`), `tinytrack`'s reader stitches attempts using **last-attempt-wins**:
    - Points in attempt `k` with `step >= first_step(attempt k+1)` are masked by default.
    - Curves stay continuous with zero sawtooth artifacts.
-   - Pass `show_preempted=1` (or toggle in the UI) to inspect the discarded pre-crash tail.
+   - Pass `--show-preempted` (or `/preempted` in `tt`) to inspect the discarded pre-crash tail.

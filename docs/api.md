@@ -25,8 +25,10 @@ with tinytrack.init(
 
 ### Methods
 
-- `run.log(metrics: dict[str, float | int | Tensor], step: int)` — Non-blocking enqueue. Automatically calls `.item()` on 0-D PyTorch/NumPy scalars.
+- `run.log(metrics: dict[str, Any], step: int)` — Non-blocking enqueue. Recursively flattens nested dicts (`{"actor": {"kl": 0.02}}` → `"actor/kl"`) and automatically calls `.item()` on 0-D PyTorch/NumPy scalars.
 - `run.log_image(name: str, data: bytes, step: int, mime: str = "image/png")` — Writes an immutable blob into `media/` and logs a `MediaRef`.
+- `run.log_video(name: str, data_or_path: bytes | str | Path, step: int, mime: str | None = None)` — Logs raw bytes or a file path (auto-infers `video/mp4`, `image/gif`, `video/webm`) into `media/`.
+- `run.log_text(name: str, text: str, step: int)` — Writes UTF-8 text (`mime="text/plain"`) into `media/` (great for prompts/completions).
 - `run.summary(metrics: dict[str, Any])` — Atomically updates `summary.enc`.
 - `run.flush()` — Flushes buffered records to disk.
 - `run.finish(state: str = "finished")` — Flushes and writes a `Lifecycle` record (`"finished"`, `"preempted"`, `"crashed"`). Automatically invoked on context exit and `atexit`.

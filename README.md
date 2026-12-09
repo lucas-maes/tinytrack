@@ -32,6 +32,7 @@ tt                                  # interactive terminal UI (./runs)
 tt ssh user@cluster:/shared/runs    # stream a remote cluster over SSH
 tt wandb entity/project             # pull & inspect W&B runs
 tt tensorboard ./tb_logs            # convert & inspect TensorBoard logs
+tt view results.csv                 # plot any CSV / TSV / JSONL file
 ```
 
 ### Native Rust logger

@@ -138,7 +138,7 @@ See [Distributed Training](distributed.md) for `torchrun`, SLURM, and OpenMPI en
 
 ## Importing Existing W&B, TensorBoard & SwanLab Runs
 
-Pull or convert existing runs from **Weights & Biases**, **TensorBoard (`.tfevents`)**, or **SwanLab** into local (optionally encrypted) `tinytrack` storage so you can inspect, filter, diff, and plot them natively in `tt`:
+Pull or convert existing runs from **Weights & Biases** (online API or offline `.wandb` LevelDB/protobuf + media), **TensorBoard** (`.tfevents` scalars + images), or **SwanLab** into isolated local cache (`~/.cache/tinytrack/imports/`, never cluttering your local `./runs` unless `--dir` is passed):
 
 ```bash
 # TensorBoard .tfevents (single file or recursive logdir tree — pure Rust, zero TensorFlow dep)
@@ -146,23 +146,33 @@ tt tensorboard ./tb_logs                      # or `tt tb ./tb_logs`
 tt convert tensorboard ./tb_logs/events.out.tfevents.1700000000.host --dir ./runs
 
 # Weights & Biases (`tt convert`, `tt import`, and `tt pull` are aliases)
-tt convert wandb my-entity/my-project
+tt wandb my-entity/my-project
 tt convert wandb my-entity/my-project/abc123
 tt convert wandb https://wandb.ai/my-entity/my-project/runs/abc123
-tt convert wandb ./wandb/run-20260101_120000-abc123     # convert local W&B run dir
+tt convert wandb ./wandb/run-20260101_120000-abc123     # offline .wandb + files/ directory
 
 # SwanLab (uses SWANLAB_API_KEY or ~/.swanlab/.netrc)
-tt convert swanlab my-user/my-project
+tt swanlab my-user/my-project
 tt convert swanlab my-user/my-project/exp-01
-tt convert swanlab https://swanlab.cn/@my-user/my-project/runs/exp-01
 ```
 
-Or convert directly inside the interactive `tt` terminal harness without leaving your session:
+Inside `tt`, W&B runs load in **2 phases** (fast scalars appear first, followed by background media download with an optional confirmation modal & `Never ask again`).
 
-```text
-❯ /tensorboard ./tb_logs
-❯ /wandb my-entity/my-project/abc123
-❯ /swanlab my-user/my-project/exp-01
+## Ad-Hoc CSV / TSV / JSONL Plotting (`tt view`)
+
+Plot any tabular file or piped script output directly in the interactive terminal plotter:
+
+```bash
+tt view results.csv --x step --y reward,kl --group model --ema 0.8
+python eval.py --jsonl | tt view - --x tokens --y acc --zoom 0
+```
+
+## AI Coding Agent Workflow (`tt skill`)
+
+Print the built-in `SKILL.md` guide for Claude Code, OpenAI Codex, Antigravity, or Cursor:
+
+```bash
+tt skill
 ```
 
 - **Auth**: W&B checks `WANDB_API_KEY` then `~/.netrc` (`api.wandb.ai`); SwanLab checks `SWANLAB_API_KEY` then `~/.swanlab/.netrc`. Optional self-hosted endpoints are supported via `WANDB_BASE_URL` and `SWANLAB_BASE_URL`.

@@ -29,9 +29,16 @@ When plotting more than 12 runs simultaneously, `tinytrack` automatically cycles
 - Runs `25–36`: `┈` Dotted
 - Runs `37–48`: `╍` Dash-dot
 
-## Create a Custom Theme in 10 Lines
+## Create a Custom Theme (TOML or JSON)
 
-Drop any `*.json` file into `~/.config/tinytrack/themes/` (or `./themes/` in your project). See [themes/catppuccin-latte.json](../themes/catppuccin-latte.json) for a ready-to-copy example:
+Scaffold a ready-to-edit custom theme in `~/.config/tinytrack/themes/` with one command:
+
+```bash
+tt theme new my-theme          # creates ~/.config/tinytrack/themes/my-theme.toml
+tt theme new my-theme --json   # or JSON format
+```
+
+You can also drop any `*.toml` or `*.json` file into `~/.config/tinytrack/themes/` (or `./themes/`). See [themes/catppuccin-latte.json](../themes/catppuccin-latte.json) for a JSON example:
 
 ```json
 {
@@ -50,11 +57,24 @@ Drop any `*.json` file into `~/.config/tinytrack/themes/` (or `./themes/` in you
 
 Any custom theme is discovered automatically on startup (a custom file with the same `name` overrides a built-in).
 
+## Custom Keybindings (`keybindings.toml`)
+
+Customize TUI hotkeys via `~/.config/tinytrack/keybindings.toml`:
+
+```bash
+tt keys init       # generates default ~/.config/tinytrack/keybindings.toml
+tt keys            # inspect active bindings
+```
+
+Inside `tt`, run `/keys init` or `/keys reload` to apply edits without restarting, or `/vim on` (`tt vim on`) to enable Vim navigation (`h`/`j`/`k`/`l`, `G`, `Ctrl+d`/`Ctrl+u`, `:`).
+
 ## Switching Themes, Palettes & Options
 
 - **Terminal TUI (`tt`)**:
   - `/theme [name]` — scrollable live-preview Theme Picker (`Tab`/`→` accepts ghost autocomplete)
   - `/palette [name]` — live-preview plot curve palette switcher (`Esc` restores, `Enter` saves)
+  - `/keys [init|reload]` — create or reload custom keybindings
+  - `/vim [on|off]` — toggle Vim navigation
   - `/config` — view persisted options and custom themes path
-  - `/set <key> <val>` — persist `theme`, `ema`, `sync_secs`, or `show_preempted` to `~/.config/tinytrack/config.json`
-- **CLI**: `tt theme <name>`, `tt palette <name>`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`
+  - `/set <key> <val>` — persist `theme`, `palette`, `ema`, `sync_secs`, `show_preempted`, or `vim_keys` to `~/.config/tinytrack/config.json`
+- **CLI**: `tt theme <name>`, `tt palette <name>`, `tt keys [init]`, `tt vim [on|off]`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`
