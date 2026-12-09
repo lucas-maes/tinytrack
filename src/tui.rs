@@ -1459,6 +1459,7 @@ struct App {
     ac_idx: usize,
     theme_preview_backup: Option<String>,
     help_open: bool,
+    help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
     ui_url: Option<String>,
     tick: usize,
@@ -1554,6 +1555,7 @@ impl App {
             ac_idx: 0,
             theme_preview_backup: None,
             help_open: false,
+            help_scroll: 0,
             toast: None,
             ui_url: None,
             tick: 0,
@@ -2379,7 +2381,10 @@ impl App {
             Ok(SlashCmd::Update) => {
                 self.pending_update = true;
             }
-            Ok(SlashCmd::Help) => self.help_open = !self.help_open,
+            Ok(SlashCmd::Help) => {
+                self.help_open = !self.help_open;
+                self.help_scroll = 0;
+            }
             Ok(SlashCmd::Quit) => return true,
             Err(e) => self.set_toast(e, true),
         }
@@ -2406,6 +2411,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.help_open {
                     self.help_open = false;
+                    self.help_scroll = 0;
                     return;
                 }
                 if let Some(ac) = self.hits.ac_popup {
@@ -2510,7 +2516,9 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self.mode == Mode::Home {
+                if self.help_open {
+                    self.help_scroll = self.help_scroll.saturating_sub(2);
+                } else if self.mode == Mode::Home {
                     self.recent_cursor = self.recent_cursor.saturating_sub(1);
                 } else if let Mode::Diff { scroll } = self.mode {
                     self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) };
@@ -2535,7 +2543,9 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.mode == Mode::Home {
+                if self.help_open {
+                    self.help_scroll = self.help_scroll.saturating_add(2);
+                } else if self.mode == Mode::Home {
                     let len = self.home_items().len();
                     if len > 0 {
                         self.recent_cursor = (self.recent_cursor + 1).min(len - 1);
@@ -2576,8 +2586,25 @@ impl App {
             return true;
         }
         if self.help_open {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')) {
-                self.help_open = false;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                    self.help_open = false;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.help_scroll = self.help_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.help_scroll = self.help_scroll.saturating_add(10);
+                }
+                KeyCode::Home => self.help_scroll = 0,
+                _ => {}
             }
             return false;
         }
@@ -2669,7 +2696,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('/') => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
-            KeyCode::Char('?') => { self.help_open = true; return false; }
+            KeyCode::Char('?') => { self.help_open = true; self.help_scroll = 0; return false; }
             KeyCode::Char('q') => return true,
             KeyCode::Char('r') => { self.spinner_hold = 4; self.trigger_refresh(); return false; }
             _ => {}
@@ -3821,30 +3848,132 @@ impl App {
         f.render_widget(Paragraph::new(text).block(block), area);
     }
 
-    fn draw_help(&self, f: &mut Frame, area: Rect) {
+    fn draw_help(&mut self, f: &mut Frame, area: Rect) {
+        let allowed = allowed_commands(self.cmd_context());
+        let is_unlocked = |cmd: &str| allowed.iter().any(|(c, _)| *c == cmd);
+
+        const GROUPS: &[(&str, &[(&str, &str, &str, &str)])] = &[
+            (
+                "Sources & app",
+                &[
+                    ("/dir", "/dir <path>", "Open a local runs folder", "/dir ./runs"),
+                    ("/ssh", "/ssh <spec>", "Live-sync remote cluster (password & 2FA push)", "/ssh mila:/scratch/runs"),
+                    ("/wandb", "/wandb <spec|url|dir>", "Import & convert W&B runs", "/wandb team/proj/abc123"),
+                    ("/swanlab", "/swanlab <spec|url>", "Import & convert SwanLab runs", "/swanlab user/proj"),
+                    ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
+                    ("/config", "/config", "Show persisted config & themes folder", "/config"),
+                    ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
+                    ("/ui", "/ui [port]", "Start local Web UI in background", "/ui 8080"),
+                    ("/update", "/update", "Pull & reinstall latest tinytrack", "/update"),
+                    ("/help", "/help", "Toggle this help overlay (or press ?)", "/help"),
+                    ("/quit", "/quit", "Exit tinytrack cleanly", "/quit"),
+                ],
+            ),
+            (
+                "Workspace & filtering",
+                &[
+                    ("/ls", "/ls", "Return to Runs sidebar & Plot grid", "/ls"),
+                    ("/filter", "/filter <expr>", "Filter runs by tag, config, status, regex, or +/-", "/filter lr=3e-4"),
+                    ("/show", "/show <run>", "Inspect run config, summary & metrics", "/show exp-01"),
+                    ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
+                    ("/plot", "/plot <metric>", "Open a metric fullscreen", "/plot train/loss"),
+                    ("/newplot", "/newplot <y> [x]", "Add custom X/Y plot pane", "/newplot train/loss train/tokens"),
+                    ("/ema", "/ema <0..0.99>", "Set EMA curve smoothing", "/ema 0.85"),
+                    ("/preempted", "/preempted", "Toggle masked preemption tails", "/preempted"),
+                    ("/render", "/render <mode>", "Switch plot renderer (auto|kitty|braille|halfblock)", "/render kitty"),
+                    ("/refresh", "/refresh", "Trigger immediate local/SSH refresh", "/refresh"),
+                ],
+            ),
+            (
+                "Plot controls",
+                &[
+                    ("/xaxis", "/xaxis <step|time|m>", "Change focused plot X-axis", "/xaxis time"),
+                    ("/yaxis", "/yaxis <metric>", "Change focused plot Y-axis", "/yaxis val/loss"),
+                    ("/rename", "/rename <title>", "Visually rename focused plot", "/rename Pretrain Loss"),
+                    ("/export", "/export <fmt> [path]", "Export TSV, JSONL, SVG, or PNG", "/export png ~/Desktop/loss.png"),
+                ],
+            ),
+        ];
+
+        let mut lines: Vec<Line> = vec![
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(self.theme.green)),
+                Span::styled("unlocked here   ", Style::default().fg(self.theme.muted)),
+                Span::styled("○ ", Style::default().fg(self.theme.muted)),
+                Span::styled("unlocks once a project or plot is focused", Style::default().fg(self.theme.muted)),
+            ]),
+            Line::default(),
+        ];
+
+        for (group_title, cmds) in GROUPS {
+            lines.push(Line::from(Span::styled(
+                *group_title,
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            )));
+            for &(cmd, syntax, desc, example) in *cmds {
+                let unlocked = is_unlocked(cmd);
+                let dot_st = if unlocked {
+                    Style::default().fg(self.theme.green)
+                } else {
+                    Style::default().fg(self.theme.muted)
+                };
+                let syn_st = if unlocked {
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.accent)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(if unlocked { "  ● " } else { "  ○ " }, dot_st),
+                    Span::styled(format!("{syntax:<23} "), syn_st),
+                    Span::styled(desc, Style::default().fg(self.theme.fg)),
+                    Span::styled(format!(" · e.g. {example}"), Style::default().fg(self.theme.muted)),
+                ]));
+            }
+            lines.push(Line::default());
+        }
+
+        lines.push(Line::from(Span::styled(
+            "Navigation & mouse",
+            Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+        )));
+        for (keys, desc) in [
+            ("←/→/↑/↓ or hjkl", "Move between Runs sidebar, Plot grid & Home"),
+            ("PgUp / PgDn / Wheel", "Scroll Runs list, Plot grid, Diff, or Help"),
+            ("Click", "Click runs, checkboxes, [a] all/[c] none, plot cards, or pills"),
+            ("Space / Enter", "Toggle selection / Focus run or Zoom plot fullscreen"),
+            ("a / c", "Select all runs / Clear all selected runs (Runs sidebar)"),
+            ("e / x / y / n", "Cycle EMA / X-axis / Y-axis / Rename focused plot"),
+            ("t / g", "Export focused plot to TSV / PNG(SVG)"),
+            ("/  ·  Tab or →", "Open command bar · accept inline ghost completion"),
+        ] {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {keys:<22} "), Style::default().fg(self.theme.accent)),
+                Span::styled(desc, Style::default().fg(self.theme.fg)),
+            ]));
+        }
+
+        let inner_h = area.height.saturating_sub(2) as usize;
+        let max_scroll = lines.len().saturating_sub(inner_h.max(1));
+        self.help_scroll = self.help_scroll.min(max_scroll);
+
+        let title = if max_scroll > 0 {
+            format!(
+                "  tinytrack Help ({}/{}) · ↑↓/wheel scroll · Esc/?/q close  ",
+                self.help_scroll + 1,
+                max_scroll + 1
+            )
+        } else {
+            "  tinytrack Help (Esc/?/q to close)  ".into()
+        };
         let block = Block::default()
-            .title(Span::styled("  tinytrack Help (Esc to close)  ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
+            .title(Span::styled(title, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
             .borders(Borders::NONE)
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_focus_bg));
-        let mut lines = vec![
-            Line::from(Span::styled("Navigation & mouse", Style::default().fg(self.theme.muted))),
-            Line::from("  ←/→/↑/↓ or hjkl   Move between Runs sidebar & Plot grid"),
-            Line::from("  Click / Scroll    Click runs, checkboxes, plot cards, footer buttons, or command bar"),
-            Line::from("  Space / Enter     Toggle selection / Focus run or Zoom plot fullscreen"),
-            Line::from("  a / c             Select all runs / Clear all selected runs (Runs sidebar)"),
-            Line::from("  e / x / y / n     Cycle EMA / X-axis / Y-axis / Rename focused plot"),
-            Line::from("  t / g             Export focused plot to TSV / SVG(PNG)"),
-            Line::default(),
-            Line::from(Span::styled("Slash commands", Style::default().fg(self.theme.muted))),
-        ];
-        for (cmd, desc) in COMMANDS {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {cmd:<12} "), Style::default().fg(self.theme.accent)),
-                Span::styled(*desc, Style::default().fg(self.theme.muted)),
-            ]));
-        }
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        f.render_widget(
+            Paragraph::new(lines).scroll((self.help_scroll as u16, 0)).block(block),
+            area,
+        );
     }
 
     fn draw_input_bar(&mut self, f: &mut Frame, area: Rect) {
