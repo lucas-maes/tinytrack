@@ -386,6 +386,9 @@ fn ssh_sock_path(target: &SshTarget) -> PathBuf {
 pub fn ssh_master_alive(ssh_spec: &str, default_dir: &str) -> Result<bool, String> {
     let target = parse_ssh_spec(ssh_spec, default_dir)?;
     let sock = ssh_sock_path(&target);
+    if !sock.exists() {
+        return Ok(false);
+    }
     let sock_opt = format!("ControlPath={}", sock.display());
     let alive = Command::new("ssh")
         .args(&target.ssh_opts)
@@ -396,6 +399,9 @@ pub fn ssh_master_alive(ssh_spec: &str, default_dir: &str) -> Result<bool, Strin
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    if !alive {
+        let _ = fs::remove_file(&sock);
+    }
     Ok(alive)
 }
 
@@ -577,18 +583,17 @@ impl Drop for SshPtyAuth {
     }
 }
 
-/// Start an interactive SSH ControlMaster handshake attached to a pseudo-terminal (PTY)
-/// so the TUI can display password / Duo 2FA / push prompts without leaving raw mode.
 #[cfg(unix)]
-pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyAuth, String> {
+fn spawn_in_pty(mut cmd: Command, cmd_display: String) -> Result<SshPtyAuth, String> {
     use std::ffi::{CStr, CString};
     use std::os::unix::io::FromRawFd;
     use std::os::unix::process::CommandExt;
 
+    const O_RDWR: i32 = 0x0002;
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
-    const O_RDWR_NOCTTY: i32 = 0x0002 | 0x20000;
+    const O_NOCTTY: i32 = 0x20000;
     #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
-    const O_RDWR_NOCTTY: i32 = 0x0002 | 0x0100;
+    const O_NOCTTY: i32 = 0x0100;
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
     const TIOCSCTTY: std::ffi::c_ulong = 0x2000_7461;
@@ -608,12 +613,7 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
         fn dup2(oldfd: i32, newfd: i32) -> i32;
     }
 
-    let target = parse_ssh_spec(ssh_spec, default_dir)?;
-    let sock = ssh_sock_path(&target);
-    let sock_opt = format!("ControlPath={}", sock.display());
-    let _ = fs::remove_file(&sock);
-
-    let master_fd = unsafe { posix_openpt(O_RDWR_NOCTTY) };
+    let master_fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
     if master_fd < 0 {
         return Err(format!("posix_openpt failed: {}", io::Error::last_os_error()));
     }
@@ -632,44 +632,26 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
         CStr::from_ptr(ptr).to_bytes().to_vec()
     };
     let slave_cstr = CString::new(slave_name).map_err(|e| format!("invalid ptsname: {e}"))?;
-    let slave_fd = unsafe { open(slave_cstr.as_ptr(), O_RDWR_NOCTTY) };
-    if slave_fd < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { close(master_fd) };
-        return Err(format!("open slave pty failed: {err}"));
-    }
     let master_write_fd = unsafe { dup(master_fd) };
     if master_write_fd < 0 {
         let err = io::Error::last_os_error();
-        unsafe {
-            close(slave_fd);
-            close(master_fd);
-        }
+        unsafe { close(master_fd) };
         return Err(format!("dup master pty failed: {err}"));
     }
 
-    let mut cmd_args: Vec<String> = target.ssh_opts.clone();
-    cmd_args.extend([
-        "-o".to_string(),
-        "ControlMaster=yes".to_string(),
-        "-o".to_string(),
-        sock_opt.clone(),
-        "-o".to_string(),
-        "ControlPersist=12h".to_string(),
-        target.host.clone(),
-        "true".to_string(),
-    ]);
-    let cmd_display = format!("ssh {}", cmd_args.join(" "));
-
-    let mut cmd = Command::new("ssh");
-    cmd.args(&cmd_args);
-
+    // Open slave inside pre_exec AFTER setsid() without O_NOCTTY so the kernel
+    // reliably attaches it as the controlling terminal (/dev/tty) on macOS & Linux.
+    let slave_cstr_child = slave_cstr;
     unsafe {
         cmd.pre_exec(move || {
             if setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let _ = ioctl(slave_fd, TIOCSCTTY, 0);
+            let slave_fd = open(slave_cstr_child.as_ptr(), O_RDWR);
+            if slave_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = ioctl(slave_fd, TIOCSCTTY, 0 as std::ffi::c_int);
             if dup2(slave_fd, 0) < 0 || dup2(slave_fd, 1) < 0 || dup2(slave_fd, 2) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -686,14 +668,12 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
         Ok(c) => c,
         Err(e) => {
             unsafe {
-                close(slave_fd);
                 close(master_fd);
                 close(master_write_fd);
             }
-            return Err(format!("failed to spawn ssh: {e}"));
+            return Err(format!("failed to spawn child: {e}"));
         }
     };
-    unsafe { close(slave_fd) };
 
     let child_pid = child.id();
     let mut master_read = unsafe { fs::File::from_raw_fd(master_fd) };
@@ -757,6 +737,39 @@ pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyA
         child_pid,
         cancelled: AtomicBool::new(false),
     })
+}
+
+/// Start an interactive SSH ControlMaster handshake attached to a pseudo-terminal (PTY)
+/// so the TUI can display password / Duo 2FA / push prompts without leaving raw mode.
+#[cfg(unix)]
+pub fn start_ssh_master_pty(ssh_spec: &str, default_dir: &str) -> Result<SshPtyAuth, String> {
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
+    let _ = fs::remove_file(&sock);
+
+    let mut cmd_args: Vec<String> = target.ssh_opts.clone();
+    cmd_args.extend([
+        "-o".to_string(),
+        "BatchMode=no".to_string(),
+        "-o".to_string(),
+        "ControlMaster=yes".to_string(),
+        "-o".to_string(),
+        sock_opt,
+        "-o".to_string(),
+        "ControlPersist=12h".to_string(),
+        target.host.clone(),
+        "true".to_string(),
+    ]);
+    let cmd_display = format!("ssh {}", cmd_args.join(" "));
+
+    let mut cmd = Command::new("ssh");
+    cmd.args(&cmd_args)
+        .env_remove("SSH_ASKPASS")
+        .env_remove("DISPLAY")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+
+    spawn_in_pty(cmd, cmd_display)
 }
 
 fn format_pty_error(lines: &[String], status_str: &str) -> String {
@@ -988,5 +1001,49 @@ mod tests {
             "Warning: Permanently added host\nPermission denied (publickey,keyboard-interactive)."
         );
         assert_eq!(format_pty_error(&[], "exit status: 255"), "ssh exited with exit status: 255");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_dev_tty_interactive_prompt_roundtrip() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf 'Password: ' > /dev/tty; read line < /dev/tty; printf 'GOT:%s\\n' \"$line\" > /dev/tty",
+        ]);
+        let pty = spawn_in_pty(cmd, "sh pty test".to_string()).unwrap();
+
+        let mut saw_prompt = false;
+        for _ in 0..80 {
+            let (lines, prompt, done) = pty.snapshot();
+            if prompt.contains("Password:") || lines.iter().any(|l| l.contains("Password:")) {
+                saw_prompt = true;
+                break;
+            }
+            if done.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_prompt, "child did not write Password prompt to /dev/tty");
+
+        pty.send_line("secret42").unwrap();
+
+        let mut final_lines = Vec::new();
+        let mut final_done = None;
+        for _ in 0..80 {
+            let (lines, _, done) = pty.snapshot();
+            if done.is_some() {
+                final_lines = lines;
+                final_done = done;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(final_done, Some(Ok(())));
+        assert!(
+            final_lines.iter().any(|l| l.contains("GOT:secret42")),
+            "expected GOT:secret42 in {final_lines:?}"
+        );
     }
 }

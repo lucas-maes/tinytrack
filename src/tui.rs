@@ -2744,10 +2744,17 @@ impl App {
 
     fn open_recent(&mut self, src: RecentSource) {
         if self.is_warm_session(&src) {
-            self.explicit_home = false;
-            self.mode = Mode::Workspace;
-            self.focus = Focus::Sidebar;
-            return;
+            let ssh_still_alive = match src.ssh.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() => ssh_master_alive(s, &src.dir).unwrap_or(false),
+                _ => true,
+            };
+            if ssh_still_alive {
+                self.explicit_home = false;
+                self.mode = Mode::Workspace;
+                self.focus = Focus::Sidebar;
+                return;
+            }
+            self.active_session = None;
         }
         self.stop_remote_pull();
         match src.kind.as_deref() {
@@ -2884,14 +2891,16 @@ impl App {
             if t.elapsed() >= Duration::from_millis(90) {
                 let next_mode = target.clone();
                 self.pending_back = None;
-                if matches!(self.mode, Mode::ConfigTable { .. })
-                    && next_mode == Mode::Workspace
-                    && self.selected.is_empty()
-                    && self.focused_run.is_none()
-                {
-                    self.focus = Focus::Sidebar;
+                if !matches!(self.mode, Mode::SshAuth | Mode::MediaPrompt) {
+                    if matches!(self.mode, Mode::ConfigTable { .. })
+                        && next_mode == Mode::Workspace
+                        && self.selected.is_empty()
+                        && self.focused_run.is_none()
+                    {
+                        self.focus = Focus::Sidebar;
+                    }
+                    self.mode = next_mode;
                 }
-                self.mode = next_mode;
             }
             dirty = true;
         }
@@ -8078,8 +8087,8 @@ impl App {
             );
             return;
         }
-        let box_w = area.width.min(72).max(36);
-        let box_h = area.height.min(18).max(10);
+        let box_w = area.width.min(82).max(44);
+        let box_h = area.height.min(22).max(12);
         let card = Rect {
             x: area.x + area.width.saturating_sub(box_w) / 2,
             y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -8089,12 +8098,12 @@ impl App {
         f.render_widget(Clear, card);
         let block = Block::default()
             .title(Span::styled(
-                format!(" SSH authentication  {} ", truncate(&modal.spec, 36)),
+                format!(" SSH authentication  {} ", truncate(&modal.spec, 46)),
                 Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.border_focus))
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_focus_bg));
         let inner = block.inner(card);
@@ -8111,11 +8120,8 @@ impl App {
             ])
             .split(inner);
 
-        let max_lines = parts[0].height as usize;
-        let skip = lines.len().saturating_sub(max_lines);
         let mut out_lines: Vec<Line> = lines
             .iter()
-            .skip(skip)
             .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(self.theme.fg))))
             .collect();
         if out_lines.is_empty() {
@@ -8124,8 +8130,13 @@ impl App {
                 Style::default().fg(self.theme.muted),
             )));
         }
+        let total_vis = wrapped_visual_lines(&out_lines, parts[0].width);
+        let scroll_y = total_vis.saturating_sub(parts[0].height as usize) as u16;
         f.render_widget(
-            Paragraph::new(out_lines).style(Style::default().bg(self.theme.surface_focus_bg)),
+            Paragraph::new(out_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll_y, 0))
+                .style(Style::default().bg(self.theme.surface_focus_bg)),
             parts[0],
         );
 
@@ -9435,6 +9446,7 @@ mod tests {
 
     #[test]
     fn ssh_auth_prompt_masking_classification() {
+        assert_eq!(parse_slash_command("/ssh mila").unwrap(), SlashCmd::Ssh("mila".into()));
         assert!(is_secret_prompt("user@mila's password: ", &[]));
         assert!(is_secret_prompt("Enter passphrase for key '/Users/x/.ssh/id_ed25519': ", &[]));
         assert!(is_secret_prompt("", &["Password:".into()]));
