@@ -99,18 +99,6 @@ pub fn record_recent_source(cfg: &mut UserConfig, dir: String, ssh: Option<Strin
 pub fn builtin_themes() -> Vec<Theme> {
     vec![
         Theme {
-            name: "paper".into(),
-            bg: "#fcfefb".into(),
-            fg: "#3e4952".into(),
-            muted: "#64707a".into(),
-            border: "#e4e4e7".into(),
-            accent: "#2563eb".into(),
-            font: default_font(),
-            plot_font: default_plot_font(),
-            radius_px: 6,
-            palette: default_palette(),
-        },
-        Theme {
             name: "midnight".into(),
             bg: "#111318".into(),
             fg: "#e4e7ec".into(),
@@ -128,6 +116,18 @@ pub fn builtin_themes() -> Vec<Theme> {
                 "#facc15".into(),
                 "#f472b6".into(),
             ],
+        },
+        Theme {
+            name: "paper".into(),
+            bg: "#fcfefb".into(),
+            fg: "#3e4952".into(),
+            muted: "#64707a".into(),
+            border: "#e4e4e7".into(),
+            accent: "#2563eb".into(),
+            font: default_font(),
+            plot_font: default_plot_font(),
+            radius_px: 6,
+            palette: default_palette(),
         },
         Theme {
             name: "terminal".into(),
@@ -307,7 +307,9 @@ mod tests {
     #[test]
     fn builtin_themes_present() {
         let names: Vec<String> = builtin_themes().into_iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["paper", "midnight", "terminal", "nord", "gruvbox"]);
+        assert_eq!(names, vec!["midnight", "paper", "terminal", "nord", "gruvbox"]);
+        assert_eq!(UserConfig::default().theme, "midnight");
+        assert_eq!(get_theme("nonexistent-theme").name, "midnight");
     }
 
     #[test]

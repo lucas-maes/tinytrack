@@ -548,7 +548,8 @@ pub(crate) fn autocomplete(
 
 struct ThemeColors {
     name: String,
-    canvas_rgb: (u8, u8, u8),
+    surface_rgb: (u8, u8, u8),
+    surface_focus_rgb: (u8, u8, u8),
     grid_rgb: (u8, u8, u8),
     axis_rgb: (u8, u8, u8),
     palette_rgb: Vec<(u8, u8, u8)>,
@@ -581,9 +582,10 @@ impl ThemeColors {
         if no_color {
             return Self {
                 name: t.name.clone(),
-                canvas_rgb: (18, 18, 18),
-                grid_rgb: (36, 36, 36),
-                axis_rgb: (72, 72, 72),
+                surface_rgb: (25, 25, 28),
+                surface_focus_rgb: (31, 31, 36),
+                grid_rgb: (42, 42, 46),
+                axis_rgb: (78, 78, 84),
                 palette_rgb: DARK_TERM_PALETTE.to_vec(),
                 canvas_bg: Color::Reset,
                 surface_bg: Color::Reset,
@@ -619,39 +621,42 @@ impl ThemeColors {
         let palette: Vec<Color> = palette_rgb.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect();
         let is_midnight = t.name.eq_ignore_ascii_case("midnight");
         let base = if is_midnight { (18, 18, 18) } else { bg_rgb };
-        let grid_rgb = if is_light {
-            (base.0.saturating_sub(22), base.1.saturating_sub(22), base.2.saturating_sub(22))
+        let surface_rgb = if is_midnight {
+            (25, 25, 28)
+        } else if is_light {
+            (base.0.saturating_sub(7), base.1.saturating_sub(8), base.2.saturating_sub(10))
         } else {
-            (base.0.saturating_add(18), base.1.saturating_add(20), base.2.saturating_add(24))
+            (base.0.saturating_add(7), base.1.saturating_add(8), base.2.saturating_add(11))
+        };
+        let surface_focus_rgb = if is_midnight {
+            (31, 31, 36)
+        } else if is_light {
+            (base.0.saturating_sub(14), base.1.saturating_sub(16), base.2.saturating_sub(19))
+        } else {
+            (base.0.saturating_add(14), base.1.saturating_add(16), base.2.saturating_add(21))
+        };
+        let grid_rgb = if is_light {
+            (surface_rgb.0.saturating_sub(20), surface_rgb.1.saturating_sub(20), surface_rgb.2.saturating_sub(20))
+        } else {
+            (surface_rgb.0.saturating_add(18), surface_rgb.1.saturating_add(19), surface_rgb.2.saturating_add(22))
         };
         let axis_rgb = if is_light {
-            (base.0.saturating_sub(68), base.1.saturating_sub(68), base.2.saturating_sub(68))
+            (surface_rgb.0.saturating_sub(66), surface_rgb.1.saturating_sub(66), surface_rgb.2.saturating_sub(66))
         } else {
-            (base.0.saturating_add(50), base.1.saturating_add(54), base.2.saturating_add(62))
+            (surface_rgb.0.saturating_add(50), surface_rgb.1.saturating_add(52), surface_rgb.2.saturating_add(58))
         };
         Self {
             name: t.name.clone(),
-            canvas_rgb: base,
+            surface_rgb,
+            surface_focus_rgb,
             grid_rgb,
             axis_rgb,
             palette_rgb,
             canvas_bg: Color::Rgb(base.0, base.1, base.2),
-            surface_bg: if is_midnight {
-                Color::Rgb(18, 18, 18)
-            } else if is_light {
-                sink_rgb(base, 6, 7, 8)
-            } else {
-                lift_rgb(base, 6, 7, 9)
-            },
-            surface_focus_bg: if is_midnight {
-                Color::Rgb(24, 24, 24)
-            } else if is_light {
-                sink_rgb(base, 13, 15, 18)
-            } else {
-                lift_rgb(base, 14, 16, 20)
-            },
+            surface_bg: Color::Rgb(surface_rgb.0, surface_rgb.1, surface_rgb.2),
+            surface_focus_bg: Color::Rgb(surface_focus_rgb.0, surface_focus_rgb.1, surface_focus_rgb.2),
             row_hi_bg: if is_midnight {
-                Color::Rgb(34, 34, 34)
+                Color::Rgb(40, 40, 46)
             } else if is_light {
                 sink_rgb(base, 22, 25, 30)
             } else {
@@ -822,12 +827,13 @@ struct KittyPlot {
     rect: Rect,
     series: Vec<(String, Vec<(f64, f64)>)>,
     bounds: (f64, f64, f64, f64),
+    bg_rgb: (u8, u8, u8),
 }
 
 fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
     let (px_w, px_h) = ((w * 10).max(40), (h * 20).max(40));
-    let mut cv = RgbaCanvas::new(px_w, px_h, theme.canvas_rgb);
+    let mut cv = RgbaCanvas::new(px_w, px_h, kp.bg_rgb);
     for frac in [0.25f32, 0.50, 0.75] {
         let gy = ((px_h - 1) as f32 * frac).round() as usize;
         cv.hline(gy, theme.grid_rgb);
@@ -1603,11 +1609,11 @@ impl App {
                     let mut cfg = BTreeMap::new();
                     flatten_json(&r.config, "", &mut cfg);
                     if !cfg.is_empty() {
-                        rows.push("CONFIG".into());
+                        rows.push("Config".into());
                         for (k, v) in cfg.iter().take(8) { rows.push(format!("  {:<22} {v}", truncate(k, 22))); }
                         rows.push(String::new());
                     }
-                    rows.push(format!("{:<22} {:>9} {:>9} {:>9}  TREND", "METRIC", "MIN", "LAST", "MAX"));
+                    rows.push(format!("{:<22} {:>9} {:>9} {:>9}  Trend", "Metric", "Min", "Last", "Max"));
                     if let Ok(store) = self.source.store().lock() {
                         for m in &r.metrics {
                             let map = store.query_series(std::slice::from_ref(&r.run_dir), m, 256, self.ema, self.show_preempted);
@@ -2435,9 +2441,9 @@ impl App {
         let box_x = area.x + area.width.saturating_sub(box_w) / 2;
         let card_rect = Rect { x: box_x, y: vchunks[5].y, width: box_w, height: card_h };
         let title = if self.config.recent_sources.is_empty() {
-            " QUICK START "
+            " Quick start "
         } else {
-            " RECENT & QUICK START "
+            " Recent & quick start "
         };
         let block = Block::default()
             .title(Span::styled(title, Style::default().fg(self.theme.muted)))
@@ -2501,9 +2507,9 @@ impl App {
             Style::default().fg(self.theme.muted)
         };
         let title = if self.focused_run.is_some() {
-            format!("  RUNS ({}) · focused  ", self.runs.len())
+            format!("  Runs ({}) · focused  ", self.runs.len())
         } else {
-            format!("  RUNS ({})  ", self.runs.len())
+            format!("  Runs ({})  ", self.runs.len())
         };
 
         let parts = RLayout::default()
@@ -2577,8 +2583,8 @@ impl App {
         let cfg_title = self
             .runs
             .get(self.run_cursor)
-            .map(|r| format!("  CONFIG · {}  ", truncate(&r.id, 14)))
-            .unwrap_or_else(|| "  CONFIG & SUMMARY  ".to_string());
+            .map(|r| format!("  Config · {}  ", truncate(&r.id, 14)))
+            .unwrap_or_else(|| "  Config & summary  ".to_string());
         let cfg_block = Block::default()
             .title(Span::styled(cfg_title, Style::default().fg(self.theme.muted)))
             .borders(Borders::ALL)
@@ -2655,7 +2661,8 @@ impl App {
     fn draw_plot_card(&mut self, f: &mut Frame, area: Rect, pane: &PlotPane, focused: bool) {
         let series = self.collect_pane_series(pane, (area.width as usize) * 4);
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
-        let card_bg = self.theme.surface_bg;
+        let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
+        let card_rgb = if focused { self.theme.surface_focus_rgb } else { self.theme.surface_rgb };
         let border_col = if focused { self.theme.border_focus } else { self.theme.border };
         let t_style = if focused {
             Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
@@ -2695,7 +2702,7 @@ impl App {
         if self.use_kitty() {
             let inner = block.inner(area);
             f.render_widget(block, area);
-            self.draw_kitty_axes_and_record(f, inner, series, bounds, 8, false);
+            self.draw_kitty_axes_and_record(f, inner, series, bounds, 8, false, card_bg, card_rgb);
             return;
         }
         let marker = self.render_mode.chart_marker();
@@ -2741,6 +2748,8 @@ impl App {
         bounds: (f64, f64, f64, f64),
         y_col_w: u16,
         show_mid_x: bool,
+        card_bg: Color,
+        bg_rgb: (u8, u8, u8),
     ) {
         if inner.width <= y_col_w + 6 || inner.height < 4 {
             return;
@@ -2778,7 +2787,7 @@ impl App {
             )));
         }
         f.render_widget(
-            Paragraph::new(y_lines).style(Style::default().bg(self.theme.surface_bg)),
+            Paragraph::new(y_lines).style(Style::default().bg(card_bg)),
             top[0],
         );
 
@@ -2797,11 +2806,11 @@ impl App {
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(x_text, Style::default().fg(self.theme.muted))))
-                .style(Style::default().bg(self.theme.surface_bg)),
+                .style(Style::default().bg(card_bg)),
             bot[1],
         );
 
-        self.kitty_plots.push(KittyPlot { rect: top[1], series, bounds });
+        self.kitty_plots.push(KittyPlot { rect: top[1], series, bounds, bg_rgb });
     }
 
     fn draw_fullscreen(&mut self, f: &mut Frame, area: Rect, idx: usize) {
@@ -2871,7 +2880,7 @@ impl App {
                 ));
             }
             if self.use_kitty() {
-                self.draw_kitty_axes_and_record(f, parts[1], series, bounds, 10, true);
+                self.draw_kitty_axes_and_record(f, parts[1], series, bounds, 10, true, bg, self.theme.surface_rgb);
             } else {
                 let marker = self.render_mode.chart_marker();
                 let datasets: Vec<Dataset> = series
@@ -2965,7 +2974,7 @@ impl App {
             metric_keys.extend(r.metrics.iter().cloned());
         }
         let mut lines = Vec::new();
-        let mut hdr = vec![Span::styled(format!("{:<22}", "KEY"), Style::default().fg(self.theme.muted))];
+        let mut hdr = vec![Span::styled(format!("{:<22}", "Key"), Style::default().fg(self.theme.muted))];
         for (i, r) in runs.iter().enumerate() {
             hdr.push(Span::styled(format!(" {:<16}", truncate(&r.id, 16)), Style::default().fg(self.theme.series(i))));
         }
@@ -2979,7 +2988,7 @@ impl App {
             }
         }
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled("LATEST METRICS", Style::default().fg(self.theme.muted))));
+        lines.push(Line::from(Span::styled("Latest metrics", Style::default().fg(self.theme.muted))));
         let run_dirs: Vec<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
         if let Ok(store) = self.source.store().lock() {
             for mk in metric_keys {
@@ -3064,14 +3073,14 @@ impl App {
             .padding(Padding::new(2, 2, 1, 1))
             .style(Style::default().bg(self.theme.surface_focus_bg));
         let mut lines = vec![
-            Line::from(Span::styled("NAVIGATION & MOUSE", Style::default().fg(self.theme.muted))),
+            Line::from(Span::styled("Navigation & mouse", Style::default().fg(self.theme.muted))),
             Line::from("  ←/→/↑/↓ or hjkl   Move between Runs sidebar & Plot grid"),
             Line::from("  Click / Scroll    Click runs, checkboxes, plot cards, footer buttons, or command bar"),
             Line::from("  Space / Enter     Toggle selection / Focus run or Zoom plot fullscreen"),
             Line::from("  e / x / y / n     Cycle EMA / X-axis / Y-axis / Rename focused plot"),
             Line::from("  t / g             Export focused plot to TSV / SVG(PNG)"),
             Line::default(),
-            Line::from(Span::styled("SLASH COMMANDS", Style::default().fg(self.theme.muted))),
+            Line::from(Span::styled("Slash commands", Style::default().fg(self.theme.muted))),
         ];
         for (cmd, desc) in COMMANDS {
             lines.push(Line::from(vec![
@@ -3364,8 +3373,21 @@ mod tests {
         assert_ne!(nord.canvas_bg, gruvbox.canvas_bg);
         assert_ne!(paper.canvas_bg, paper.surface_bg);
         assert_ne!(paper.surface_bg, paper.surface_focus_bg);
+        assert_ne!(midnight.canvas_bg, midnight.surface_bg);
+        assert_ne!(midnight.surface_bg, midnight.surface_focus_bg);
         assert_eq!(paper.fg, Color::Rgb(62, 73, 82));
         assert_eq!(paper.accent, Color::Rgb(37, 99, 235));
+
+        let kp = KittyPlot {
+            rect: Rect { x: 0, y: 0, width: 10, height: 4 },
+            series: vec![],
+            bounds: (0.0, 1.0, 0.0, 1.0),
+            bg_rgb: midnight.surface_focus_rgb,
+        };
+        let (_, _, rgba) = render_rgba_plot(&kp, &midnight);
+        // Top-right pixel (away from left/bottom axes and horizontal gridlines) matches card bg
+        let idx = (1 * 100 + 95) * 4;
+        assert_eq!((rgba[idx], rgba[idx + 1], rgba[idx + 2]), midnight.surface_focus_rgb);
 
         let series = vec![("exp-01".to_string(), vec![(0.0, 2.5), (50.0, 1.1), (100.0, 0.4)])];
         let svg = render_plot_svg("train/loss", "step", &series, &get_theme("paper"));
