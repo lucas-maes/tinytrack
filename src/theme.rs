@@ -77,6 +77,14 @@ pub struct Theme {
     pub muted: String,
     pub border: String,
     pub accent: String,
+    #[serde(default)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    pub surface_focus: Option<String>,
+    #[serde(default)]
+    pub row_highlight: Option<String>,
+    #[serde(default)]
+    pub filter_accent: Option<String>,
     #[serde(default = "default_font")]
     pub font: String,
     #[serde(default = "default_plot_font")]
@@ -173,6 +181,10 @@ fn mk_theme(
         muted: muted.into(),
         border: border.into(),
         accent: accent.into(),
+        surface: None,
+        surface_focus: None,
+        row_highlight: None,
+        filter_accent: None,
         font: default_font(),
         plot_font: default_plot_font(),
         radius_px: 6,
@@ -401,6 +413,10 @@ pub fn builtin_themes() -> Vec<Theme> {
             muted: "#78828e".into(),
             border: "#22272e".into(),
             accent: "#94a3b8".into(),
+            surface: None,
+            surface_focus: None,
+            row_highlight: None,
+            filter_accent: None,
             font: "ui-monospace, SFMono-Regular, Menlo, monospace".into(),
             plot_font: default_plot_font(),
             radius_px: 4,
@@ -437,6 +453,191 @@ fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut prev_bs = false;
+    for (idx, c) in line.char_indices() {
+        match in_quote {
+            Some(q) => {
+                if c == q && !prev_bs {
+                    in_quote = None;
+                }
+                prev_bs = c == '\\' && !prev_bs;
+            }
+            None => match c {
+                '"' | '\'' => {
+                    in_quote = Some(c);
+                    prev_bs = false;
+                }
+                '#' => return &line[..idx],
+                _ => prev_bs = false,
+            },
+        }
+    }
+    line
+}
+
+fn unquote_toml_str(s: &str) -> String {
+    let t = s.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Pure-std TOML parser for flat custom theme files (`key = "val"`, `radius_px = 6`,
+/// single/multi-line `palette = ["#...", ...]`, and `#` comments).
+pub fn parse_theme_toml(raw: &str, fallback_name: &str) -> Option<Theme> {
+    let mut theme = builtin_themes().into_iter().next()?;
+    theme.name = fallback_name.to_string();
+    let mut saw_color = false;
+    let mut pending_key: Option<String> = None;
+    let mut pending_val = String::new();
+
+    let apply_kv = |theme: &mut Theme, saw_color: &mut bool, k: &str, v: &str| {
+        let s = unquote_toml_str(v);
+        match k {
+            "name" if !s.is_empty() => theme.name = s,
+            "bg" => {
+                theme.bg = s;
+                *saw_color = true;
+            }
+            "fg" => {
+                theme.fg = s;
+                *saw_color = true;
+            }
+            "muted" => theme.muted = s,
+            "border" => theme.border = s,
+            "accent" => theme.accent = s,
+            "surface" if !s.is_empty() => theme.surface = Some(s),
+            "surface_focus" if !s.is_empty() => theme.surface_focus = Some(s),
+            "row_highlight" if !s.is_empty() => theme.row_highlight = Some(s),
+            "filter_accent" if !s.is_empty() => theme.filter_accent = Some(s),
+            "font" if !s.is_empty() => theme.font = s,
+            "plot_font" if !s.is_empty() => theme.plot_font = s,
+            "radius_px" => {
+                if let Ok(r) = s.parse::<u8>() {
+                    theme.radius_px = r;
+                }
+            }
+            "palette" => {
+                let inner = v.trim().trim_start_matches('[').trim_end_matches(']');
+                let cols: Vec<String> = inner
+                    .split(',')
+                    .map(unquote_toml_str)
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if !cols.is_empty() {
+                    theme.palette = cols;
+                }
+            }
+            _ => {}
+        }
+    };
+
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ref k) = pending_key {
+            pending_val.push(' ');
+            pending_val.push_str(line);
+            if line.contains(']') {
+                apply_kv(&mut theme, &mut saw_color, k, &pending_val);
+                pending_key = None;
+                pending_val.clear();
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if v.starts_with('[') && !v.contains(']') {
+                pending_key = Some(k.to_string());
+                pending_val = v.to_string();
+            } else {
+                apply_kv(&mut theme, &mut saw_color, k, v);
+            }
+        }
+    }
+    if let Some(k) = pending_key {
+        apply_kv(&mut theme, &mut saw_color, &k, &pending_val);
+    }
+
+    saw_color.then_some(theme)
+}
+
+pub fn create_theme_template(name: &str, base: &Theme, as_json: bool) -> io::Result<PathBuf> {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if clean.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "theme name cannot be empty"));
+    }
+    let dir = themes_dir();
+    fs::create_dir_all(&dir)?;
+    let ext = if as_json { "json" } else { "toml" };
+    let path = dir.join(format!("{clean}.{ext}"));
+
+    let mut t = base.clone();
+    t.name = clean.clone();
+
+    let content = if as_json {
+        let json = serde_json::to_string_pretty(&t)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        format!("{json}\n")
+    } else {
+        let pal_lines = t
+            .palette
+            .iter()
+            .map(|c| format!("  \"{c}\","))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let opt_line = |key: &str, val: &Option<String>, example: &str| match val {
+            Some(v) => format!("{key} = \"{v}\""),
+            None => format!("# {key} = \"{example}\""),
+        };
+        format!(
+            "# tinytrack custom theme\n\
+             name = \"{}\"\n\
+             bg = \"{}\"\n\
+             fg = \"{}\"\n\
+             muted = \"{}\"\n\
+             border = \"{}\"\n\
+             accent = \"{}\"\n\
+             \n\
+             # Optional fine-grained TUI surface overrides:\n\
+             {}\n\
+             {}\n\
+             {}\n\
+             {}\n\
+             \n\
+             radius_px = {}\n\
+             palette = [\n{}\n]\n",
+            t.name,
+            t.bg,
+            t.fg,
+            t.muted,
+            t.border,
+            t.accent,
+            opt_line("surface", &t.surface, "#161a22"),
+            opt_line("surface_focus", &t.surface_focus, "#1c222d"),
+            opt_line("row_highlight", &t.row_highlight, "#222938"),
+            opt_line("filter_accent", &t.filter_accent, "#e5a54b"),
+            t.radius_px,
+            pal_lines,
+        )
+    };
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
 fn load_themes_from_dir(dir: &Path, out: &mut Vec<Theme>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -444,7 +645,12 @@ fn load_themes_from_dir(dir: &Path, out: &mut Vec<Theme>) {
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("json" | "toml")
+            )
+        })
         .collect();
     paths.sort();
 
@@ -452,15 +658,19 @@ fn load_themes_from_dir(dir: &Path, out: &mut Vec<Theme>) {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(mut theme) = serde_json::from_str::<Theme>(&raw) else {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom");
+        let parsed = match path.extension().and_then(|s| s.to_str()) {
+            Some("toml") => parse_theme_toml(&raw, stem),
+            _ => serde_json::from_str::<Theme>(&raw).ok(),
+        };
+        let Some(mut theme) = parsed else {
             continue;
         };
         if theme.name.trim().is_empty() {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                theme.name = stem.to_string();
-            } else {
-                continue;
-            }
+            theme.name = stem.to_string();
         }
         if theme.palette.is_empty() {
             theme.palette = default_palette();
@@ -624,5 +834,47 @@ mod tests {
         record_recent_source(&mut cfg, "/runs/5".into(), None);
         assert_eq!(cfg.recent_sources.len(), 8);
         assert_eq!(cfg.recent_sources[0].dir, "/runs/5");
+    }
+
+    #[test]
+    fn parse_toml_theme_and_create_template() {
+        let raw = r##"
+# Custom studio theme
+name = "studio-dark"
+bg = "#101216"
+fg = "#eef2f6"
+muted = "#8892a0"
+border = "#282e38"
+accent = "#38bdf8"
+surface = "#151821"
+surface_focus = "#1c212e"
+row_highlight = "#232a3a"
+filter_accent = "#f59e0b"
+radius_px = 4
+palette = [
+  "#38bdf8",
+  "#fb923c", # warm orange
+  "#34d399",
+]
+"##;
+        let t = parse_theme_toml(raw, "fallback").unwrap();
+        assert_eq!(t.name, "studio-dark");
+        assert_eq!(t.bg, "#101216");
+        assert_eq!(t.surface.as_deref(), Some("#151821"));
+        assert_eq!(t.surface_focus.as_deref(), Some("#1c212e"));
+        assert_eq!(t.row_highlight.as_deref(), Some("#232a3a"));
+        assert_eq!(t.filter_accent.as_deref(), Some("#f59e0b"));
+        assert_eq!(t.radius_px, 4);
+        assert_eq!(t.palette, vec!["#38bdf8", "#fb923c", "#34d399"]);
+
+        // Test loading both .toml and .json from a temp dir
+        let dir = env::temp_dir().join(format!("tinytrack-toml-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("studio-dark.toml"), raw).unwrap();
+        let mut list = builtin_themes();
+        load_themes_from_dir(&dir, &mut list);
+        assert!(list.iter().any(|x| x.name == "studio-dark"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

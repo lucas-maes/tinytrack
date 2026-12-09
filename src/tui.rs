@@ -10,9 +10,9 @@ use crate::import::{
 use crate::reader::{MediaItem, Point, RunInfo, Store};
 use crate::server::{ssh_master_alive, start_ssh_master_pty, SourceManager, SshPtyAuth};
 use crate::theme::{
-    builtin_palettes, get_theme, load_all_themes, load_config, parse_hex_rgb, record_recent_entry,
-    record_recent_source, resolve_palette, save_config, themes_dir, LineStyle, RecentSource, Theme,
-    UserConfig,
+    builtin_palettes, create_theme_template, get_theme, load_all_themes, load_config,
+    parse_hex_rgb, record_recent_entry, record_recent_source, resolve_palette, save_config,
+    themes_dir, LineStyle, RecentSource, Theme, UserConfig,
 };
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -500,6 +500,7 @@ pub(crate) enum SlashCmd {
     Preempted,
     Render(RenderMode),
     Theme(Option<String>),
+    ThemeNew { name: String, as_json: bool },
     Palette(Option<String>),
     Vim(Option<bool>),
     Config,
@@ -592,7 +593,27 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
             "halfblock" | "block" | "plain" | "line" => Ok(SlashCmd::Render(RenderMode::HalfBlock)),
             _ => Err("usage: /render <auto|kitty|braille|halfblock>".into()),
         },
-        "theme" => Ok(SlashCmd::Theme(if rest.is_empty() { None } else { Some(rest.into()) })),
+        "theme" => {
+            if rest.is_empty() {
+                Ok(SlashCmd::Theme(None))
+            } else {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts[0].eq_ignore_ascii_case("new") {
+                    if parts.len() < 2 {
+                        Err("usage: /theme new <name> [toml|json]".into())
+                    } else {
+                        let name = parts[1].to_string();
+                        let as_json = parts
+                            .get(2)
+                            .map(|f| matches!(f.to_ascii_lowercase().as_str(), "json" | "--json"))
+                            .unwrap_or(false);
+                        Ok(SlashCmd::ThemeNew { name, as_json })
+                    }
+                } else {
+                    Ok(SlashCmd::Theme(Some(rest.into())))
+                }
+            }
+        }
         "palette" => Ok(SlashCmd::Palette(if rest.is_empty() { None } else { Some(rest.into()) })),
         "vim" => match rest.to_ascii_lowercase().as_str() {
             "" | "toggle" => Ok(SlashCmd::Vim(None)),
@@ -1323,6 +1344,7 @@ struct ThemeColors {
     fg: Color,
     muted: Color,
     accent: Color,
+    filter_accent: Color,
     green: Color,
     red: Color,
     palette: Vec<Color>,
@@ -1361,6 +1383,7 @@ impl ThemeColors {
                 fg: Color::Reset,
                 muted: Color::Reset,
                 accent: Color::Reset,
+                filter_accent: Color::Reset,
                 green: Color::Reset,
                 red: Color::Reset,
                 palette: vec![Color::Reset],
@@ -1386,20 +1409,32 @@ impl ThemeColors {
         let palette: Vec<Color> = palette_rgb.iter().map(|&(r, g, b)| Color::Rgb(r, g, b)).collect();
         let is_midnight = t.name.eq_ignore_ascii_case("midnight");
         let base = if is_midnight { (18, 18, 18) } else { bg_rgb };
-        let surface_rgb = if is_midnight {
-            (25, 25, 28)
-        } else if is_light {
-            (base.0.saturating_sub(7), base.1.saturating_sub(8), base.2.saturating_sub(10))
-        } else {
-            (base.0.saturating_add(7), base.1.saturating_add(8), base.2.saturating_add(11))
-        };
-        let surface_focus_rgb = if is_midnight {
-            (31, 31, 36)
-        } else if is_light {
-            (base.0.saturating_sub(14), base.1.saturating_sub(16), base.2.saturating_sub(19))
-        } else {
-            (base.0.saturating_add(14), base.1.saturating_add(16), base.2.saturating_add(21))
-        };
+        let surface_rgb = t
+            .surface
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or_else(|| {
+                if is_midnight {
+                    (25, 25, 28)
+                } else if is_light {
+                    (base.0.saturating_sub(7), base.1.saturating_sub(8), base.2.saturating_sub(10))
+                } else {
+                    (base.0.saturating_add(7), base.1.saturating_add(8), base.2.saturating_add(11))
+                }
+            });
+        let surface_focus_rgb = t
+            .surface_focus
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or_else(|| {
+                if is_midnight {
+                    (31, 31, 36)
+                } else if is_light {
+                    (base.0.saturating_sub(14), base.1.saturating_sub(16), base.2.saturating_sub(19))
+                } else {
+                    (base.0.saturating_add(14), base.1.saturating_add(16), base.2.saturating_add(21))
+                }
+            });
         let grid_rgb = if is_light {
             (surface_rgb.0.saturating_sub(20), surface_rgb.1.saturating_sub(20), surface_rgb.2.saturating_sub(20))
         } else {
@@ -1420,13 +1455,20 @@ impl ThemeColors {
             canvas_bg: Color::Rgb(base.0, base.1, base.2),
             surface_bg: Color::Rgb(surface_rgb.0, surface_rgb.1, surface_rgb.2),
             surface_focus_bg: Color::Rgb(surface_focus_rgb.0, surface_focus_rgb.1, surface_focus_rgb.2),
-            row_hi_bg: if is_midnight {
-                Color::Rgb(40, 40, 46)
-            } else if is_light {
-                sink_rgb(base, 22, 25, 30)
-            } else {
-                lift_rgb(base, 22, 26, 34)
-            },
+            row_hi_bg: t
+                .row_highlight
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|(r, g, b)| Color::Rgb(r, g, b))
+                .unwrap_or_else(|| {
+                    if is_midnight {
+                        Color::Rgb(40, 40, 46)
+                    } else if is_light {
+                        sink_rgb(base, 22, 25, 30)
+                    } else {
+                        lift_rgb(base, 22, 26, 34)
+                    }
+                }),
             border: if is_midnight {
                 Color::Rgb(47, 47, 47)
             } else {
@@ -1448,6 +1490,12 @@ impl ThemeColors {
                 rgb(&t.muted, if is_light { (100, 112, 122) } else { (118, 118, 118) })
             },
             accent: rgb(&t.accent, if is_light { (37, 99, 235) } else { (96, 165, 250) }),
+            filter_accent: t
+                .filter_accent
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .map(|(r, g, b)| Color::Rgb(r, g, b))
+                .unwrap_or(Color::Rgb(229, 165, 75)),
             green: if is_light { Color::Rgb(13, 148, 136) } else { Color::Rgb(45, 212, 191) },
             red: if is_light { Color::Rgb(190, 24, 93) } else { Color::Rgb(244, 114, 182) },
             palette,
@@ -2170,6 +2218,7 @@ struct App {
     cmd_buf: String,
     ac_idx: usize,
     theme_preview_backup: Option<String>,
+    theme_prev_mode: Option<Mode>,
     active_palette: Option<String>,
     palette_preview_backup: Option<Option<String>>,
     help_open: bool,
@@ -2304,6 +2353,7 @@ impl App {
             cmd_buf: String::new(),
             ac_idx: 0,
             theme_preview_backup: None,
+            theme_prev_mode: None,
             active_palette,
             palette_preview_backup: None,
             help_open: false,
@@ -2963,7 +3013,7 @@ impl App {
 
     fn focus_border_color(&self) -> Color {
         if self.active_filter.is_some() && !self.theme.no_color {
-            Color::Rgb(229, 165, 75) // warm filter-amber (#e5a54b)
+            self.theme.filter_accent
         } else {
             self.theme.accent
         }
@@ -4015,6 +4065,9 @@ impl App {
                     .position(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
                     .unwrap_or(0);
                 let prev = self.theme.name.clone();
+                if !matches!(self.mode, Mode::ThemePicker { .. }) {
+                    self.theme_prev_mode = Some(self.mode.clone());
+                }
                 self.theme_scroll = 0;
                 self.mode = Mode::ThemePicker { themes, idx, prev };
             }
@@ -4022,6 +4075,15 @@ impl App {
                 Ok(msg) => self.set_toast(msg, false),
                 Err(e) => self.set_toast(e, true),
             },
+            Ok(SlashCmd::ThemeNew { name, as_json }) => {
+                match create_theme_template(&name, &self.raw_theme, as_json) {
+                    Ok(path) => {
+                        let _ = load_all_themes();
+                        self.set_toast(format!("✓ Created {}", path.display()), false);
+                    }
+                    Err(e) => self.set_toast(format!("theme new failed: {e}"), true),
+                }
+            }
             Ok(SlashCmd::Palette(None)) => {
                 let active = self.config.palette.as_deref().unwrap_or("theme");
                 let mut rows = vec![format!("Active palette: {active}"), String::new()];
@@ -4247,7 +4309,9 @@ impl App {
                                     Ok(msg) => self.set_toast(msg, false),
                                     Err(e) => self.set_toast(e, true),
                                 }
-                                self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                                self.mode = self.theme_prev_mode.take().unwrap_or_else(|| {
+                                    if self.runs.is_empty() { Mode::Home } else { Mode::Workspace }
+                                });
                             }
                         }
                         return;
@@ -5253,12 +5317,16 @@ impl App {
                             Err(e) => self.set_toast(e, true),
                         }
                     }
-                    self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                    self.mode = self.theme_prev_mode.take().unwrap_or_else(|| {
+                        if self.runs.is_empty() { Mode::Home } else { Mode::Workspace }
+                    });
                 }
                 KeyCode::Esc | KeyCode::Backspace => {
                     let restored = get_theme(&prev);
                     self.preview_theme(&restored);
-                    self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                    self.mode = self.theme_prev_mode.take().unwrap_or_else(|| {
+                        if self.runs.is_empty() { Mode::Home } else { Mode::Workspace }
+                    });
                 }
                 _ => {}
             },
@@ -5312,6 +5380,9 @@ impl App {
                     | Mode::ErrorModal { .. }
                     | Mode::ConfigTable { .. }
                     | Mode::RunDetail { .. }
+                    | Mode::ThemePicker { .. }
+                    | Mode::Info { .. }
+                    | Mode::Diff { .. }
                     | Mode::Media
             )
             && !self.selected.is_empty()
@@ -7936,8 +8007,10 @@ pub fn run_tui(
             if app.kitty_supported || app.render_mode == RenderMode::Kitty {
                 let mut kbuf = String::with_capacity(4096);
                 kbuf.push_str("\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\");
+                let suppress_fullscreen_kitty =
+                    matches!(app.mode, Mode::Fullscreen(_)) && app.hits.ac_popup.is_some();
                 for kp in &app.kitty_plots {
-                    if kp.rect.width < 6 || kp.rect.height < 3 {
+                    if suppress_fullscreen_kitty || kp.rect.width < 6 || kp.rect.height < 3 {
                         continue;
                     }
                     if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
@@ -8087,6 +8160,18 @@ mod tests {
         assert!(cmd_takes_args("/wandb"));
         assert!(!cmd_takes_args("/ls"));
         assert!(!cmd_takes_args("/diff"));
+        assert_eq!(parse_slash_command("/theme new mytheme").unwrap(), SlashCmd::ThemeNew { name: "mytheme".into(), as_json: false });
+        assert_eq!(parse_slash_command("/theme new mytheme json").unwrap(), SlashCmd::ThemeNew { name: "mytheme".into(), as_json: true });
+        let mut custom = get_theme("midnight");
+        custom.surface = Some("#112233".into());
+        custom.surface_focus = Some("#223344".into());
+        custom.row_highlight = Some("#334455".into());
+        custom.filter_accent = Some("#ffaa00".into());
+        let tc = ThemeColors::from_theme(&custom, false);
+        assert_eq!(tc.surface_bg, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(tc.surface_focus_bg, Color::Rgb(0x22, 0x33, 0x44));
+        assert_eq!(tc.row_hi_bg, Color::Rgb(0x33, 0x44, 0x55));
+        assert_eq!(tc.filter_accent, Color::Rgb(0xff, 0xaa, 0x00));
         assert_eq!(parse_slash_command("/media").unwrap(), SlashCmd::Media);
         assert_eq!(parse_slash_command("/images").unwrap(), SlashCmd::Media);
         assert_eq!(parse_slash_command("/videos").unwrap(), SlashCmd::Media);

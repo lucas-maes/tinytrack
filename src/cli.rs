@@ -1596,7 +1596,7 @@ pub fn run_update_with_progress<F: FnMut(u8, &str)>(
         return Ok(label);
     }
 
-    on_progress(10, "fetching repo");
+    on_progress(8, "fetching");
     let mut child = std::process::Command::new("cargo")
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -1604,8 +1604,8 @@ pub fn run_update_with_progress<F: FnMut(u8, &str)>(
         .stderr(std::process::Stdio::piped())
         .spawn()?;
 
-    let mut pct: u8 = 10;
-    let mut compiling_n: u16 = 0;
+    let mut pct: u8 = 8;
+    let mut compiling_n: u32 = 0;
     let mut last_err_line: Option<String> = None;
 
     if let Some(stderr) = child.stderr.take() {
@@ -1618,21 +1618,24 @@ pub fn run_update_with_progress<F: FnMut(u8, &str)>(
             }
             last_err_line = Some(trimmed.to_string());
             if trimmed.starts_with("Updating") {
-                pct = pct.max(10);
-                on_progress(pct, "fetching repo");
+                pct = pct.max(8);
+                on_progress(pct, "fetching");
             } else if trimmed.starts_with("Downloading") || trimmed.starts_with("Downloaded") {
-                pct = pct.max(22);
-                on_progress(pct, "downloading crates");
+                pct = pct.max(16);
+                on_progress(pct, "downloading");
+            } else if trimmed.starts_with("Compiling tinytrack") {
+                pct = pct.max(84);
+                on_progress(pct, "compiling tinytrack");
             } else if trimmed.starts_with("Compiling") {
                 compiling_n = compiling_n.saturating_add(1);
-                let comp_pct = 25 + ((compiling_n * 67) / 45).min(67) as u8;
-                pct = pct.max(comp_pct).min(92);
+                let comp_pct = (18 + (64 * compiling_n) / (compiling_n + 35)).min(82) as u8;
+                pct = pct.max(comp_pct);
                 on_progress(pct, "compiling");
             } else if trimmed.starts_with("Finished") {
-                pct = pct.max(95);
+                pct = pct.max(93);
                 on_progress(pct, "finalizing");
             } else if trimmed.starts_with("Installing") || trimmed.starts_with("Replacing") {
-                pct = pct.max(98);
+                pct = pct.max(97);
                 on_progress(pct, "installing");
             }
         }
@@ -1659,6 +1662,9 @@ pub fn run_update() -> std::io::Result<String> {
 }
 
 fn cmd_update(args: &[String]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
     let mut use_main = false;
     let mut verbose = false;
     for arg in args {
@@ -1678,16 +1684,38 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let mut spin_idx = 0usize;
-    let res = run_update_with_progress(use_main, false, |pct, stage| {
-        let filled = ((pct as usize) * 20) / 100;
-        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
-        let sp = SPINNER[spin_idx % SPINNER.len()];
-        spin_idx = spin_idx.wrapping_add(1);
-        print!("\r\x1b[K{sp} Updating tinytrack  [{bar}] {:>3}%  {stage}", pct);
-        let _ = std::io::stdout().flush();
+    let progress = Arc::new(Mutex::new((5u8, "checking release".to_string())));
+    let done = Arc::new(AtomicBool::new(false));
+    let prog_ui = Arc::clone(&progress);
+    let done_ui = Arc::clone(&done);
+
+    let spinner_handle = thread::spawn(move || {
+        const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let mut tick = 0usize;
+        while !done_ui.load(Ordering::Acquire) {
+            let (pct, stage) = prog_ui
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or((0, String::new()));
+            let filled = ((pct as usize) * 20) / 100;
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+            let sp = SPINNER[tick % SPINNER.len()];
+            tick = tick.wrapping_add(1);
+            print!("\r\x1b[K{sp} Updating tinytrack  [{bar}] {:>3}%  {stage}", pct);
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(80));
+        }
     });
+
+    let prog_cb = Arc::clone(&progress);
+    let res = run_update_with_progress(use_main, false, |pct, stage| {
+        if let Ok(mut g) = prog_cb.lock() {
+            *g = (pct, stage.to_string());
+        }
+    });
+    done.store(true, Ordering::Release);
+    let _ = spinner_handle.join();
+
     match res {
         Ok(label) => {
             println!(
@@ -1706,6 +1734,20 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
 fn cmd_theme(args: &[String]) -> Result<(), String> {
     let themes = crate::theme::load_all_themes();
     let mut cfg = crate::theme::load_config();
+    if args.first().map(String::as_str) == Some("new") {
+        let name = args
+            .get(1)
+            .ok_or("usage: tinytrack theme new <name> [--json|--toml]")?;
+        let as_json = args
+            .iter()
+            .skip(2)
+            .any(|a| matches!(a.as_str(), "--json" | "json"));
+        let base = crate::theme::get_theme(&cfg.theme);
+        let path = crate::theme::create_theme_template(name, &base, as_json)
+            .map_err(|e| format!("failed to create theme template: {e}"))?;
+        println!("Created theme template at {}", path.display());
+        return Ok(());
+    }
     if let Some(name) = args.first() {
         let found = themes
             .iter()
@@ -1969,7 +2011,7 @@ fn usage() {
            wandb|swanlab|tensorboard|tb <spec|url|local_path> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
-           theme [name] | palette [name] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
+           theme [name | new <name> [--json|--toml]] | palette [name] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
            update [--main] [--verbose] | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
