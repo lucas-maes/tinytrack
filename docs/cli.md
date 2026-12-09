@@ -5,9 +5,11 @@
 ## Install
 
 ```bash
-pip install .          # installs Python SDK + `tinytrack` & `tt` into PATH
+curl -fsSL https://raw.githubusercontent.com/lucas-maes/tinytrack/main/install.sh | sh
+# or with Python bindings:
+pip install git+https://github.com/lucas-maes/tinytrack
 # or Rust-only:
-cargo install --path . # installs `tinytrack` & `tt` binaries
+cargo install --git https://github.com/lucas-maes/tinytrack
 ```
 
 Every mode reads `TINYTRACK_DIR` (fallback `./runs`) and automatically decrypts runs when `TINYTRACK_KEY_FILE` or `TINYTRACK_KEY` is set. Terminal output respects `NO_COLOR` / `--no-color`.

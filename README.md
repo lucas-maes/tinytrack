@@ -16,6 +16,12 @@
 ### Install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/lucas-maes/tinytrack/main/install.sh | sh
+```
+
+For Python logging bindings (`import tinytrack`):
+
+```bash
 pip install git+https://github.com/lucas-maes/tinytrack
 ```
 
