@@ -368,11 +368,12 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "ls" | "runs" => Ok(SlashCmd::Ls),
         "filter" | "select" => {
             if rest.is_empty() {
-                Err("usage: /filter <all|none|tag:..|project:..|status:..|key=val|pat|+expr|-expr>".into())
+                Ok(SlashCmd::Select("reset".into()))
             } else {
                 Ok(SlashCmd::Select(rest.into()))
             }
         }
+        "unfilter" => Ok(SlashCmd::Select("reset".into())),
         "show" => {
             if rest.is_empty() { Err("usage: /show <run>".into()) } else { Ok(SlashCmd::Show(rest.into())) }
         }
@@ -659,7 +660,7 @@ pub(crate) fn apply_select_expr(
             }
             Ok(selected.len())
         }
-        "none" | "clear" => {
+        "none" | "clear" | "reset" => {
             selected.clear();
             Ok(0)
         }
@@ -730,7 +731,7 @@ pub(crate) fn autocomplete(
     metrics: &[String],
     themes: &[String],
 ) -> Vec<Suggestion> {
-    autocomplete_with_meta(input, runs, metrics, themes, &[], &[], &[], CmdContext::WorkspacePlot)
+    autocomplete_with_meta(input, runs, metrics, themes, &[], &[], &[], CmdContext::WorkspacePlot, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,6 +744,7 @@ pub(crate) fn autocomplete_with_meta(
     projects: &[String],
     config_keys: &[String],
     ctx: CmdContext,
+    has_filter: bool,
 ) -> Vec<Suggestion> {
     let raw = input.trim_start();
     if !raw.starts_with('/') {
@@ -800,8 +802,14 @@ pub(crate) fn autocomplete_with_meta(
             let p = body.to_ascii_lowercase();
             let mut opts: Vec<(String, String)> = Vec::new();
             if sign.is_empty() {
+                if has_filter {
+                    opts.push(("reset".into(), "clear active filter".into()));
+                }
                 opts.push(("all".into(), "select all runs".into()));
                 opts.push(("none".into(), "clear selection".into()));
+                if !has_filter {
+                    opts.push(("reset".into(), "clear active filter".into()));
+                }
             }
             for t in tags {
                 opts.push((format!("{sign}tag:{t}"), "tag".into()));
@@ -1503,6 +1511,7 @@ pub(crate) enum ActionBtn {
     Back,
     SelectAll,
     SelectNone,
+    ClearFilter,
 }
 
 #[derive(Default, Clone)]
@@ -1600,6 +1609,7 @@ struct App {
     theme: ThemeColors,
     runs: Vec<RunInfo>,
     selected: BTreeSet<String>,
+    active_filter: Option<String>,
     focused_run: Option<String>,
     run_cursor: usize,
     run_scroll: usize,
@@ -1695,6 +1705,7 @@ impl App {
             theme,
             runs: Vec::new(),
             selected: BTreeSet::new(),
+            active_filter: None,
             focused_run: None,
             run_cursor: 0,
             run_scroll: 0,
@@ -1866,6 +1877,7 @@ impl App {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
+                self.active_filter = None;
                 self.plots.clear();
                 self.focused_run = None;
                 self.explicit_home = false;
@@ -1890,6 +1902,7 @@ impl App {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
+                self.active_filter = None;
                 self.plots.clear();
                 self.focused_run = None;
                 self.explicit_home = false;
@@ -2072,6 +2085,7 @@ impl App {
             &self.all_projects(),
             &self.all_config_keys(),
             self.cmd_context(),
+            self.active_filter.is_some(),
         )
     }
 
@@ -2334,6 +2348,13 @@ impl App {
         }
     }
 
+    fn clear_filter(&mut self) {
+        self.active_filter = None;
+        self.focused_run = None;
+        self.selected.clear();
+        self.set_toast(format!("✓ Filter cleared (showing all {} runs)", self.runs.len()), false);
+    }
+
     fn trigger_action(&mut self, btn: ActionBtn) {
         match btn {
             ActionBtn::Ema => self.cycle_ema(),
@@ -2345,15 +2366,18 @@ impl App {
             ActionBtn::Copy => self.copy_plot_to_clipboard(),
             ActionBtn::Back => self.mode = Mode::Workspace,
             ActionBtn::SelectAll => {
+                self.active_filter = None;
                 self.focused_run = None;
                 let _ = apply_select_expr(&self.runs, &mut self.selected, "all");
                 self.set_toast(format!("✓ Selected {}/{} runs", self.selected.len(), self.runs.len()), false);
             }
             ActionBtn::SelectNone => {
+                self.active_filter = None;
                 self.focused_run = None;
                 let _ = apply_select_expr(&self.runs, &mut self.selected, "none");
                 self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
             }
+            ActionBtn::ClearFilter => self.clear_filter(),
         }
     }
 
@@ -2398,12 +2422,31 @@ impl App {
         match parsed {
             Ok(SlashCmd::Ls) => { self.mode = Mode::Workspace; self.focus = Focus::Sidebar; }
             Ok(SlashCmd::Select(expr)) => {
-                self.focused_run = None;
-                match apply_select_expr(&self.runs, &mut self.selected, &expr) {
-                    Ok(n) => {
-                        self.set_toast(format!("✓ Selected {n}/{} runs", self.runs.len()), false);
+                let lc = expr.trim().to_ascii_lowercase();
+                if lc == "reset" {
+                    self.clear_filter();
+                } else if lc == "all" || lc == "*" {
+                    self.active_filter = None;
+                    self.focused_run = None;
+                    let _ = apply_select_expr(&self.runs, &mut self.selected, "all");
+                    self.set_toast(
+                        format!("✓ Filter cleared (showing all {} runs)", self.runs.len()),
+                        false,
+                    );
+                } else if lc == "none" || lc == "clear" {
+                    self.active_filter = None;
+                    self.focused_run = None;
+                    self.selected.clear();
+                    self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
+                } else {
+                    self.focused_run = None;
+                    match apply_select_expr(&self.runs, &mut self.selected, &expr) {
+                        Ok(n) => {
+                            self.active_filter = Some(expr.trim().to_string());
+                            self.set_toast(format!("✓ Selected {n}/{} runs", self.runs.len()), false);
+                        }
+                        Err(e) => self.set_toast(e, true),
                     }
-                    Err(e) => self.set_toast(e, true),
                 }
             }
             Ok(SlashCmd::Show(q)) => match resolve_run(&self.runs, &q) {
@@ -2570,7 +2613,7 @@ impl App {
                 let secs = self.source.sync_secs;
                 match self.source.switch(String::new(), path.clone(), secs) {
                     Ok(_) => {
-                        self.runs.clear(); self.selected.clear(); self.plots.clear();
+                        self.runs.clear(); self.selected.clear(); self.active_filter = None; self.plots.clear();
                         self.focused_run = None; self.explicit_home = false; self.mode = Mode::Workspace;
                         self.spinner_hold = 3; self.record_current_source(); self.trigger_refresh();
                         self.set_toast(format!("✓ Dir → {path}"), false);
@@ -3308,7 +3351,7 @@ impl App {
         }
     }
 
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
         let src = if snap.mode == "ssh" {
             format!("ssh: {}", truncate(&snap.ssh, 36))
@@ -3324,6 +3367,30 @@ impl App {
         if self.encrypted {
             left.push(Span::styled("   XChaCha20-Poly1305", Style::default().fg(self.theme.green)));
         }
+        let cols = RLayout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(28)])
+            .split(area);
+        if let Some(ref expr) = self.active_filter {
+            let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+            let chip = format!("[filter: {} ×]", truncate(expr, 18));
+            let chip_x = cols[0].x.saturating_add((prefix_w + 3) as u16);
+            let chip_w = chip.chars().count() as u16;
+            if chip_x.saturating_add(chip_w) <= cols[0].x.saturating_add(cols[0].width) {
+                self.hits.buttons.push((
+                    ActionBtn::ClearFilter,
+                    Rect { x: chip_x, y: cols[0].y, width: chip_w, height: 1 },
+                ));
+            }
+            left.push(Span::raw("   "));
+            left.push(Span::styled(
+                chip,
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.surface_focus_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let right = if self.is_busy() {
             let sp = SPINNER[self.tick % SPINNER.len()];
             let lbl = self.pulling_label.as_deref().unwrap_or(if snap.syncing { "Syncing" } else { "Refreshing" });
@@ -3331,10 +3398,6 @@ impl App {
         } else {
             None
         };
-        let cols = RLayout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(28)])
-            .split(area);
         f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
         if let Some(r) = right {
             f.render_widget(Paragraph::new(Line::from(r)).alignment(Alignment::Right), cols[1]);
@@ -4254,7 +4317,7 @@ impl App {
                 "Workspace & filtering",
                 &[
                     ("/ls", "/ls", "Return to Runs sidebar & Plot grid", "/ls"),
-                    ("/filter", "/filter <expr>", "Filter runs by tag, config, status, regex, or +/-", "/filter lr=3e-4"),
+                    ("/filter", "/filter [expr|reset]", "Filter runs (tag/config/status/regex/+/-) or reset", "/filter lr=3e-4  /filter reset"),
                     ("/show", "/show <run>", "Inspect run config, summary & metrics", "/show exp-01"),
                     ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
                     ("/plot", "/plot <metric>", "Open a metric fullscreen", "/plot train/loss"),
@@ -4871,9 +4934,12 @@ mod tests {
         assert_eq!(apply_select_expr(&runs, &mut sel, "all").unwrap(), 3);
         assert_eq!(apply_select_expr(&runs, &mut sel, "none").unwrap(), 0);
 
-        // Autocomplete includes tags, projects, status, and config keys
+        // Autocomplete includes tags, projects, status, config keys, and reset
         assert_eq!(parse_slash_command("/filter tag:prod").unwrap(), SlashCmd::Select("tag:prod".into()));
         assert_eq!(parse_slash_command("/select tag:prod").unwrap(), SlashCmd::Select("tag:prod".into()));
+        assert_eq!(parse_slash_command("/filter").unwrap(), SlashCmd::Select("reset".into()));
+        assert_eq!(parse_slash_command("/filter reset").unwrap(), SlashCmd::Select("reset".into()));
+        assert_eq!(parse_slash_command("/unfilter").unwrap(), SlashCmd::Select("reset".into()));
         let sugs = autocomplete_with_meta(
             "/filter ",
             &[],
@@ -4883,9 +4949,22 @@ mod tests {
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
             CmdContext::WorkspaceSidebar,
+            false,
         );
         assert!(sugs.iter().any(|s| s.text == "/filter all"));
         assert!(sugs.iter().any(|s| s.text == "/filter tag:prod"));
+        let active_sugs = autocomplete_with_meta(
+            "/filter ",
+            &[],
+            &[],
+            &[],
+            &["prod".into()],
+            &["llm".into()],
+            &["lr".into()],
+            CmdContext::WorkspaceSidebar,
+            true,
+        );
+        assert_eq!(active_sugs[0].text, "/filter reset");
         let cfg_sugs = autocomplete_with_meta(
             "/filter lr",
             &[],
@@ -4895,6 +4974,7 @@ mod tests {
             &["llm".into()],
             &["lr".into(), "batch_size".into()],
             CmdContext::WorkspaceSidebar,
+            false,
         );
         assert_eq!(cfg_sugs[0].text, "/filter lr=");
     }
@@ -4922,7 +5002,7 @@ mod tests {
         assert!(ws_plot.iter().any(|(c, _)| *c == "/xaxis"));
         assert!(ws_plot.iter().any(|(c, _)| *c == "/export"));
 
-        let fs_sugs = autocomplete_with_meta("/", &[], &[], &[], &[], &[], &[], CmdContext::Fullscreen);
+        let fs_sugs = autocomplete_with_meta("/", &[], &[], &[], &[], &[], &[], CmdContext::Fullscreen, false);
         assert_eq!(fs_sugs[0].text, "/ema");
         assert_eq!(fs_sugs[1].text, "/xaxis");
         assert_eq!(fs_sugs[4].text, "/export");
@@ -5061,8 +5141,13 @@ mod tests {
         app.mode = Mode::Fullscreen(0);
         app.execute_slash("/filter lr=3e-4");
         assert!(app.mode == Mode::Fullscreen(0));
+        assert_eq!(app.active_filter.as_deref(), Some("lr=3e-4"));
         assert_eq!(app.selected.len(), 1);
         assert!(app.selected.contains("p/r1"));
+        app.execute_slash("/filter reset");
+        assert_eq!(app.active_filter, None);
+        assert!(app.selected.is_empty());
+        app.execute_slash("/filter lr=3e-4");
 
         // Enter in Runs sidebar toggles multi-run selection (does not clear other runs)
         app.mode = Mode::Workspace;
