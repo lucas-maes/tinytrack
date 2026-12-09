@@ -1558,6 +1558,49 @@ fn cmd_config() -> Result<(), String> {
     Ok(())
 }
 
+pub fn parse_rate_secs(input: &str) -> Result<u64, String> {
+    let s = input.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("missing rate value (e.g. 10, 30s, 2m, or off)".into());
+    }
+    if matches!(s.as_str(), "off" | "0" | "manual" | "none" | "pause") {
+        return Ok(0);
+    }
+    if let Some(num) = s.strip_suffix('m') {
+        let v: u64 = num.trim().parse().map_err(|_| format!("invalid rate '{input}'"))?;
+        return Ok(v.saturating_mul(60));
+    }
+    if let Some(num) = s.strip_suffix('h') {
+        let v: u64 = num.trim().parse().map_err(|_| format!("invalid rate '{input}'"))?;
+        return Ok(v.saturating_mul(3600));
+    }
+    let num = s.strip_suffix('s').unwrap_or(&s);
+    num.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid rate '{input}' (expected e.g. 10, 30s, 2m, or off)"))
+}
+
+fn cmd_rate(args: &[String]) -> Result<(), String> {
+    let mut cfg = crate::theme::load_config();
+    let Some(arg) = args.first() else {
+        if cfg.sync_secs == 0 {
+            println!("Sync rate: off (manual /refresh only)");
+        } else {
+            println!("Sync rate: every {}s", cfg.sync_secs);
+        }
+        return Ok(());
+    };
+    let secs = parse_rate_secs(arg)?;
+    cfg.sync_secs = secs;
+    crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+    if secs == 0 {
+        println!("Auto-sync paused (manual /refresh only)");
+    } else {
+        println!("Sync rate set to every {secs}s");
+    }
+    Ok(())
+}
+
 fn cmd_set(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
         return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted> <value>".into());
@@ -1582,8 +1625,7 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
             cfg.ema = v;
         }
         "sync_secs" => {
-            let v: u64 = val.parse().map_err(|_| format!("invalid sync_secs '{val}'"))?;
-            cfg.sync_secs = v.max(1);
+            cfg.sync_secs = parse_rate_secs(val)?;
         }
         "show_preempted" => {
             cfg.show_preempted = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
@@ -1680,7 +1722,7 @@ fn usage() {
            wandb|swanlab <entity/project[/run_id]|url|local_dir> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
-           theme [name] | config | set <key> <value>\n\
+           theme [name] | config | set <key> <value> | rate <secs|off>\n\
            update [--main] | keygen [--out PATH] [--force]\n\
          \n\
          Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
@@ -1713,6 +1755,7 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("theme") => cmd_theme(&args[2..]),
         Some("config") => cmd_config(),
         Some("set") => cmd_set(&args[2..]),
+        Some("rate") => cmd_rate(&args[2..]),
         Some(other) => {
             eprintln!("error: unknown command '{other}'");
             usage();
@@ -1793,5 +1836,15 @@ mod tests {
             None
         );
         assert_eq!(parse_latest_release_tag(br#"{"message":"Not Found"}"#), None);
+    }
+
+    #[test]
+    fn parse_rate_secs_values() {
+        assert_eq!(parse_rate_secs("10").unwrap(), 10);
+        assert_eq!(parse_rate_secs("30s").unwrap(), 30);
+        assert_eq!(parse_rate_secs("2m").unwrap(), 120);
+        assert_eq!(parse_rate_secs("off").unwrap(), 0);
+        assert_eq!(parse_rate_secs("0").unwrap(), 0);
+        assert!(parse_rate_secs("abc").is_err());
     }
 }

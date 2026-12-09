@@ -1,4 +1,7 @@
-use crate::cli::{flatten_json, fmt_age, fmt_num, resolve_run, run_update, sparkline, truncate, PALETTE};
+use crate::cli::{
+    flatten_json, fmt_age, fmt_num, parse_rate_secs, resolve_run, run_update, sparkline, truncate,
+    PALETTE,
+};
 use crate::crypto::MasterKey;
 use crate::import::{convert_wandb_dir, parse_remote_spec, pull_swanlab, pull_wandb};
 use crate::reader::{Point, RunInfo, Store};
@@ -74,6 +77,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
     ("/refresh", "Refresh runs / SSH sync now"),
+    ("/rate", "Set auto-sync rate: /rate <10|30s|2m|off>"),
     ("/error", "Show full sync / connection error details"),
     ("/mouse", "Toggle mouse capture for text selection (m)"),
     ("/update", "Update tinytrack to latest version"),
@@ -361,6 +365,7 @@ pub(crate) enum SlashCmd {
     ExportRun { run: String, metric: String, fmt: String },
     Copy,
     Refresh,
+    Rate(u64),
     Error,
     Mouse(Option<bool>),
     Update,
@@ -488,6 +493,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         }
         "copy" => Ok(SlashCmd::Copy),
         "refresh" => Ok(SlashCmd::Refresh),
+        "rate" | "sync" => parse_rate_secs(rest).map(SlashCmd::Rate),
         "error" | "errors" => Ok(SlashCmd::Error),
         "mouse" => match rest.to_ascii_lowercase().as_str() {
             "" | "toggle" => Ok(SlashCmd::Mouse(None)),
@@ -524,6 +530,7 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/wandb"
             | "/swanlab"
             | "/export"
+            | "/rate"
     )
 }
 
@@ -787,21 +794,22 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
-                "/error", "/mouse", "/update", "/help", "/quit",
+                "/rate", "/error", "/mouse", "/update", "/help", "/quit",
             ]);
             v
         }
         CmdContext::WorkspaceSidebar => vec![
             "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/delete", "/ema",
-            "/preempted", "/render", "/refresh", "/error", "/ls", "/dir", "/ssh", "/wandb",
-            "/swanlab", "/theme", "/config", "/set", "/mouse", "/update", "/help", "/quit",
+            "/preempted", "/render", "/refresh", "/rate", "/error", "/ls", "/dir", "/ssh",
+            "/wandb", "/swanlab", "/theme", "/config", "/set", "/mouse", "/update", "/help",
+            "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
-            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/error",
-            "/theme", "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show",
-            "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
+            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/rate",
+            "/error", "/theme", "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff",
+            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -851,6 +859,7 @@ pub(crate) fn autocomplete_with_meta(
         "/select" => "/filter",
         "/xlim" => "/xrange",
         "/ylim" => "/yrange",
+        "/sync" => "/rate",
         other => other,
     };
     if !allowed.iter().any(|(c, _)| *c == check_cmd) {
@@ -986,6 +995,14 @@ pub(crate) fn autocomplete_with_meta(
                 Vec::new()
             }
         }
+        "/rate" | "/sync" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            [("5s", "every 5 seconds"), ("15s", "every 15 seconds"), ("30s", "every 30 seconds"), ("1m", "every minute"), ("off", "manual-only (/refresh)")]
+                .iter()
+                .filter(|(v, _)| v.starts_with(&p))
+                .map(|(v, d)| Suggestion { text: format!("{cmd} {v}"), desc: (*d).into() })
+                .collect()
+        }
         "/mouse" => {
             let p = cur_arg(1).to_ascii_lowercase();
             [("off", "drag to select & copy text"), ("on", "click & scroll enabled")]
@@ -1077,7 +1094,6 @@ struct ThemeColors {
     muted: Color,
     accent: Color,
     green: Color,
-    yellow: Color,
     red: Color,
     palette: Vec<Color>,
     no_color: bool,
@@ -1111,7 +1127,6 @@ impl ThemeColors {
                 muted: Color::Reset,
                 accent: Color::Reset,
                 green: Color::Reset,
-                yellow: Color::Reset,
                 red: Color::Reset,
                 palette: vec![Color::Reset],
                 no_color: true,
@@ -1198,7 +1213,6 @@ impl ThemeColors {
             },
             accent: rgb(&t.accent, if is_light { (37, 99, 235) } else { (96, 165, 250) }),
             green: if is_light { Color::Rgb(13, 148, 136) } else { Color::Rgb(45, 212, 191) },
-            yellow: if is_light { Color::Rgb(202, 138, 4) } else { Color::Rgb(250, 204, 21) },
             red: if is_light { Color::Rgb(190, 24, 93) } else { Color::Rgb(244, 114, 182) },
             palette,
             no_color: false,
@@ -1213,12 +1227,16 @@ impl ThemeColors {
         self.palette_rgb[idx % self.palette_rgb.len()]
     }
 
-    fn status_color(&self, status: &str) -> Color {
+    fn status_badge(&self, status: &str) -> (&'static str, Color) {
+        let col = |rgb: (u8, u8, u8)| {
+            if self.no_color { Color::Reset } else { Color::Rgb(rgb.0, rgb.1, rgb.2) }
+        };
         match status {
-            "running" => self.green,
-            "preempted" => self.yellow,
-            "crashed" => self.red,
-            _ => self.muted,
+            "running" => ("◉", col((52, 211, 153))),
+            "finished" => ("✓", col((74, 222, 128))),
+            "preempted" => ("↻", col((245, 158, 11))),
+            "crashed" => ("✕", col((239, 68, 68))),
+            _ => ("○", self.muted),
         }
     }
 }
@@ -2136,12 +2154,14 @@ impl App {
                 dirty = true;
             }
         }
-        let interval = Duration::from_secs(self.source.sync_secs.max(2));
-        if self.last_refresh.elapsed() >= interval && !self.refreshing.load(Ordering::Relaxed) {
-            self.trigger_refresh();
+        if self.source.sync_secs > 0 {
+            let interval = Duration::from_secs(self.source.sync_secs.max(2));
+            if self.last_refresh.elapsed() >= interval && !self.refreshing.load(Ordering::Relaxed) {
+                self.trigger_refresh();
+            }
         }
         let busy = self.is_busy();
-        let live_anim = !self.runs.is_empty() && matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_));
+        let live_anim = matches!(self.mode, Mode::Workspace | Mode::Fullscreen(_));
         if busy || live_anim {
             self.tick = self.tick.wrapping_add(1);
             dirty = true;
@@ -2896,8 +2916,7 @@ impl App {
                 other => self.set_toast(format!("unknown option '{other}'"), true),
             },
             Ok(SlashCmd::Ssh(spec)) => {
-                let fallback = self.source.dir.clone();
-                self.begin_ssh_connect(spec, fallback);
+                self.begin_ssh_connect(spec, String::new());
             }
             Ok(SlashCmd::Dir(path)) => {
                 let secs = self.source.sync_secs;
@@ -2931,8 +2950,19 @@ impl App {
             },
             Ok(SlashCmd::Refresh) => {
                 self.spinner_hold = 4;
+                self.source.trigger_sync();
                 self.trigger_refresh();
                 self.set_toast("Refreshing...", false);
+            }
+            Ok(SlashCmd::Rate(secs)) => {
+                self.source.set_sync_secs(secs);
+                self.config.sync_secs = secs;
+                let _ = save_config(&self.config);
+                if secs == 0 {
+                    self.set_toast("✓ Auto-sync paused (use /refresh)", false);
+                } else {
+                    self.set_toast(format!("✓ Sync rate → every {secs}s"), false);
+                }
             }
             Ok(SlashCmd::Error) => self.open_error_modal(),
             Ok(SlashCmd::Mouse(target)) => self.toggle_mouse_capture(target),
@@ -3327,7 +3357,12 @@ impl App {
             KeyCode::Char('/') => { self.cmd_mode = true; self.cmd_buf = "/".into(); self.ac_idx = 0; return false; }
             KeyCode::Char('?') => { self.help_open = true; self.help_scroll = 0; return false; }
             KeyCode::Char('q') => return true,
-            KeyCode::Char('r') => { self.spinner_hold = 4; self.trigger_refresh(); return false; }
+            KeyCode::Char('r') => {
+                self.spinner_hold = 4;
+                self.source.trigger_sync();
+                self.trigger_refresh();
+                return false;
+            }
             KeyCode::Char('m') => { self.toggle_mouse_capture(None); return false; }
             _ => {}
         }
@@ -3679,7 +3714,6 @@ impl App {
         } else {
             match self.mode.clone() {
                 Mode::Home => self.draw_home(f, body_area),
-                Mode::Workspace if self.runs.is_empty() => self.draw_home(f, body_area),
                 Mode::Workspace => self.draw_workspace(f, body_area),
                 Mode::Fullscreen(idx) => self.draw_fullscreen(f, body_area, idx),
                 Mode::ConfigTable { row, col_scroll, diff_only } => {
@@ -4041,31 +4075,31 @@ impl App {
             .map(|(i, r)| {
                 let active = i == self.run_cursor && focused;
                 let ptr = if active { "▎ " } else { "  " };
-                let chk = if self.focused_run.as_deref() == Some(&r.run_dir) {
-                    "[★]"
-                } else if self.selected.contains(&r.run_dir) {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
-                let st_icon = match r.status.as_str() {
-                    "running" => "●",
-                    "preempted" => "◐",
-                    "crashed" => "✕",
-                    _ => "✓",
-                };
+                let is_sel = self.selected.contains(&r.run_dir);
+                let is_foc = self.focused_run.as_deref() == Some(&r.run_dir);
+                let run_col = self.theme.series(i);
+                let (st_icon, st_col) = self.theme.status_badge(&r.status);
                 let name_st = if active {
                     Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(self.theme.fg)
                 };
+                let (chk_sym, chk_col) = if is_foc {
+                    ("★", run_col)
+                } else if is_sel {
+                    ("■", run_col)
+                } else {
+                    (" ", self.theme.muted)
+                };
                 let item = ListItem::new(Line::from(vec![
                     Span::styled(ptr, Style::default().fg(self.theme.accent)),
-                    Span::styled(chk, Style::default().fg(if chk == "[ ]" { self.theme.muted } else { self.theme.fg })),
+                    Span::styled("[", Style::default().fg(self.theme.muted)),
+                    Span::styled(chk_sym, Style::default().fg(chk_col)),
+                    Span::styled("]", Style::default().fg(self.theme.muted)),
                     Span::raw(" "),
-                    Span::styled("● ", Style::default().fg(self.theme.series(i))),
+                    Span::styled("● ", Style::default().fg(run_col)),
                     Span::styled(format!("{:<w$}", truncate(&r.id, name_w), w = name_w), name_st),
-                    Span::styled(format!(" {st_icon}a{}", r.attempts.max(1)), Style::default().fg(self.theme.status_color(&r.status))),
+                    Span::styled(format!(" {st_icon}a{}", r.attempts.max(1)), Style::default().fg(st_col)),
                 ]));
                 if active { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
             })
@@ -4148,16 +4182,33 @@ impl App {
             })
             .collect();
         lines.push(Line::default());
+        let (headline, subline) = if self.runs.is_empty() {
+            let snap = self.source.status();
+            let src = if snap.mode == "ssh" {
+                format!("ssh: {}", truncate(&snap.ssh, 36))
+            } else {
+                truncate(&snap.dir, 36)
+            };
+            (
+                format!("No runs found in {src}"),
+                "Press r to refresh, or use /dir or /ssh to switch source".to_string(),
+            )
+        } else {
+            (
+                "No runs selected".to_string(),
+                "Press a to select all runs, or Space on any run".to_string(),
+            )
+        };
         lines.push(
             Line::from(Span::styled(
-                "No runs selected",
+                headline,
                 Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
             ))
             .alignment(Alignment::Center),
         );
         lines.push(
             Line::from(Span::styled(
-                "Press a to select all runs, or Space on any run",
+                subline,
                 Style::default().fg(self.theme.muted),
             ))
             .alignment(Alignment::Center),
@@ -4626,7 +4677,7 @@ impl App {
             return;
         }
 
-        let fixed_w: usize = 36; // Run(22) + Status(10) + Att(4)
+        let fixed_w: usize = 39; // Run(22) + Status(13) + Att(4)
         let col_w: usize = 14;
         let dyn_avail = inner.width.saturating_sub(fixed_w as u16) as usize;
         let visible_cols = (dyn_avail / col_w).max(1);
@@ -4644,7 +4695,7 @@ impl App {
 
         let mut hdr_spans = vec![
             Span::styled(format!("{:<22}", "Run"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:<10}", "Status"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{:<13}", "Status"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
             Span::styled(format!("{:<4}", "Att"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
         ];
         for (cname, is_sum) in shown_cols {
@@ -4668,7 +4719,8 @@ impl App {
         for (i, r) in self.runs.iter().enumerate().skip(rscroll).take(body_h.max(1)) {
             let active = i == cur_row;
             let ptr = if active { "▎ " } else { "  " };
-            let chk = if self.selected.contains(&r.run_dir) { "[x]" } else { "[ ]" };
+            let is_sel = self.selected.contains(&r.run_dir);
+            let run_col = self.theme.series(i);
             let mut cm = BTreeMap::new();
             flatten_json(&r.config, "", &mut cm);
             let mut sm = BTreeMap::new();
@@ -4680,12 +4732,19 @@ impl App {
             } else {
                 Style::default().fg(self.theme.fg).bg(row_bg)
             };
+            let (st_icon, st_col) = self.theme.status_badge(&r.status);
+            let st_label = format!("{st_icon} {}", truncate(&r.status, 10));
             let mut spans = vec![
                 Span::styled(ptr, Style::default().fg(self.theme.accent).bg(row_bg)),
-                Span::styled(chk, Style::default().fg(if chk == "[x]" { self.theme.fg } else { self.theme.muted }).bg(row_bg)),
-                Span::styled(" ● ", Style::default().fg(self.theme.series(i)).bg(row_bg)),
+                Span::styled("[", Style::default().fg(self.theme.muted).bg(row_bg)),
+                Span::styled(
+                    if is_sel { "■" } else { " " },
+                    Style::default().fg(if is_sel { run_col } else { self.theme.muted }).bg(row_bg),
+                ),
+                Span::styled("]", Style::default().fg(self.theme.muted).bg(row_bg)),
+                Span::styled(" ● ", Style::default().fg(run_col).bg(row_bg)),
                 Span::styled(format!("{:<14}", truncate(&r.id, 13)), fg_st),
-                Span::styled(format!("{:<10}", truncate(&r.status, 9)), Style::default().fg(self.theme.status_color(&r.status)).bg(row_bg)),
+                Span::styled(format!("{:<13}", st_label), Style::default().fg(st_col).bg(row_bg)),
                 Span::styled(format!("a{:<3}", r.attempts.max(1)), Style::default().fg(self.theme.muted).bg(row_bg)),
             ];
             for (cname, is_sum) in shown_cols {
@@ -5039,6 +5098,7 @@ impl App {
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
+                    ("/rate", "/rate <secs|off>", "Set cluster auto-sync rate or pause (alias /sync)", "/rate 15  /rate off"),
                     ("/error", "/error", "Show full sync / connection error details", "/error"),
                     ("/mouse", "/mouse [on|off]", "Toggle mouse capture to drag-copy text (or press m)", "/mouse off"),
                     ("/update", "/update", "Pull & reinstall latest tinytrack", "/update"),
@@ -5279,11 +5339,15 @@ pub fn run_tui(
     key: Option<MasterKey>,
 ) -> io::Result<()> {
     let cfg = load_config();
-    let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs.max(1) };
+    let effective_sync = if sync_secs > 0 { sync_secs } else { cfg.sync_secs };
     let mut deferred_ssh: Option<(String, String)> = None;
     let source = match initial_ssh {
         Some(spec) if !spec.trim().is_empty() => {
-            let dir_str = initial_dir.display().to_string();
+            let dir_str = if !spec.contains(':') && initial_dir == Path::new("./runs") {
+                String::new()
+            } else {
+                initial_dir.display().to_string()
+            };
             if ssh_master_alive(&spec, &dir_str).unwrap_or(false) {
                 SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
@@ -5957,5 +6021,9 @@ mod tests {
         assert_eq!(parse_slash_command("/dup").unwrap(), SlashCmd::Dup);
         assert_eq!(parse_slash_command("/clone").unwrap(), SlashCmd::Dup);
         assert_eq!(parse_slash_command("/delete").unwrap(), SlashCmd::Delete);
+        assert_eq!(parse_slash_command("/rate 15").unwrap(), SlashCmd::Rate(15));
+        assert_eq!(parse_slash_command("/rate 2m").unwrap(), SlashCmd::Rate(120));
+        assert_eq!(parse_slash_command("/rate off").unwrap(), SlashCmd::Rate(0));
+        assert_eq!(parse_slash_command("/sync 30s").unwrap(), SlashCmd::Rate(30));
     }
 }

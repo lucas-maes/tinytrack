@@ -3,7 +3,7 @@ use crate::reader::Store;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io, thread};
@@ -42,6 +42,8 @@ pub struct SourceManager {
     pub dir: String,
     pub cache_dir: Option<PathBuf>,
     pub sync_secs: u64,
+    sync_interval_secs: Arc<AtomicU64>,
+    sync_now: Arc<AtomicBool>,
     sync_status: Arc<Mutex<SyncStatus>>,
     stop_flag: Option<Arc<AtomicBool>>,
 }
@@ -61,10 +63,21 @@ impl SourceManager {
             ssh: String::new(),
             dir: "./runs".to_string(),
             cache_dir: None,
-            sync_secs: sync_secs.max(1),
+            sync_secs,
+            sync_interval_secs: Arc::new(AtomicU64::new(sync_secs)),
+            sync_now: Arc::new(AtomicBool::new(false)),
             sync_status: Arc::new(Mutex::new(SyncStatus::default())),
             stop_flag: None,
         }
+    }
+
+    pub fn set_sync_secs(&mut self, secs: u64) {
+        self.sync_secs = secs;
+        self.sync_interval_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn trigger_sync(&self) {
+        self.sync_now.store(true, Ordering::Release);
     }
 
     pub fn new_local(dir: PathBuf, key: Option<MasterKey>, sync_secs: u64) -> Self {
@@ -91,7 +104,6 @@ impl SourceManager {
     pub fn switch(&mut self, ssh: String, dir: String, sync_secs: u64) -> Result<serde_json::Value, String> {
         let ssh_trimmed = ssh.trim().to_string();
         let dir_trimmed = dir.trim().to_string();
-        let sync_secs = sync_secs.max(1);
 
         if ssh_trimmed.is_empty() {
             let local_dir = if dir_trimmed.is_empty() {
@@ -108,6 +120,8 @@ impl SourceManager {
             self.dir = local_dir;
             self.cache_dir = None;
             self.sync_secs = sync_secs;
+            self.sync_interval_secs = Arc::new(AtomicU64::new(sync_secs));
+            self.sync_now = Arc::new(AtomicBool::new(false));
             self.sync_status = Arc::new(Mutex::new(SyncStatus::default()));
             return Ok(self.status_json());
         }
@@ -123,6 +137,8 @@ impl SourceManager {
         *self.store.lock().unwrap() = new_store;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let interval = Arc::new(AtomicU64::new(sync_secs));
+        let trigger = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(SyncStatus {
             syncing: true,
             last_sync_ms: None,
@@ -134,10 +150,12 @@ impl SourceManager {
         self.dir = target.remote_dir.clone();
         self.cache_dir = Some(cache_dir.clone());
         self.sync_secs = sync_secs;
+        self.sync_interval_secs = Arc::clone(&interval);
+        self.sync_now = Arc::clone(&trigger);
         self.sync_status = Arc::clone(&status);
         self.stop_flag = Some(Arc::clone(&stop));
 
-        thread::spawn(move || sync_loop(target, cache_dir, sync_secs, stop, status));
+        thread::spawn(move || sync_loop(target, cache_dir, interval, trigger, stop, status));
         Ok(self.status_json())
     }
 
@@ -315,14 +333,13 @@ fn parse_ssh_spec(spec: &str, fallback_dir: &str) -> Result<SshTarget, String> {
     if host.is_empty() || host.starts_with('-') {
         return Err("invalid ssh host".to_string());
     }
-    let remote_dir = if raw_dir == "/" {
+    let remote_dir = if raw_dir.is_empty() {
+        ".".to_string()
+    } else if raw_dir == "/" {
         "/".to_string()
     } else {
         raw_dir.trim_end_matches('/').to_string()
     };
-    if remote_dir.is_empty() {
-        return Err("missing remote directory (pass --dir or user@host:/path)".to_string());
-    }
 
     Ok(SshTarget {
         ssh_opts,
@@ -781,7 +798,8 @@ fn build_ssh_transport(target: &SshTarget) -> String {
 fn sync_loop(
     target: SshTarget,
     cache_dir: PathBuf,
-    sync_secs: u64,
+    sync_interval_secs: Arc<AtomicU64>,
+    sync_now: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<SyncStatus>>,
 ) {
@@ -830,12 +848,20 @@ fn sync_loop(
             }
         }
 
-        let total_ticks = sync_secs.saturating_mul(10).max(1);
-        for _ in 0..total_ticks {
+        let mut waited_ticks: u64 = 0;
+        loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            if sync_now.swap(false, Ordering::AcqRel) {
+                break;
+            }
+            let secs = sync_interval_secs.load(Ordering::Relaxed);
+            if secs > 0 && waited_ticks >= secs.saturating_mul(10) {
+                break;
+            }
             thread::sleep(Duration::from_millis(100));
+            waited_ticks = waited_ticks.saturating_add(1);
         }
     }
 }
@@ -880,7 +906,7 @@ mod tests {
     fn reject_invalid_specs() {
         assert!(parse_ssh_spec("", "/runs").is_err());
         assert!(parse_ssh_spec("ssh -J bastion", "/runs").is_err());
-        assert!(parse_ssh_spec("alice@gpu-01", "").is_err());
+        assert_eq!(parse_ssh_spec("alice@gpu-01", "").unwrap().remote_dir, ".");
         assert!(parse_ssh_spec("ssh -i 'unterminated", "/runs").is_err());
         assert!(parse_ssh_spec("ssh -J bastion alice@gpu-01 extra_cmd", "/runs").is_err());
     }
