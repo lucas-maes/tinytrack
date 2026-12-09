@@ -818,6 +818,22 @@ pub fn pull_wandb_with_opts(
         return Err(io::Error::new(io::ErrorKind::NotFound, "no matching wandb runs found"));
     }
 
+    let mut cached_media: std::collections::BTreeSet<(String, u64, String)> =
+        std::collections::BTreeSet::new();
+    if include_media && out_dir.exists() {
+        let mut existing = crate::reader::Store::new(out_dir.to_path_buf(), key.clone());
+        if existing.refresh().is_ok() {
+            for run in existing.list_runs() {
+                let media_dir = out_dir.join(&run.run_dir).join("media");
+                for m in &run.media {
+                    if media_dir.join(&m.rel_path).exists() {
+                        cached_media.insert((run.id.clone(), m.step, m.metric.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     let project_name = format!("wandb/{}/{}", r.entity, r.project);
     let mut imported = Vec::with_capacity(run_nodes.len());
     for node in run_nodes {
@@ -887,32 +903,40 @@ pub fn pull_wandb_with_opts(
                 let start = media_refs.len() - 16;
                 media_refs.drain(0..start);
             }
-            let names: Vec<String> = media_refs.iter().map(|(_, _, p)| p.clone()).collect();
-            let fquery = "query($entity: String!, $project: String!, $run: String!, $names: [String!]) { \
-                project(name: $project, entityName: $entity) { \
-                run(name: $run) { files(names: $names) { edges { node { name url } } } } } }";
-            let fbody = serde_json::json!({
-                "query": fquery,
-                "variables": { "entity": r.entity, "project": r.project, "run": run_id, "names": names }
-            })
-            .to_string();
-            if let Ok(fresp) = curl_json("POST", &url, &auth_lines, Some(&fbody)) {
-                let mut url_map: BTreeMap<String, String> = BTreeMap::new();
-                if let Some(edges) = fresp.pointer("/data/project/run/files/edges").and_then(Value::as_array) {
-                    for edge in edges {
-                        if let (Some(n), Some(u)) = (
-                            edge.pointer("/node/name").and_then(Value::as_str),
-                            edge.pointer("/node/url").and_then(Value::as_str),
-                        ) {
-                            url_map.insert(n.to_string(), u.to_string());
+            let pending_refs: Vec<(u64, String, String)> = media_refs
+                .into_iter()
+                .filter(|(step, key_name, _)| {
+                    !cached_media.contains(&(run_id.clone(), *step, key_name.clone()))
+                })
+                .collect();
+            if !pending_refs.is_empty() {
+                let names: Vec<String> = pending_refs.iter().map(|(_, _, p)| p.clone()).collect();
+                let fquery = "query($entity: String!, $project: String!, $run: String!, $names: [String!]) { \
+                    project(name: $project, entityName: $entity) { \
+                    run(name: $run) { files(names: $names) { edges { node { name url } } } } } }";
+                let fbody = serde_json::json!({
+                    "query": fquery,
+                    "variables": { "entity": r.entity, "project": r.project, "run": run_id, "names": names }
+                })
+                .to_string();
+                if let Ok(fresp) = curl_json("POST", &url, &auth_lines, Some(&fbody)) {
+                    let mut url_map: BTreeMap<String, String> = BTreeMap::new();
+                    if let Some(edges) = fresp.pointer("/data/project/run/files/edges").and_then(Value::as_array) {
+                        for edge in edges {
+                            if let (Some(n), Some(u)) = (
+                                edge.pointer("/node/name").and_then(Value::as_str),
+                                edge.pointer("/node/url").and_then(Value::as_str),
+                            ) {
+                                url_map.insert(n.to_string(), u.to_string());
+                            }
                         }
                     }
-                }
-                for (step, key_name, path) in &media_refs {
-                    if let Some(file_url) = url_map.get(path) {
-                        if let Ok(bytes) = curl_bytes(file_url, &auth_lines) {
-                            let mime = detect_mime(&bytes, Some(path));
-                            media_items.push((*step, key_name.clone(), mime, bytes));
+                    for (step, key_name, path) in &pending_refs {
+                        if let Some(file_url) = url_map.get(path) {
+                            if let Ok(bytes) = curl_bytes(file_url, &auth_lines) {
+                                let mime = detect_mime(&bytes, Some(path));
+                                media_items.push((*step, key_name.clone(), mime, bytes));
+                            }
                         }
                     }
                 }

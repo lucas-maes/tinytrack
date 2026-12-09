@@ -37,7 +37,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
@@ -1779,6 +1779,47 @@ pub(crate) fn kitty_transmit_png(png: &[u8], cols: usize, rows: usize) -> String
     kitty_transmit_png_id(1, png, cols, rows)
 }
 
+fn compute_single_plot_hash(
+    kp: &KittyPlot,
+    theme: &ThemeColors,
+    cell_px: (usize, usize),
+    img_id: usize,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    img_id.hash(&mut h);
+    cell_px.hash(&mut h);
+    (kp.rect.x, kp.rect.y, kp.rect.width, kp.rect.height).hash(&mut h);
+    kp.bg_rgb.hash(&mut h);
+    theme.grid_rgb.hash(&mut h);
+    theme.axis_rgb.hash(&mut h);
+    theme.palette_rgb.hash(&mut h);
+    match theme.accent {
+        Color::Rgb(r, g, b) => (1u8, r, g, b).hash(&mut h),
+        _ => 0u8.hash(&mut h),
+    }
+    (
+        kp.bounds.0.to_bits(),
+        kp.bounds.1.to_bits(),
+        kp.bounds.2.to_bits(),
+        kp.bounds.3.to_bits(),
+    )
+        .hash(&mut h);
+    if let Some((a, b, c, d)) = kp.selection_norm {
+        (1u8, a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    kp.series.len().hash(&mut h);
+    for (name, pts) in &kp.series {
+        name.hash(&mut h);
+        pts.len().hash(&mut h);
+        for &(x, y) in pts {
+            (x.to_bits(), y.to_bits()).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 fn compute_kitty_frame_hash(
     plots: &[KittyPlot],
     media: Option<&(Rect, Vec<u8>)>,
@@ -1935,11 +1976,15 @@ fn render_rgba_plot_wh(
         let style = LineStyle::for_index(idx, theme.palette_rgb.len());
         let mut arc_offset = 0.0f32;
         let mut prev: Option<(f32, f32)> = None;
-        for &(xv, yv) in pts {
+        let last_idx = pts.len().saturating_sub(1);
+        for (pt_i, &(xv, yv)) in pts.iter().enumerate() {
             if !xv.is_finite() || !yv.is_finite() { continue; }
             let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32) * pw;
             let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32)) * ph;
             if let Some((px, py)) = prev {
+                if pt_i != last_idx && (x - px).abs() < 0.35 && (y - py).abs() < 0.35 {
+                    continue;
+                }
                 let off_same_side = (px < -4.0 && x < -4.0)
                     || (px > w_f + 4.0 && x > w_f + 4.0)
                     || (py < -4.0 && y < -4.0)
@@ -9683,6 +9728,9 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
     let mut last_term_size = crossterm::terminal::size().unwrap_or((120, 36));
     let mut last_kitty_hash: Option<u64> = None;
     let mut last_kitty_count: usize = 0;
+    let mut last_slot_hashes: Vec<u64> = Vec::new();
+    let mut kitty_plot_cache: HashMap<u64, String> = HashMap::new();
+    let mut cached_data_rev: u64 = app.data_rev;
     let mut last_drag_kitty_emit: Option<Instant> = None;
     let mut needs_draw = true;
 
@@ -9692,6 +9740,8 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                 last_term_size = sz;
                 last_kitty_hash = None;
                 last_kitty_count = 0;
+                last_slot_hashes.clear();
+                kitty_plot_cache.clear();
                 if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
                     let mut stdout = io::stdout();
                     let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
@@ -9743,12 +9793,17 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     && last_drag_kitty_emit
                         .map_or(false, |t| t.elapsed() < Duration::from_millis(150));
                 if last_kitty_hash != Some(frame_hash) && !drag_throttled {
+                    if app.data_rev != cached_data_rev {
+                        kitty_plot_cache.clear();
+                        cached_data_rev = app.data_rev;
+                    }
                     if app.drag_zoom.is_some() {
                         last_drag_kitty_emit = Some(Instant::now());
                     } else {
                         last_drag_kitty_emit = None;
                     }
                     let mut kbuf = String::with_capacity(4096);
+                    let mut new_slot_hashes: Vec<u64> = Vec::new();
                     let mut img_id = 0usize;
                     if kitty_enabled {
                         for kp in &app.kitty_plots {
@@ -9759,16 +9814,32 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                 continue;
                             }
                             img_id += 1;
-                            let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme, app.cell_px);
-                            kbuf.push_str(&format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1));
-                            kbuf.push_str(&kitty_transmit_rgba_id(
-                                img_id,
-                                &rgba,
-                                px_w,
-                                px_h,
-                                kp.rect.width as usize,
-                                kp.rect.height as usize,
-                            ));
+                            let slot_hash =
+                                compute_single_plot_hash(kp, &app.theme, app.cell_px, img_id);
+                            new_slot_hashes.push(slot_hash);
+                            if last_slot_hashes.get(img_id - 1) == Some(&slot_hash) {
+                                continue;
+                            }
+                            if let Some(cached_seq) = kitty_plot_cache.get(&slot_hash) {
+                                kbuf.push_str(cached_seq);
+                            } else {
+                                let (px_w, px_h, rgba) =
+                                    render_rgba_plot(kp, &app.theme, app.cell_px);
+                                let mut seq = format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1);
+                                seq.push_str(&kitty_transmit_rgba_id(
+                                    img_id,
+                                    &rgba,
+                                    px_w,
+                                    px_h,
+                                    kp.rect.width as usize,
+                                    kp.rect.height as usize,
+                                ));
+                                kbuf.push_str(&seq);
+                                if kitty_plot_cache.len() >= 32 {
+                                    kitty_plot_cache.clear();
+                                }
+                                kitty_plot_cache.insert(slot_hash, seq);
+                            }
                         }
                         if let Some((rect, ref png)) = app.kitty_media {
                             if rect.width >= 6
@@ -9776,6 +9847,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                 && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
                             {
                                 img_id += 1;
+                                new_slot_hashes.push(0);
                                 kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
                                 kbuf.push_str(&kitty_transmit_png_id(
                                     img_id,
@@ -9793,6 +9865,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                 continue;
                             }
                             img_id += 1;
+                            new_slot_hashes.push(0);
                             kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
                             kbuf.push_str(&kitty_transmit_png_id(
                                 img_id,
@@ -9807,7 +9880,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                         if last_kitty_count > 0 && EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
                             out.push_str("\x1b[?2026h\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?2026l");
                         }
-                    } else {
+                    } else if !kbuf.is_empty() || img_id < last_kitty_count {
                         EVER_EMITTED_KITTY.store(true, Ordering::Relaxed);
                         out.push_str("\x1b[?2026h");
                         out.push_str(&kbuf);
@@ -9828,6 +9901,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                         let _ = stdout.write_all(out.as_bytes());
                         let _ = stdout.flush();
                     }
+                    last_slot_hashes = new_slot_hashes;
                     last_kitty_count = img_id;
                     last_kitty_hash = Some(frame_hash);
                 }
@@ -9875,6 +9949,8 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     last_term_size = (w, h);
                     last_kitty_hash = None;
                     last_kitty_count = 0;
+                    last_slot_hashes.clear();
+                    kitty_plot_cache.clear();
                     if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
                         let mut stdout = io::stdout();
                         let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
