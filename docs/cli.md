@@ -27,10 +27,11 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 ### Navigation
 
 - `↑` / `↓` or `j` / `k` — Navigate runs, metrics, or plot grid (mouse wheel & `PgUp`/`PgDn` scroll lists)
-- `←` / `→` or `h` / `l` — Move between Left Runs sidebar and Right Plot Grid (`←` from Runs returns to Home Recent Projects)
+- `←` / `→` or `h` / `l` — Move smoothly between `Home` ↔ `Runs Sidebar` ↔ `Plot Grid` ↔ `Runs & Config Table` (`→` past the rightmost plot opens the full table; `←` from Runs returns to Home Recent Projects)
 - `Space` / `Enter` — Toggle a run's selection for multi-run comparison / plots (`a` selects all, `c` clears all, or click `[a] all` `[c] none`)
 - `Enter` (on a plot card) — Zoom the focused plot card to fullscreen (with clickable action pills `[e] EMA` `[x] X-axis` `[y] Y-axis` `[n] Rename` `[t] TSV` `[g] PNG` `[c] Copy` `[Esc] Back`)
-- `p` / `d` — Jump to Plot or Config Diff view
+- `m` — Toggle mouse capture off/on so you can drag-select and copy any text natively (or hold `Shift`/`Option` while dragging)
+- `p` / `d` — Jump to Plot or toggle Diff-only columns in Config Table / Diff view
 - `Esc` — Return to previous view or cancel command prompt
 - `/` — Focus the bottom slash-command prompt with **inline ghost-text autocomplete** (`Tab` or `→` accepts, live theme preview as you browse `/theme`)
 
@@ -39,7 +40,8 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 | Command | Description |
 | --- | --- |
 | `/ls` (or `/runs`) | Switch to the navigable Runs list |
-| `/filter <expr>` | Multi-select runs by `all`, `none`, `tag:...`, `project:...`, `status:...`, config comparisons (`lr=3e-4`, `batch_size>=512`), glob/regex, or `+expr`/`-expr` deltas |
+| `/filter <expr>` | Multi-select runs by `all`, `none`, `tag:...`, `project:...`, `status:...`, config comparisons (`lr=3e-4`, `batch_size>=512`), glob/regex, `+expr`/`-expr` deltas, or `reset` (`/unfilter`) to clear |
+| `/table` | Open the expandable full-width Runs, Config & Stats table (also via `→` past the Plot Grid; press `d` to toggle diff-only config columns) |
 | `/show <run>` | Inspect a single run's config, summary, and metric sparklines |
 | `/plot <metric>` | Open high-res multi-run chart (autocompletes metrics) |
 | `/render <auto\|kitty\|braille\|halfblock>` | Choose plot renderer (smooth 2px anti-aliased Kitty Graphics auto-enabled on Ghostty/Kitty/WezTerm; Braille fallback) |
@@ -47,6 +49,9 @@ tt --ssh user@cluster --dir /shared/runs --sync-secs 3  # live remote SSH sync
 | `/ema <0.0..0.99>` | Adjust EMA smoothing factor live (hotkey: `e`) |
 | `/xaxis <step\|time\|metric>` | Switch X-axis on the focused plot (supports metric-vs-metric joined by step; hotkey: `x`) |
 | `/yaxis <metric>` | Switch Y-axis metric on the focused plot (hotkey: `y`) |
+| `/xrange <min> <max\|auto>` | Slice X-axis bounds (alias `/xlim`; pass `auto` or `reset` to clear) |
+| `/yrange <min> <max\|auto>` | Slice Y-axis bounds (alias `/ylim`; pass `auto` or `reset` to clear) |
+| `/mouse [on\|off]` | Toggle terminal mouse capture for native drag-select & copy (hotkey: `m`, or `Shift`+drag) |
 | `/rename <title>` | Visually rename the focused plot pane (hotkey: `n`) |
 | `/preempted` | Toggle discarded preemption tails |
 | `/ssh <spec>` | Switch to live remote SSH sync (interactive `ControlMaster` with `ControlPersist=12h` supports password & Duo 2FA push clusters such as Mila; keys stay local) |

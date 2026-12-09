@@ -48,13 +48,18 @@ const BITMAP_LOGO: [&str; 5] = [
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/ls", "Show workspace / runs"),
+    ("/table", "Expandable runs, config & metrics table"),
     ("/filter", "Filter runs: /filter <all|none|tag:..|key=val|pat|+|-..>"),
     ("/show", "Inspect run: /show <run>"),
     ("/plot", "Zoom metric plot: /plot <metric>"),
     ("/newplot", "Add custom plot pane: /newplot <y> [x]"),
     ("/xaxis", "Set X-axis: /xaxis <step|time|metric>"),
     ("/yaxis", "Set Y-axis: /yaxis <metric>"),
+    ("/xrange", "Slice X-axis: /xrange <min> <max> | auto"),
+    ("/yrange", "Slice Y-axis: /yrange <min> <max> | auto"),
     ("/rename", "Rename focused plot: /rename <title>"),
+    ("/dup", "Duplicate focused plot pane (alias /clone)"),
+    ("/delete", "Delete a plot pane (red-border mode)"),
     ("/diff", "Compare selected runs"),
     ("/ema", "Set EMA smoothing: /ema <0.0..0.99>"),
     ("/preempted", "Toggle preempted tails"),
@@ -69,6 +74,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export: /export <tsv|png|svg|jsonl> [path]"),
     ("/copy", "Copy focused plot PNG to clipboard"),
     ("/refresh", "Refresh runs / SSH sync now"),
+    ("/mouse", "Toggle mouse capture for text selection (m)"),
     ("/update", "Update tinytrack to latest version"),
     ("/help", "Toggle keybindings & command help"),
     ("/quit", "Exit tinytrack"),
@@ -304,9 +310,15 @@ struct PlotPane {
     y_metric: String,
     x_axis: XAxis,
     title: Option<String>,
+    x_range: Option<(f64, f64)>,
+    y_range: Option<(f64, f64)>,
 }
 
 impl PlotPane {
+    fn new(y_metric: String, x_axis: XAxis) -> Self {
+        Self { y_metric, x_axis, title: None, x_range: None, y_range: None }
+    }
+
     fn display_title(&self) -> String {
         if let Some(ref t) = self.title {
             t.clone()
@@ -321,13 +333,18 @@ impl PlotPane {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SlashCmd {
     Ls,
+    Table,
     Select(String),
     Show(String),
     Plot(Option<String>),
     NewPlot { y: String, x: Option<String> },
     XAxis(String),
     YAxis(String),
+    XRange(Option<(f64, f64)>),
+    YRange(Option<(f64, f64)>),
     Rename(String),
+    Dup,
+    Delete,
     Diff,
     Ema(f64),
     Preempted,
@@ -343,6 +360,7 @@ pub(crate) enum SlashCmd {
     ExportRun { run: String, metric: String, fmt: String },
     Copy,
     Refresh,
+    Mouse(Option<bool>),
     Update,
     Help,
     Quit,
@@ -366,6 +384,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
 
     match cmd.as_str() {
         "ls" | "runs" => Ok(SlashCmd::Ls),
+        "table" => Ok(SlashCmd::Table),
         "filter" | "select" => {
             if rest.is_empty() {
                 Ok(SlashCmd::Select("reset".into()))
@@ -392,9 +411,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         "yaxis" => {
             if rest.is_empty() { Err("usage: /yaxis <metric>".into()) } else { Ok(SlashCmd::YAxis(rest.into())) }
         }
+        "xrange" | "xlim" => parse_range_arg(rest, "xrange").map(SlashCmd::XRange),
+        "yrange" | "ylim" => parse_range_arg(rest, "yrange").map(SlashCmd::YRange),
         "rename" => {
             if rest.is_empty() { Err("usage: /rename <title>".into()) } else { Ok(SlashCmd::Rename(rest.into())) }
         }
+        "dup" | "clone" => Ok(SlashCmd::Dup),
+        "delete" | "rm" => Ok(SlashCmd::Delete),
         "diff" => Ok(SlashCmd::Diff),
         "ema" => {
             let v: f64 = rest.parse().map_err(|_| "usage: /ema <0.0..0.99>".to_string())?;
@@ -463,6 +486,12 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
         }
         "copy" => Ok(SlashCmd::Copy),
         "refresh" => Ok(SlashCmd::Refresh),
+        "mouse" => match rest.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Ok(SlashCmd::Mouse(None)),
+            "on" | "true" | "1" => Ok(SlashCmd::Mouse(Some(true))),
+            "off" | "false" | "0" => Ok(SlashCmd::Mouse(Some(false))),
+            _ => Err("usage: /mouse [on|off]".into()),
+        },
         "update" => Ok(SlashCmd::Update),
         "help" | "?" => Ok(SlashCmd::Help),
         "quit" | "exit" | "q" => Ok(SlashCmd::Quit),
@@ -480,6 +509,8 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/newplot"
             | "/xaxis"
             | "/yaxis"
+            | "/xrange"
+            | "/yrange"
             | "/rename"
             | "/ema"
             | "/render"
@@ -696,6 +727,54 @@ fn cmd_entry(name: &str) -> Option<(&'static str, &'static str)> {
     COMMANDS.iter().copied().find(|(c, _)| *c == name)
 }
 
+fn parse_range_arg(rest: &str, cmd: &str) -> Result<Option<(f64, f64)>, String> {
+    let t = rest.trim();
+    if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "auto" | "reset" | "none") {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(format!("usage: /{cmd} <min> <max> or /{cmd} auto"));
+    }
+    let lo: f64 = parts[0].parse().map_err(|_| format!("usage: /{cmd} <min> <max> or /{cmd} auto"))?;
+    let hi: f64 = parts[1].parse().map_err(|_| format!("usage: /{cmd} <min> <max> or /{cmd} auto"))?;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(format!("/{cmd}: min must be finite and less than max"));
+    }
+    Ok(Some((lo, hi)))
+}
+
+pub(crate) fn config_table_columns(runs: &[RunInfo], diff_only: bool) -> (Vec<String>, Vec<String>) {
+    let mut cfg_keys = BTreeSet::new();
+    let mut sum_keys = BTreeSet::new();
+    let mut per_run_cfg: Vec<BTreeMap<String, String>> = Vec::with_capacity(runs.len());
+    for r in runs {
+        let mut cm = BTreeMap::new();
+        flatten_json(&r.config, "", &mut cm);
+        for k in cm.keys() {
+            cfg_keys.insert(k.clone());
+        }
+        per_run_cfg.push(cm);
+        let mut sm = BTreeMap::new();
+        flatten_json(&r.summary, "", &mut sm);
+        for k in sm.keys() {
+            sum_keys.insert(k.clone());
+        }
+    }
+    let cfg_cols: Vec<String> = if diff_only && runs.len() > 1 {
+        cfg_keys
+            .into_iter()
+            .filter(|k| {
+                let vals: BTreeSet<Option<&String>> = per_run_cfg.iter().map(|m| m.get(k)).collect();
+                vals.len() > 1
+            })
+            .collect()
+    } else {
+        cfg_keys.into_iter().collect()
+    };
+    (cfg_cols, sum_keys.into_iter().collect())
+}
+
 pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static str)> {
     let names: Vec<&'static str> = match ctx {
         CmdContext::Home { has_runs } => {
@@ -705,20 +784,21 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
-                "/update", "/help", "/quit",
+                "/mouse", "/update", "/help", "/quit",
             ]);
             v
         }
         CmdContext::WorkspaceSidebar => vec![
-            "/filter", "/show", "/plot", "/diff", "/newplot", "/ema", "/preempted", "/render",
-            "/refresh", "/ls", "/dir", "/ssh", "/wandb", "/swanlab", "/theme", "/config", "/set",
-            "/update", "/help", "/quit",
+            "/filter", "/table", "/show", "/plot", "/diff", "/newplot", "/delete", "/ema",
+            "/preempted", "/render", "/refresh", "/ls", "/dir", "/ssh", "/wandb", "/swanlab",
+            "/theme", "/config", "/set", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
-            "/ema", "/xaxis", "/yaxis", "/rename", "/export", "/copy", "/preempted", "/render",
-            "/filter", "/refresh", "/theme", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff",
-            "/show", "/config", "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
+            "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
+            "/dup", "/delete", "/preempted", "/render", "/filter", "/table", "/refresh", "/theme",
+            "/mouse", "/help", "/quit", "/ls", "/plot", "/newplot", "/diff", "/show", "/config",
+            "/set", "/dir", "/ssh", "/wandb", "/swanlab", "/update",
         ],
     };
     names.into_iter().filter_map(cmd_entry).collect()
@@ -764,7 +844,12 @@ pub(crate) fn autocomplete_with_meta(
     let trailing_space = raw.ends_with(' ');
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let cmd = tokens[0].to_ascii_lowercase();
-    let check_cmd = if cmd == "/select" { "/filter" } else { cmd.as_str() };
+    let check_cmd = match cmd.as_str() {
+        "/select" => "/filter",
+        "/xlim" => "/xrange",
+        "/ylim" => "/yrange",
+        other => other,
+    };
     if !allowed.iter().any(|(c, _)| *c == check_cmd) {
         return Vec::new();
     }
@@ -889,6 +974,22 @@ pub(crate) fn autocomplete_with_meta(
             } else {
                 Vec::new()
             }
+        }
+        "/xrange" | "/xlim" | "/yrange" | "/ylim" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            if "auto".starts_with(&p) {
+                vec![Suggestion { text: format!("{cmd} auto"), desc: "reset to auto bounds".into() }]
+            } else {
+                Vec::new()
+            }
+        }
+        "/mouse" => {
+            let p = cur_arg(1).to_ascii_lowercase();
+            [("off", "drag to select & copy text"), ("on", "click & scroll enabled")]
+                .iter()
+                .filter(|(v, _)| v.starts_with(&p))
+                .map(|(v, d)| Suggestion { text: format!("/mouse {v}"), desc: (*d).into() })
+                .collect()
         }
         "/ema" => {
             let p = cur_arg(1).to_ascii_lowercase();
@@ -1322,22 +1423,31 @@ fn render_rgba_plot_wh(
     let (pad_x, pad_y) = (6.0f32, 8.0f32);
     let pw = (px_w as f32 - pad_x * 2.0).max(1.0);
     let ph = (px_h as f32 - pad_y * 2.0).max(1.0);
+    let (w_f, h_f) = (px_w as f32, px_h as f32);
     for (idx, (_, pts)) in series.iter().enumerate() {
         let color = theme.series_rgb(idx);
         let mut prev: Option<(f32, f32)> = None;
         for &(xv, yv) in pts {
             if !xv.is_finite() || !yv.is_finite() { continue; }
-            let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32).clamp(0.0, 1.0) * pw;
-            let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32).clamp(0.0, 1.0)) * ph;
+            let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32) * pw;
+            let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32)) * ph;
             if let Some((px, py)) = prev {
-                cv.draw_aa_line(px, py, x, y, color, radius);
-            } else {
+                let off_same_side = (px < -4.0 && x < -4.0)
+                    || (px > w_f + 4.0 && x > w_f + 4.0)
+                    || (py < -4.0 && y < -4.0)
+                    || (py > h_f + 4.0 && y > h_f + 4.0);
+                if !off_same_side {
+                    cv.draw_aa_line(px, py, x, y, color, radius);
+                }
+            } else if x >= 0.0 && x <= w_f && y >= 0.0 && y <= h_f {
                 cv.draw_aa_line(x, y, x, y, color, radius + 0.5);
             }
             prev = Some((x, y));
         }
         if let Some((lx, ly)) = prev {
-            cv.draw_aa_line(lx, ly, lx, ly, color, radius + 1.0);
+            if lx >= 0.0 && lx <= w_f && ly >= 0.0 && ly <= h_f {
+                cv.draw_aa_line(lx, ly, lx, ly, color, radius + 1.0);
+            }
         }
     }
     cv.pixels
@@ -1566,6 +1676,7 @@ enum Mode {
     Home,
     Workspace,
     Fullscreen(usize),
+    ConfigTable { row: usize, col_scroll: usize, diff_only: bool },
     Diff { scroll: usize },
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
@@ -1609,6 +1720,8 @@ struct App {
     theme: ThemeColors,
     runs: Vec<RunInfo>,
     selected: BTreeSet<String>,
+    known_runs: BTreeSet<String>,
+    user_cleared_all: bool,
     active_filter: Option<String>,
     focused_run: Option<String>,
     run_cursor: usize,
@@ -1634,6 +1747,8 @@ struct App {
     help_open: bool,
     help_scroll: usize,
     toast: Option<(String, bool, Instant)>,
+    flash_btn: Option<(ActionBtn, Instant)>,
+    delete_mode: bool,
     tick: usize,
     spinner_hold: usize,
     refreshing: Arc<AtomicBool>,
@@ -1642,6 +1757,8 @@ struct App {
     pull_rx: Option<Receiver<PullResult>>,
     ssh_auth: Option<SshAuthModal>,
     pending_update: bool,
+    mouse_capture: bool,
+    pending_mouse_toggle: Option<bool>,
     last_refresh: Instant,
     hits: Hitboxes,
     last_cols: u16,
@@ -1705,6 +1822,8 @@ impl App {
             theme,
             runs: Vec::new(),
             selected: BTreeSet::new(),
+            known_runs: BTreeSet::new(),
+            user_cleared_all: false,
             active_filter: None,
             focused_run: None,
             run_cursor: 0,
@@ -1730,6 +1849,8 @@ impl App {
             help_open: false,
             help_scroll: 0,
             toast: None,
+            flash_btn: None,
+            delete_mode: false,
             tick: 0,
             spinner_hold: 3,
             refreshing: Arc::new(AtomicBool::new(false)),
@@ -1738,6 +1859,8 @@ impl App {
             pull_rx: None,
             ssh_auth: None,
             pending_update: false,
+            mouse_capture: true,
+            pending_mouse_toggle: None,
             last_refresh: Instant::now(),
             hits: Hitboxes::default(),
             last_cols: 120,
@@ -1753,7 +1876,7 @@ impl App {
     fn sync_plots(&mut self) {
         for m in self.all_metrics() {
             if !self.plots.iter().any(|p| p.y_metric == m) {
-                self.plots.push(PlotPane { y_metric: m, x_axis: XAxis::Step, title: None });
+                self.plots.push(PlotPane::new(m, XAxis::Step));
             }
         }
         if self.plot_idx >= self.plots.len() {
@@ -1877,6 +2000,8 @@ impl App {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
+                self.known_runs.clear();
+                self.user_cleared_all = false;
                 self.active_filter = None;
                 self.plots.clear();
                 self.focused_run = None;
@@ -1902,6 +2027,8 @@ impl App {
             Ok(_) => {
                 self.runs.clear();
                 self.selected.clear();
+                self.known_runs.clear();
+                self.user_cleared_all = false;
                 self.active_filter = None;
                 self.plots.clear();
                 self.focused_run = None;
@@ -1936,10 +2063,17 @@ impl App {
                 dirty = true;
             }
         }
+        if let Some((_, t)) = self.flash_btn {
+            if t.elapsed() >= Duration::from_millis(160) {
+                self.flash_btn = None;
+            }
+            dirty = true;
+        }
         if let Some(rx) = &self.refresh_rx {
             if let Ok(runs) = rx.try_recv() {
                 let had_runs = !self.runs.is_empty();
                 self.runs = runs;
+                self.auto_select_new_runs();
                 if self.run_cursor >= self.runs.len() {
                     self.run_cursor = self.runs.len().saturating_sub(1);
                 }
@@ -1962,6 +2096,7 @@ impl App {
                 self.pulling_label = None;
                 if let Some(runs) = res.runs {
                     self.runs = runs;
+                    self.auto_select_new_runs();
                     if self.run_cursor >= self.runs.len() {
                         self.run_cursor = self.runs.len().saturating_sub(1);
                     }
@@ -2046,19 +2181,37 @@ impl App {
         set.into_iter().collect()
     }
 
+    fn auto_select_new_runs(&mut self) {
+        let should_auto = self.active_filter.is_none() && !self.user_cleared_all;
+        for r in &self.runs {
+            if self.known_runs.insert(r.run_dir.clone()) && should_auto {
+                self.selected.insert(r.run_dir.clone());
+            }
+        }
+    }
+
+    fn toggle_mouse_capture(&mut self, target: Option<bool>) {
+        let next = target.unwrap_or(!self.mouse_capture);
+        self.mouse_capture = next;
+        self.pending_mouse_toggle = Some(next);
+        if next {
+            self.set_toast("✓ Mouse capture ON (click & scroll enabled)", false);
+        } else {
+            self.set_toast("Mouse capture OFF — drag to select & copy text (press m to re-enable)", false);
+        }
+    }
+
     fn active_runs(&self, max: usize) -> Vec<&RunInfo> {
         if let Some(ref rd) = self.focused_run {
             if let Some(r) = self.runs.iter().find(|r| &r.run_dir == rd) {
                 return vec![r];
             }
         }
-        let checked: Vec<&RunInfo> = self
-            .runs
+        self.runs
             .iter()
             .filter(|r| self.selected.contains(&r.run_dir))
             .take(max)
-            .collect();
-        if !checked.is_empty() { checked } else { self.runs.iter().take(max).collect() }
+            .collect()
     }
 
     fn cmd_context(&self) -> CmdContext {
@@ -2351,11 +2504,54 @@ impl App {
     fn clear_filter(&mut self) {
         self.active_filter = None;
         self.focused_run = None;
+        self.user_cleared_all = false;
         self.selected.clear();
+        for r in &self.runs {
+            self.selected.insert(r.run_dir.clone());
+        }
         self.set_toast(format!("✓ Filter cleared (showing all {} runs)", self.runs.len()), false);
     }
 
+    fn is_flashing(&self, btn: ActionBtn) -> bool {
+        self.flash_btn
+            .map_or(false, |(b, t)| b == btn && t.elapsed() < Duration::from_millis(160))
+    }
+
+    fn duplicate_focused_pane(&mut self) {
+        let Some(orig) = self.plots.get(self.plot_idx).cloned() else {
+            self.set_toast("No plot pane focused", true);
+            return;
+        };
+        let mut copy = orig.clone();
+        copy.title = Some(format!("{} (copy)", orig.display_title()));
+        let insert_at = (self.plot_idx + 1).min(self.plots.len());
+        self.plots.insert(insert_at, copy);
+        self.plot_idx = insert_at;
+        if matches!(self.mode, Mode::Fullscreen(_)) {
+            self.mode = Mode::Fullscreen(self.plot_idx);
+        }
+        self.set_toast(format!("✓ Duplicated pane \"{}\"", orig.display_title()), false);
+    }
+
+    fn delete_pane(&mut self, idx: usize) {
+        if idx >= self.plots.len() {
+            self.delete_mode = false;
+            return;
+        }
+        let title = self.plots[idx].display_title();
+        self.plots.remove(idx);
+        self.delete_mode = false;
+        if self.plot_idx >= self.plots.len() {
+            self.plot_idx = self.plots.len().saturating_sub(1);
+        }
+        if self.plots.is_empty() {
+            self.focus = Focus::Sidebar;
+        }
+        self.set_toast(format!("✓ Deleted pane \"{title}\""), false);
+    }
+
     fn trigger_action(&mut self, btn: ActionBtn) {
+        self.flash_btn = Some((btn, Instant::now()));
         match btn {
             ActionBtn::Ema => self.cycle_ema(),
             ActionBtn::XAxis => self.cycle_xaxis(),
@@ -2368,12 +2564,14 @@ impl App {
             ActionBtn::SelectAll => {
                 self.active_filter = None;
                 self.focused_run = None;
+                self.user_cleared_all = false;
                 let _ = apply_select_expr(&self.runs, &mut self.selected, "all");
                 self.set_toast(format!("✓ Selected {}/{} runs", self.selected.len(), self.runs.len()), false);
             }
             ActionBtn::SelectNone => {
                 self.active_filter = None;
                 self.focused_run = None;
+                self.user_cleared_all = true;
                 let _ = apply_select_expr(&self.runs, &mut self.selected, "none");
                 self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
             }
@@ -2387,10 +2585,12 @@ impl App {
             let ctx = self.cmd_context();
             let requires_workspace = matches!(
                 cmd,
-                SlashCmd::Select(_)
+                SlashCmd::Table
+                    | SlashCmd::Select(_)
                     | SlashCmd::Show(_)
                     | SlashCmd::Plot(_)
                     | SlashCmd::NewPlot { .. }
+                    | SlashCmd::Delete
                     | SlashCmd::Diff
                     | SlashCmd::Ema(_)
                     | SlashCmd::Preempted
@@ -2402,7 +2602,10 @@ impl App {
                 cmd,
                 SlashCmd::XAxis(_)
                     | SlashCmd::YAxis(_)
+                    | SlashCmd::XRange(_)
+                    | SlashCmd::YRange(_)
                     | SlashCmd::Rename(_)
+                    | SlashCmd::Dup
                     | SlashCmd::ExportPlot { .. }
                     | SlashCmd::Copy
             );
@@ -2421,6 +2624,9 @@ impl App {
         }
         match parsed {
             Ok(SlashCmd::Ls) => { self.mode = Mode::Workspace; self.focus = Focus::Sidebar; }
+            Ok(SlashCmd::Table) => {
+                self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
+            }
             Ok(SlashCmd::Select(expr)) => {
                 let lc = expr.trim().to_ascii_lowercase();
                 if lc == "reset" {
@@ -2428,6 +2634,7 @@ impl App {
                 } else if lc == "all" || lc == "*" {
                     self.active_filter = None;
                     self.focused_run = None;
+                    self.user_cleared_all = false;
                     let _ = apply_select_expr(&self.runs, &mut self.selected, "all");
                     self.set_toast(
                         format!("✓ Filter cleared (showing all {} runs)", self.runs.len()),
@@ -2436,12 +2643,14 @@ impl App {
                 } else if lc == "none" || lc == "clear" {
                     self.active_filter = None;
                     self.focused_run = None;
+                    self.user_cleared_all = true;
                     self.selected.clear();
                     self.set_toast(format!("✓ Selected 0/{} runs", self.runs.len()), false);
                 } else {
                     self.focused_run = None;
                     match apply_select_expr(&self.runs, &mut self.selected, &expr) {
                         Ok(n) => {
+                            self.user_cleared_all = n == 0;
                             self.active_filter = Some(expr.trim().to_string());
                             self.set_toast(format!("✓ Selected {n}/{} runs", self.runs.len()), false);
                         }
@@ -2483,7 +2692,7 @@ impl App {
                     if let Some(idx) = self.plots.iter().position(|p| p.y_metric == m) {
                         self.plot_idx = idx;
                     } else {
-                        self.plots.push(PlotPane { y_metric: m, x_axis: XAxis::Step, title: None });
+                        self.plots.push(PlotPane::new(m, XAxis::Step));
                         self.plot_idx = self.plots.len() - 1;
                     }
                 }
@@ -2496,7 +2705,7 @@ impl App {
             }
             Ok(SlashCmd::NewPlot { y, x }) => {
                 let x_axis = x.as_deref().map(XAxis::parse).unwrap_or(XAxis::Step);
-                self.plots.push(PlotPane { y_metric: y.clone(), x_axis, title: None });
+                self.plots.push(PlotPane::new(y.clone(), x_axis));
                 self.plot_idx = self.plots.len() - 1;
                 self.focus = Focus::Grid;
                 self.mode = Mode::Workspace;
@@ -2515,10 +2724,43 @@ impl App {
                     self.set_toast(format!("✓ Y-axis → {metric}"), false);
                 }
             }
+            Ok(SlashCmd::XRange(range)) => {
+                if let Some(p) = self.plots.get_mut(self.plot_idx) {
+                    p.x_range = range;
+                    let msg = match range {
+                        Some((lo, hi)) => format!("✓ X-range → [{}, {}]", fmt_tick(lo), fmt_tick(hi)),
+                        None => "✓ X-range → auto".into(),
+                    };
+                    self.set_toast(msg, false);
+                }
+            }
+            Ok(SlashCmd::YRange(range)) => {
+                if let Some(p) = self.plots.get_mut(self.plot_idx) {
+                    p.y_range = range;
+                    let msg = match range {
+                        Some((lo, hi)) => format!("✓ Y-range → [{}, {}]", fmt_tick(lo), fmt_tick(hi)),
+                        None => "✓ Y-range → auto".into(),
+                    };
+                    self.set_toast(msg, false);
+                }
+            }
             Ok(SlashCmd::Rename(title)) => {
                 if let Some(p) = self.plots.get_mut(self.plot_idx) {
                     p.title = Some(title.clone());
                     self.set_toast(format!("✓ Renamed → {title}"), false);
+                }
+            }
+            Ok(SlashCmd::Dup) => self.duplicate_focused_pane(),
+            Ok(SlashCmd::Delete) => {
+                if self.plots.is_empty() {
+                    self.set_toast("No plot panes to delete", true);
+                } else if let Mode::Fullscreen(idx) = self.mode {
+                    self.delete_pane(idx);
+                    self.mode = Mode::Workspace;
+                } else {
+                    self.mode = Mode::Workspace;
+                    self.focus = Focus::Grid;
+                    self.delete_mode = true;
                 }
             }
             Ok(SlashCmd::Diff) => {
@@ -2613,7 +2855,7 @@ impl App {
                 let secs = self.source.sync_secs;
                 match self.source.switch(String::new(), path.clone(), secs) {
                     Ok(_) => {
-                        self.runs.clear(); self.selected.clear(); self.active_filter = None; self.plots.clear();
+                        self.runs.clear(); self.selected.clear(); self.known_runs.clear(); self.user_cleared_all = false; self.active_filter = None; self.plots.clear();
                         self.focused_run = None; self.explicit_home = false; self.mode = Mode::Workspace;
                         self.spinner_hold = 3; self.record_current_source(); self.trigger_refresh();
                         self.set_toast(format!("✓ Dir → {path}"), false);
@@ -2644,6 +2886,7 @@ impl App {
                 self.trigger_refresh();
                 self.set_toast("Refreshing...", false);
             }
+            Ok(SlashCmd::Mouse(target)) => self.toggle_mouse_capture(target),
             Ok(SlashCmd::Update) => {
                 self.pending_update = true;
             }
@@ -2768,6 +3011,10 @@ impl App {
                 }
                 for &(idx, r) in &self.hits.plot_cards.clone() {
                     if rect_contains(r, x, y) {
+                        if self.delete_mode {
+                            self.delete_pane(idx);
+                            return;
+                        }
                         if self.focus == Focus::Grid && self.plot_idx == idx {
                             self.mode = Mode::Fullscreen(idx);
                         } else {
@@ -2993,6 +3240,7 @@ impl App {
             KeyCode::Char('?') => { self.help_open = true; self.help_scroll = 0; return false; }
             KeyCode::Char('q') => return true,
             KeyCode::Char('r') => { self.spinner_hold = 4; self.trigger_refresh(); return false; }
+            KeyCode::Char('m') => { self.toggle_mouse_capture(None); return false; }
             _ => {}
         }
 
@@ -3060,6 +3308,9 @@ impl App {
                             let rd = r.run_dir.clone();
                             if !self.selected.remove(&rd) {
                                 self.selected.insert(rd);
+                                self.user_cleared_all = false;
+                            } else if self.selected.is_empty() {
+                                self.user_cleared_all = true;
                             }
                         }
                     }
@@ -3078,8 +3329,21 @@ impl App {
                         self.focus = nf; self.plot_idx = ni;
                     }
                     KeyCode::Right | KeyCode::Char('l') => {
-                        let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
-                        self.focus = nf; self.plot_idx = ni;
+                        let gc = spec.grid_cols.max(1);
+                        let at_right_edge = self.plots.is_empty()
+                            || gc == 1
+                            || self.plot_idx % gc == gc - 1
+                            || self.plot_idx + 1 >= self.plots.len();
+                        if at_right_edge {
+                            self.mode = Mode::ConfigTable {
+                                row: self.run_cursor,
+                                col_scroll: 0,
+                                diff_only: false,
+                            };
+                        } else {
+                            let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Right);
+                            self.focus = nf; self.plot_idx = ni;
+                        }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         let (nf, ni) = grid_move(Focus::Grid, self.plot_idx, self.plots.len(), spec.grid_cols, NavDir::Up);
@@ -3127,15 +3391,28 @@ impl App {
                             );
                         }
                     }
+                    KeyCode::Enter if self.delete_mode && !self.plots.is_empty() => {
+                        self.delete_pane(self.plot_idx);
+                    }
                     KeyCode::Enter if !self.plots.is_empty() => self.mode = Mode::Fullscreen(self.plot_idx),
-                    KeyCode::Esc => self.focus = Focus::Sidebar,
-                    KeyCode::Char('e') => self.cycle_ema(),
-                    KeyCode::Char('x') => self.cycle_xaxis(),
-                    KeyCode::Char('y') => self.cycle_yaxis(),
+                    KeyCode::Esc => {
+                        if self.delete_mode {
+                            self.delete_mode = false;
+                            self.set_toast("Delete cancelled", false);
+                        } else {
+                            self.focus = Focus::Sidebar;
+                        }
+                    }
+                    KeyCode::Char('e') => self.trigger_action(ActionBtn::Ema),
+                    KeyCode::Char('x') => self.trigger_action(ActionBtn::XAxis),
+                    KeyCode::Char('y') => self.trigger_action(ActionBtn::YAxis),
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
-                    KeyCode::Char('t') => self.export_focused_plot("tsv", None),
-                    KeyCode::Char('g') => self.export_focused_plot("png", None),
-                    KeyCode::Char('c') => self.copy_plot_to_clipboard(),
+                    KeyCode::Char('t') => self.trigger_action(ActionBtn::Tsv),
+                    KeyCode::Char('g') => self.trigger_action(ActionBtn::PngSvg),
+                    KeyCode::Char('c') => self.trigger_action(ActionBtn::Copy),
+                    KeyCode::Char('d') if self.delete_mode && !self.plots.is_empty() => {
+                        self.delete_pane(self.plot_idx);
+                    }
                     KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
                     _ => {}
                 },
@@ -3143,7 +3420,7 @@ impl App {
             Mode::Fullscreen(idx) => {
                 self.plot_idx = idx.min(self.plots.len().saturating_sub(1));
                 match key.code {
-                    KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter => self.mode = Mode::Workspace,
+                    KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter => self.trigger_action(ActionBtn::Back),
                     KeyCode::Left | KeyCode::Char('h') if !self.plots.is_empty() => {
                         self.plot_idx = if self.plot_idx == 0 { self.plots.len() - 1 } else { self.plot_idx - 1 };
                         self.mode = Mode::Fullscreen(self.plot_idx);
@@ -3152,19 +3429,76 @@ impl App {
                         self.plot_idx = (self.plot_idx + 1) % self.plots.len();
                         self.mode = Mode::Fullscreen(self.plot_idx);
                     }
-                    KeyCode::Char('e') => self.cycle_ema(),
+                    KeyCode::Char('e') => self.trigger_action(ActionBtn::Ema),
                     KeyCode::Char('[') => self.ema = ((self.ema - 0.1).max(0.0) * 100.0).round() / 100.0,
                     KeyCode::Char(']') => self.ema = ((self.ema + 0.1).min(0.95) * 100.0).round() / 100.0,
-                    KeyCode::Char('x') => self.cycle_xaxis(),
-                    KeyCode::Char('y') => self.cycle_yaxis(),
+                    KeyCode::Char('x') => self.trigger_action(ActionBtn::XAxis),
+                    KeyCode::Char('y') => self.trigger_action(ActionBtn::YAxis),
                     KeyCode::Char('n') => self.trigger_action(ActionBtn::Rename),
-                    KeyCode::Char('t') => self.export_focused_plot("tsv", None),
-                    KeyCode::Char('g') => self.export_focused_plot("png", None),
-                    KeyCode::Char('c') => self.copy_plot_to_clipboard(),
+                    KeyCode::Char('t') => self.trigger_action(ActionBtn::Tsv),
+                    KeyCode::Char('g') => self.trigger_action(ActionBtn::PngSvg),
+                    KeyCode::Char('c') => self.trigger_action(ActionBtn::Copy),
                     KeyCode::Char('p') => self.show_preempted = !self.show_preempted,
                     _ => {}
                 }
             }
+            Mode::ConfigTable { row, col_scroll, diff_only } => match key.code {
+                KeyCode::Esc | KeyCode::Backspace => self.mode = Mode::Workspace,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let nr = row.saturating_sub(1);
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let nr = if self.runs.is_empty() { 0 } else { (row + 1).min(self.runs.len() - 1) };
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::PageUp => {
+                    let nr = row.saturating_sub(10);
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::PageDown => {
+                    let nr = if self.runs.is_empty() { 0 } else { (row + 10).min(self.runs.len() - 1) };
+                    self.run_cursor = nr;
+                    self.mode = Mode::ConfigTable { row: nr, col_scroll, diff_only };
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    if col_scroll == 0 {
+                        self.mode = Mode::Workspace;
+                        self.focus = Focus::Grid;
+                    } else {
+                        self.mode = Mode::ConfigTable { row, col_scroll: col_scroll - 1, diff_only };
+                    }
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.mode = Mode::ConfigTable { row, col_scroll: col_scroll + 1, diff_only };
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(r) = self.runs.get(row) {
+                        self.focused_run = None;
+                        let rd = r.run_dir.clone();
+                        if !self.selected.remove(&rd) {
+                            self.selected.insert(rd);
+                            self.user_cleared_all = false;
+                        } else if self.selected.is_empty() {
+                            self.user_cleared_all = true;
+                        }
+                    }
+                }
+                KeyCode::Char('a') => self.trigger_action(ActionBtn::SelectAll),
+                KeyCode::Char('c') => self.trigger_action(ActionBtn::SelectNone),
+                KeyCode::Char('d') => {
+                    let next = !diff_only;
+                    self.mode = Mode::ConfigTable { row, col_scroll: 0, diff_only: next };
+                    self.set_toast(
+                        if next { "Config table: diff-only columns" } else { "Config table: all columns" },
+                        false,
+                    );
+                }
+                _ => {}
+            },
             Mode::Diff { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace => self.mode = Mode::Workspace,
                 KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Diff { scroll: scroll.saturating_sub(1) },
@@ -3212,7 +3546,8 @@ impl App {
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
             && !self.help_open
-            && self.mode != Mode::SshAuth
+            && !matches!(self.mode, Mode::SshAuth | Mode::ConfigTable { .. })
+            && !self.selected.is_empty()
             && match self.render_mode {
                 RenderMode::Auto => self.kitty_supported,
                 RenderMode::Kitty => true,
@@ -3235,20 +3570,21 @@ impl App {
         let chunks = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // header
-                Constraint::Min(6),    // main body
-                Constraint::Length(1), // live animated spinner status line
-                Constraint::Length(3), // rounded command prompt box
+                Constraint::Length(1), // 0: header
+                Constraint::Length(1), // 1: top header padding
+                Constraint::Min(6),    // 2: main body
+                Constraint::Length(1), // 3: live animated spinner status line
+                Constraint::Length(3), // 4: rounded command prompt box
             ])
             .split(area);
 
         self.draw_header(f, chunks[0]);
 
         let body_area = Rect {
-            x: chunks[1].x + 1,
-            y: chunks[1].y,
-            width: chunks[1].width.saturating_sub(2),
-            height: chunks[1].height,
+            x: chunks[2].x + 1,
+            y: chunks[2].y,
+            width: chunks[2].width.saturating_sub(2),
+            height: chunks[2].height,
         };
         if self.help_open {
             self.draw_help(f, body_area);
@@ -3258,6 +3594,9 @@ impl App {
                 Mode::Workspace if self.runs.is_empty() => self.draw_home(f, body_area),
                 Mode::Workspace => self.draw_workspace(f, body_area),
                 Mode::Fullscreen(idx) => self.draw_fullscreen(f, body_area, idx),
+                Mode::ConfigTable { row, col_scroll, diff_only } => {
+                    self.draw_config_table(f, body_area, row, col_scroll, diff_only);
+                }
                 Mode::Diff { scroll } => self.draw_diff(f, body_area, scroll),
                 Mode::ThemePicker { themes, idx, .. } => self.draw_theme_picker(f, body_area, &themes, idx),
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
@@ -3266,18 +3605,18 @@ impl App {
         }
 
         let status_area = Rect {
-            x: chunks[2].x + 1,
-            y: chunks[2].y,
-            width: chunks[2].width.saturating_sub(2),
+            x: chunks[3].x + 1,
+            y: chunks[3].y,
+            width: chunks[3].width.saturating_sub(2),
             height: 1,
         };
         self.draw_footer(f, status_area);
 
         let input_area = Rect {
-            x: chunks[3].x + 1,
-            y: chunks[3].y,
-            width: chunks[3].width.saturating_sub(2),
-            height: chunks[3].height,
+            x: chunks[4].x + 1,
+            y: chunks[4].y,
+            width: chunks[4].width.saturating_sub(2),
+            height: chunks[4].height,
         };
         self.draw_input_bar(f, input_area);
 
@@ -3304,7 +3643,7 @@ impl App {
         if self.cmd_mode {
             let sugs = self.current_suggestions();
             if !sugs.is_empty() {
-                let pop_h = (sugs.len() as u16 + 2).min(chunks[1].height.max(3));
+                let pop_h = (sugs.len() as u16 + 2).min(chunks[2].height.max(3));
                 let pop_w = input_area.width.min(64);
                 let pop_rect = Rect {
                     x: input_area.x,
@@ -3540,14 +3879,24 @@ impl App {
         let runs_bg = self.theme.surface_bg;
         let all_lbl = "[a] all";
         let none_lbl = "[c] none";
+        let all_st = if self.is_flashing(ActionBtn::SelectAll) {
+            Style::default().fg(self.theme.canvas_bg).bg(self.theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.theme.muted)
+        };
+        let none_st = if self.is_flashing(ActionBtn::SelectNone) {
+            Style::default().fg(self.theme.canvas_bg).bg(self.theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.theme.muted)
+        };
         let runs_block = Block::default()
             .title(Span::styled(title, t_style))
             .title_bottom(
                 Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(all_lbl, Style::default().fg(self.theme.muted)),
+                    Span::styled(all_lbl, all_st),
                     Span::raw(" "),
-                    Span::styled(none_lbl, Style::default().fg(self.theme.muted)),
+                    Span::styled(none_lbl, none_st),
                     Span::raw(" "),
                 ])
                 .right_aligned(),
@@ -3649,8 +3998,78 @@ impl App {
         f.render_widget(Paragraph::new(cfg_lines).style(Style::default().bg(self.theme.surface_bg)), cfg_inner);
     }
 
+    fn draw_empty_selection_wave(&self, f: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let wave_w = (inner.width.saturating_sub(8)).min(44).max(12) as usize;
+        let wave_h = 5usize;
+        let phase = (self.tick as f64) * 0.22;
+        let mut grid = vec![vec![0u8; wave_w]; wave_h];
+        for px in 0..(wave_w * 2) {
+            let t = px as f64 / (wave_w * 2) as f64;
+            let decay = 0.2 + 0.75 * (-2.2 * t).exp();
+            let osc = 0.22 * (t * 10.0 - phase).sin() + 0.10 * (t * 17.0 - phase * 1.4).cos();
+            let norm_y = (1.0 - (decay + osc).clamp(0.05, 0.95)) * ((wave_h * 4 - 1) as f64);
+            let py = (norm_y.round() as usize).min(wave_h * 4 - 1);
+            let (cx, cy) = (px / 2, py / 4);
+            let (dx, dy) = (px % 2, py % 4);
+            let bit: u8 = match (dx, dy) {
+                (0, 0) => 0x01,
+                (0, 1) => 0x02,
+                (0, 2) => 0x04,
+                (1, 0) => 0x08,
+                (1, 1) => 0x10,
+                (1, 2) => 0x20,
+                (0, 3) => 0x40,
+                _ => 0x80,
+            };
+            grid[cy][cx] |= bit;
+        }
+        let mut lines: Vec<Line> = grid
+            .into_iter()
+            .map(|row| {
+                let s: String = row.into_iter().map(|b| char::from_u32(0x2800 + b as u32).unwrap_or(' ')).collect();
+                Line::from(Span::styled(s, Style::default().fg(self.theme.accent)))
+                    .alignment(Alignment::Center)
+            })
+            .collect();
+        lines.push(Line::default());
+        lines.push(
+            Line::from(Span::styled(
+                "No runs selected",
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Center),
+        );
+        lines.push(
+            Line::from(Span::styled(
+                "Press a to select all runs, or Space on any run",
+                Style::default().fg(self.theme.muted),
+            ))
+            .alignment(Alignment::Center),
+        );
+        let top_pad = inner.height.saturating_sub(lines.len() as u16) / 2;
+        let box_rect = Rect {
+            x: inner.x,
+            y: inner.y + top_pad,
+            width: inner.width,
+            height: inner.height.saturating_sub(top_pad),
+        };
+        f.render_widget(Paragraph::new(lines).style(Style::default().bg(self.theme.surface_bg)), box_rect);
+    }
+
     fn draw_plot_grid(&mut self, f: &mut Frame, area: Rect, grid_cols: usize) {
         self.hits.plot_grid = Some(area);
+        if self.selected.is_empty() && self.focused_run.is_none() {
+            self.draw_empty_selection_wave(f, area);
+            return;
+        }
         if self.plots.is_empty() {
             let block = Block::default()
                 .title(Span::styled("  Plots  ", Style::default().fg(self.theme.muted)))
@@ -3701,7 +4120,13 @@ impl App {
         let latest = series.first().and_then(|(_, p)| p.last()).map(|p| fmt_num(p.1));
         let card_bg = if focused { self.theme.surface_focus_bg } else { self.theme.surface_bg };
         let card_rgb = if focused { self.theme.surface_focus_rgb } else { self.theme.surface_rgb };
-        let border_col = if focused { self.theme.accent } else { self.theme.border };
+        let border_col = if focused && self.delete_mode {
+            Color::Rgb(239, 68, 68)
+        } else if focused {
+            self.theme.accent
+        } else {
+            self.theme.border
+        };
         let border_type = if focused { BorderType::Thick } else { BorderType::Rounded };
         let t_style = if focused {
             Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)
@@ -3736,7 +4161,9 @@ impl App {
             );
             return;
         }
-        let bounds = series_bounds(&series);
+        let mut bounds = series_bounds(&series);
+        if let Some((lo, hi)) = pane.x_range { bounds.0 = lo; bounds.1 = hi; }
+        if let Some((lo, hi)) = pane.y_range { bounds.2 = lo; bounds.3 = hi; }
         let (x_min, x_max, y_min, y_max) = bounds;
         if self.use_kitty() {
             let inner = block.inner(area);
@@ -3955,7 +4382,9 @@ impl App {
                 parts[2],
             );
         } else {
-            let bounds = series_bounds(&series);
+            let mut bounds = series_bounds(&series);
+            if let Some((lo, hi)) = pane.x_range { bounds.0 = lo; bounds.1 = hi; }
+            if let Some((lo, hi)) = pane.y_range { bounds.2 = lo; bounds.3 = hi; }
             let (x_min, x_max, y_min, y_max) = bounds;
             let mut leg_spans = vec![];
             for (i, (id, pts)) in series.iter().enumerate() {
@@ -4049,7 +4478,12 @@ impl App {
         // Clickable pill action buttons rendered at exact recorded hitboxes
         for (act, lbl, active, rect) in layout_action_pills(parts[6], &btns) {
             self.hits.buttons.push((act, rect));
-            let st = if active {
+            let st = if self.is_flashing(act) {
+                Style::default()
+                    .fg(self.theme.canvas_bg)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else if active {
                 Style::default()
                     .fg(self.theme.accent)
                     .bg(self.theme.surface_focus_bg)
@@ -4059,6 +4493,105 @@ impl App {
             };
             f.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), rect);
         }
+    }
+
+    fn draw_config_table(&mut self, f: &mut Frame, area: Rect, row: usize, col_scroll: usize, diff_only: bool) {
+        let (cfg_cols, sum_cols) = config_table_columns(&self.runs, diff_only);
+        let all_cols: Vec<(String, bool)> = cfg_cols
+            .into_iter()
+            .map(|k| (k, false))
+            .chain(sum_cols.into_iter().map(|k| (k, true)))
+            .collect();
+
+        let mode_lbl = if diff_only { "diff-only" } else { "all columns" };
+        let title = format!("  Runs & Config Table ({mode_lbl})  ← Grid  d diff-only  Space toggle  Esc back  ");
+        let block = Block::default()
+            .title(Span::styled(title, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
+            .padding(Padding::new(1, 1, 0, 0))
+            .style(Style::default().bg(self.theme.surface_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 3 || inner.width < 24 {
+            return;
+        }
+
+        let fixed_w: usize = 36; // Run(22) + Status(10) + Att(4)
+        let col_w: usize = 14;
+        let dyn_avail = inner.width.saturating_sub(fixed_w as u16) as usize;
+        let visible_cols = (dyn_avail / col_w).max(1);
+        let max_cscroll = all_cols.len().saturating_sub(visible_cols);
+        let cscroll = col_scroll.min(max_cscroll);
+        if let Mode::ConfigTable { row: r, diff_only: d, .. } = self.mode {
+            self.mode = Mode::ConfigTable { row: r, col_scroll: cscroll, diff_only: d };
+        }
+
+        let shown_cols: &[(String, bool)] = if cscroll < all_cols.len() {
+            &all_cols[cscroll..(cscroll + visible_cols).min(all_cols.len())]
+        } else {
+            &[]
+        };
+
+        let mut hdr_spans = vec![
+            Span::styled(format!("{:<22}", "Run"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{:<10}", "Status"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{:<4}", "Att"), Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)),
+        ];
+        for (cname, is_sum) in shown_cols {
+            let st = if *is_sum {
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.muted).add_modifier(Modifier::BOLD)
+            };
+            hdr_spans.push(Span::styled(format!("{:<w$}", truncate(cname, col_w - 1), w = col_w), st));
+        }
+        let mut lines = vec![
+            Line::from(hdr_spans),
+            Line::from(Span::styled("─".repeat(inner.width as usize), Style::default().fg(self.theme.border))),
+        ];
+
+        let body_h = inner.height.saturating_sub(2) as usize;
+        let cur_row = row.min(self.runs.len().saturating_sub(1));
+        let rscroll = clamp_scroll(cur_row, self.run_scroll, self.runs.len(), body_h);
+        self.run_scroll = rscroll;
+
+        for (i, r) in self.runs.iter().enumerate().skip(rscroll).take(body_h.max(1)) {
+            let active = i == cur_row;
+            let ptr = if active { "▎ " } else { "  " };
+            let chk = if self.selected.contains(&r.run_dir) { "[x]" } else { "[ ]" };
+            let mut cm = BTreeMap::new();
+            flatten_json(&r.config, "", &mut cm);
+            let mut sm = BTreeMap::new();
+            flatten_json(&r.summary, "", &mut sm);
+
+            let row_bg = if active { self.theme.row_hi_bg } else { self.theme.surface_bg };
+            let fg_st = if active {
+                Style::default().fg(self.theme.fg).bg(row_bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.fg).bg(row_bg)
+            };
+            let mut spans = vec![
+                Span::styled(ptr, Style::default().fg(self.theme.accent).bg(row_bg)),
+                Span::styled(chk, Style::default().fg(if chk == "[x]" { self.theme.fg } else { self.theme.muted }).bg(row_bg)),
+                Span::styled(" ● ", Style::default().fg(self.theme.series(i)).bg(row_bg)),
+                Span::styled(format!("{:<14}", truncate(&r.id, 13)), fg_st),
+                Span::styled(format!("{:<10}", truncate(&r.status, 9)), Style::default().fg(self.theme.status_color(&r.status)).bg(row_bg)),
+                Span::styled(format!("a{:<3}", r.attempts.max(1)), Style::default().fg(self.theme.muted).bg(row_bg)),
+            ];
+            for (cname, is_sum) in shown_cols {
+                let raw = if *is_sum { sm.get(cname) } else { cm.get(cname) };
+                let val = raw.map(|s| s.as_str()).unwrap_or("-");
+                spans.push(Span::styled(
+                    format!("{:<w$}", truncate(val, col_w - 1), w = col_w),
+                    if raw.is_some() { fg_st } else { Style::default().fg(self.theme.muted).bg(row_bg) },
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        f.render_widget(Paragraph::new(lines).style(Style::default().bg(self.theme.surface_bg)), inner);
     }
 
     fn draw_diff(&self, f: &mut Frame, area: Rect, scroll: usize) {
@@ -4308,6 +4841,7 @@ impl App {
                     ("/theme", "/theme [name]", "Open live-preview theme picker or switch", "/theme nord"),
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
+                    ("/mouse", "/mouse [on|off]", "Toggle mouse capture to drag-copy text (or press m)", "/mouse off"),
                     ("/update", "/update", "Pull & reinstall latest tinytrack", "/update"),
                     ("/help", "/help", "Toggle this help overlay (or press ?)", "/help"),
                     ("/quit", "/quit", "Exit tinytrack cleanly", "/quit"),
@@ -4317,6 +4851,7 @@ impl App {
                 "Workspace & filtering",
                 &[
                     ("/ls", "/ls", "Return to Runs sidebar & Plot grid", "/ls"),
+                    ("/table", "/table", "Expandable runs, config & metrics table (or → past plots)", "/table"),
                     ("/filter", "/filter [expr|reset]", "Filter runs (tag/config/status/regex/+/-) or reset", "/filter lr=3e-4  /filter reset"),
                     ("/show", "/show <run>", "Inspect run config, summary & metrics", "/show exp-01"),
                     ("/diff", "/diff", "Side-by-side config & metric diff", "/diff"),
@@ -4333,7 +4868,11 @@ impl App {
                 &[
                     ("/xaxis", "/xaxis <step|time|m>", "Change focused plot X-axis", "/xaxis time"),
                     ("/yaxis", "/yaxis <metric>", "Change focused plot Y-axis", "/yaxis val/loss"),
+                    ("/xrange", "/xrange <lo> <hi>|auto", "Slice focused plot X-axis range (alias /xlim)", "/xrange 1000 5000"),
+                    ("/yrange", "/yrange <lo> <hi>|auto", "Slice focused plot Y-axis range (alias /ylim)", "/yrange 0 2.5"),
                     ("/rename", "/rename <title>", "Visually rename focused plot", "/rename Pretrain Loss"),
+                    ("/dup", "/dup", "Duplicate focused plot pane (alias /clone)", "/dup"),
+                    ("/delete", "/delete", "Delete a plot pane (red-border interactive mode)", "/delete"),
                     ("/export", "/export <fmt> [path]", "Export TSV, JSONL, SVG, or PNG", "/export png ~/Desktop/loss.png"),
                     ("/copy", "/copy", "Copy focused plot PNG to clipboard", "/copy"),
                 ],
@@ -4389,6 +4928,7 @@ impl App {
             ("a / c", "Select all runs / Clear all selected runs (Runs sidebar)"),
             ("e / x / y / n", "Cycle EMA / X-axis / Y-axis / Rename focused plot"),
             ("t / g / c", "Export focused plot to TSV / PNG / Copy PNG to clipboard"),
+            ("m / Shift+drag", "Toggle mouse capture to drag-select & copy any text"),
             ("/  Tab or →", "Open command bar, accept inline ghost completion"),
         ] {
             lines.push(Line::from(vec![
@@ -4467,7 +5007,12 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
-        let line = if let Some(ref e) = snap.last_error {
+        let line = if self.delete_mode {
+            Line::from(Span::styled(
+                " Delete mode  arrows select pane  Enter or click to delete  Esc cancel",
+                Style::default().fg(Color::Rgb(239, 68, 68)).add_modifier(Modifier::BOLD),
+            ))
+        } else if let Some(ref e) = snap.last_error {
             Line::from(Span::styled(format!(" {}", truncate(e, 72)), Style::default().fg(self.theme.red)))
         } else if self.mode == Mode::Home || self.runs.is_empty() {
             Line::from(Span::styled(" Type a /command or press ? for help", Style::default().fg(self.theme.muted)))
@@ -4551,6 +5096,14 @@ pub fn run_tui(
     let mut needs_draw = true;
 
     loop {
+        if let Some(enable) = app.pending_mouse_toggle.take() {
+            if enable {
+                let _ = execute!(io::stdout(), EnableMouseCapture);
+            } else {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+            }
+            needs_draw = true;
+        }
         if app.pending_update {
             app.pending_update = false;
             let mut stdout = io::stdout();
@@ -5005,7 +5558,7 @@ mod tests {
         let fs_sugs = autocomplete_with_meta("/", &[], &[], &[], &[], &[], &[], CmdContext::Fullscreen, false);
         assert_eq!(fs_sugs[0].text, "/ema");
         assert_eq!(fs_sugs[1].text, "/xaxis");
-        assert_eq!(fs_sugs[4].text, "/export");
+        assert!(allowed_commands(CmdContext::Fullscreen).iter().any(|(c, _)| *c == "/export"));
 
         // Locked command on Home produces helpful toast
         let dir = env::temp_dir().join(format!("tt-tui-ctx-{}", std::process::id()));
@@ -5076,7 +5629,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("tt-tui-pills-{}", std::process::id()));
         let src = SourceManager::new_local(dir, None, 3);
         let mut app = App::new(src, None, UserConfig::default());
-        app.plots.push(PlotPane { y_metric: "train/loss".into(), x_axis: XAxis::Step, title: None });
+        app.plots.push(PlotPane::new("train/loss".into(), XAxis::Step));
         app.mode = Mode::Fullscreen(0);
         for (act, _, _, r) in &laid {
             app.hits.buttons.push((*act, *r));
@@ -5146,7 +5699,7 @@ mod tests {
         assert!(app.selected.contains("p/r1"));
         app.execute_slash("/filter reset");
         assert_eq!(app.active_filter, None);
-        assert!(app.selected.is_empty());
+        assert_eq!(app.selected.len(), 2);
         app.execute_slash("/filter lr=3e-4");
 
         // Enter in Runs sidebar toggles multi-run selection (does not clear other runs)
@@ -5156,5 +5709,45 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.selected.len(), 2);
         assert!(app.selected.contains("p/r1") && app.selected.contains("p/r2"));
+    }
+
+    #[test]
+    fn xrange_yrange_and_config_table_diff_columns() {
+        assert_eq!(parse_slash_command("/xrange 1000 5000").unwrap(), SlashCmd::XRange(Some((1000.0, 5000.0))));
+        assert_eq!(parse_slash_command("/xlim auto").unwrap(), SlashCmd::XRange(None));
+        assert_eq!(parse_slash_command("/yrange 0 2.5").unwrap(), SlashCmd::YRange(Some((0.0, 2.5))));
+        assert_eq!(parse_slash_command("/ylim reset").unwrap(), SlashCmd::YRange(None));
+        assert!(parse_slash_command("/yrange 5 2").is_err());
+        assert_eq!(parse_slash_command("/table").unwrap(), SlashCmd::Table);
+        assert_eq!(parse_slash_command("/mouse off").unwrap(), SlashCmd::Mouse(Some(false)));
+        assert_eq!(parse_slash_command("/mouse").unwrap(), SlashCmd::Mouse(None));
+
+        let mk = |id: &str, cfg: serde_json::Value, sum: serde_json::Value| RunInfo {
+            run_dir: format!("p/{id}"),
+            project: "p".into(),
+            id: id.into(),
+            config: cfg,
+            tags: vec![],
+            summary: sum,
+            metrics: vec!["loss".into()],
+            media: vec![],
+            status: "finished".into(),
+            attempts: 1,
+            created_ms: 0,
+            updated_ms: 0,
+        };
+        let runs = vec![
+            mk("r1", serde_json::json!({"lr": 0.0003, "arch": "llama"}), serde_json::json!({"loss": 1.2})),
+            mk("r2", serde_json::json!({"lr": 0.0001, "arch": "llama"}), serde_json::json!({"loss": 1.1})),
+        ];
+        let (all_cfg, sum_cols) = config_table_columns(&runs, false);
+        assert_eq!(all_cfg, vec!["arch".to_string(), "lr".to_string()]);
+        assert_eq!(sum_cols, vec!["loss".to_string()]);
+        let (diff_cfg, _) = config_table_columns(&runs, true);
+        assert_eq!(diff_cfg, vec!["lr".to_string()]);
+
+        assert_eq!(parse_slash_command("/dup").unwrap(), SlashCmd::Dup);
+        assert_eq!(parse_slash_command("/clone").unwrap(), SlashCmd::Dup);
+        assert_eq!(parse_slash_command("/delete").unwrap(), SlashCmd::Delete);
     }
 }
