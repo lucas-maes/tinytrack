@@ -1862,7 +1862,6 @@ struct KittyPlot {
     series: Vec<(String, Vec<(f64, f64)>)>,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
-    is_grid: bool,
     selection_norm: Option<(f64, f64, f64, f64)>,
 }
 
@@ -2008,14 +2007,59 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
     }
 }
 
-fn render_rgba_plot(kp: &KittyPlot, theme: &ThemeColors) -> (usize, usize, Vec<u8>) {
+#[cfg(unix)]
+pub(crate) fn query_cell_pixel_size() -> (usize, usize) {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+
+    let mut ws = Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) == 0 };
+    if ok && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+        let cw = ((ws.ws_xpixel as usize + ws.ws_col as usize / 2) / ws.ws_col as usize).clamp(6, 48);
+        let ch = ((ws.ws_ypixel as usize + ws.ws_row as usize / 2) / ws.ws_row as usize).clamp(10, 96);
+        return (cw, ch);
+    }
+    (14, 28)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn query_cell_pixel_size() -> (usize, usize) {
+    (14, 28)
+}
+
+fn render_rgba_plot(
+    kp: &KittyPlot,
+    theme: &ThemeColors,
+    cell_px: (usize, usize),
+) -> (usize, usize, Vec<u8>) {
     let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
-    let (px_w, px_h) = if kp.is_grid {
-        ((w * 10).clamp(200, 680), (h * 20).clamp(120, 380))
-    } else {
-        ((w * 10).clamp(320, 1200), (h * 20).clamp(180, 680))
-    };
-    let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, 1.05);
+    let (cw, ch) = (cell_px.0.max(6), cell_px.1.max(10));
+    let mut px_w = (w * cw).max(64);
+    let mut px_h = (h * ch).max(48);
+    if px_w > 2400 || px_h > 1400 {
+        let scale = (2400.0 / px_w as f64).min(1400.0 / px_h as f64);
+        px_w = ((px_w as f64 * scale).round() as usize).max(64);
+        px_h = ((px_h as f64 * scale).round() as usize).max(48);
+    }
+    let radius = if cw >= 14 { 1.55 } else { 1.05 };
+    let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, radius);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
         let (ar, ag, ab) = match theme.accent {
             Color::Rgb(r, g, b) => (r, g, b),
@@ -2472,6 +2516,7 @@ struct App {
     last_seen_sync_ms: Option<u64>,
     hits: Hitboxes,
     drag_zoom: Option<DragZoom>,
+    cell_px: (usize, usize),
     last_cols: u16,
 }
 
@@ -2639,6 +2684,7 @@ impl App {
             last_seen_sync_ms: None,
             hits: Hitboxes::default(),
             drag_zoom: None,
+            cell_px: query_cell_pixel_size(),
             last_cols: 120,
         };
         app.trigger_refresh();
@@ -7747,7 +7793,6 @@ impl App {
             series,
             bounds,
             bg_rgb,
-            is_grid: x_axis_label.is_none(),
             selection_norm,
         });
     }
@@ -9643,6 +9688,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                 }
                 let _ = terminal.autoresize();
                 let _ = terminal.clear();
+                app.cell_px = query_cell_pixel_size();
                 app.last_cols = sz.0;
                 needs_draw = true;
             }
@@ -9702,7 +9748,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                 continue;
                             }
                             img_id += 1;
-                            let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme);
+                            let (px_w, px_h, rgba) = render_rgba_plot(kp, &app.theme, app.cell_px);
                             kbuf.push_str(&format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1));
                             kbuf.push_str(&kitty_transmit_rgba_id(
                                 img_id,
@@ -9824,6 +9870,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     }
                     let _ = terminal.autoresize();
                     let _ = terminal.clear();
+                    app.cell_px = query_cell_pixel_size();
                     app.last_cols = w;
                     needs_draw = true;
                 }
@@ -9950,7 +9997,6 @@ mod tests {
             series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: theme.surface_rgb,
-            is_grid: true,
             selection_norm: None,
         };
         let kp2 = KittyPlot {
@@ -9958,7 +10004,6 @@ mod tests {
             series: kp1.series.clone(),
             bounds: kp1.bounds,
             bg_rgb: kp1.bg_rgb,
-            is_grid: true,
             selection_norm: Some((0.1, 0.1, 0.5, 0.5)),
         };
         let h1 = compute_kitty_frame_hash(&[kp1], None, &[], &theme, (120, 36), None, false);
@@ -9968,7 +10013,6 @@ mod tests {
                 series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
                 bounds: (0.0, 1.0, 0.0, 1.0),
                 bg_rgb: theme.surface_rgb,
-                is_grid: true,
                 selection_norm: None,
             }],
             None,
@@ -10024,10 +10068,10 @@ mod tests {
             series: vec![],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: midnight.surface_focus_rgb,
-            is_grid: true,
             selection_norm: None,
         };
-        let (px_w, _, rgba) = render_rgba_plot(&kp, &midnight);
+        let (px_w, px_h, rgba) = render_rgba_plot(&kp, &midnight, (14, 28));
+        assert_eq!((px_w, px_h), (140, 112));
         // Top-right pixel (away from left/bottom axes and horizontal gridlines) matches card bg
         let idx = (1 * px_w + px_w - 5) * 4;
         assert_eq!((rgba[idx], rgba[idx + 1], rgba[idx + 2]), midnight.surface_focus_rgb);
