@@ -4408,10 +4408,9 @@ impl App {
             Line::from(Span::styled(format!(" {}", truncate(e, 72)), Style::default().fg(self.theme.red)))
         } else if self.mode == Mode::Home || self.runs.is_empty() {
             Line::from(Span::styled(" Type a /command or press ? for help", Style::default().fg(self.theme.muted)))
-        } else if let Mode::Fullscreen(idx) = self.mode {
-            let name = self.plots.get(idx).map(|p| p.display_title()).unwrap_or_default();
+        } else if let Mode::Fullscreen(_) = self.mode {
             Line::from(Span::styled(
-                format!(" Fullscreen  {name}  [e] EMA  [x] X-axis  [t] TSV  [g] PNG  [c] Copy  [Esc] Back"),
+                " ←→ switch plot  / commands  ? help",
                 Style::default().fg(self.theme.muted),
             ))
         } else {
