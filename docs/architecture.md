@@ -4,7 +4,7 @@
 
 ## Design Philosophy
 
-- **Single Cargo crate, 4 core crates**: library + viewer server binary built on only `blake3`, `chacha20poly1305` (including `OsRng`), `serde`, and `serde_json`, plus optional `python` (`PyO3`) and `gpu` (`nvml-wrapper`) features.
+- **Single Cargo crate**: library + unified `tinytrack` / `tt` binary built on 4 core storage/crypto crates (`blake3`, `chacha20poly1305` with `OsRng`, `serde`, `serde_json`) plus `ratatui` + `crossterm` for the interactive TUI, and optional `python` (`PyO3`) and `gpu` (`nvml-wrapper`) features.
 - **Zero database on shared storage**: no SQLite or locks on NFS/Lustre/GPFS. Every logging process writes to its own exclusive append-only binary shard.
 - **Zero async runtime**: plain `std::thread`, `std::sync::mpsc`, and a synchronous `std::net::TcpListener` HTTP/1.1 server for fast compile times and easy debugging.
 - **Zero JS build pipeline**: a single self-contained `ui/index.html` embedded into the server binary via `include_str!` (with `--dev-ui` for live editing).

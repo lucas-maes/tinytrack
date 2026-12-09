@@ -25,6 +25,8 @@ gpu = ["dep:nvml-wrapper"]
 [dependencies]
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
+crossterm = "0.28"
+ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pyo3 = { version = "0.22", features = ["extension-module"], optional = true }

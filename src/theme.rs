@@ -51,6 +51,13 @@ pub struct Theme {
     pub palette: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentSource {
+    pub dir: String,
+    #[serde(default)]
+    pub ssh: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserConfig {
     #[serde(default = "default_theme_name")]
@@ -61,6 +68,8 @@ pub struct UserConfig {
     pub sync_secs: u64,
     #[serde(default)]
     pub show_preempted: bool,
+    #[serde(default)]
+    pub recent_sources: Vec<RecentSource>,
 }
 
 impl Default for UserConfig {
@@ -70,8 +79,21 @@ impl Default for UserConfig {
             ema: 0.0,
             sync_secs: default_sync_secs(),
             show_preempted: false,
+            recent_sources: Vec::new(),
         }
     }
+}
+
+pub fn record_recent_source(cfg: &mut UserConfig, dir: String, ssh: Option<String>) {
+    let dir = dir.trim().to_string();
+    let ssh = ssh.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if dir.is_empty() && ssh.is_none() {
+        return;
+    }
+    let entry = RecentSource { dir, ssh };
+    cfg.recent_sources.retain(|r| r != &entry);
+    cfg.recent_sources.insert(0, entry);
+    cfg.recent_sources.truncate(8);
 }
 
 pub fn builtin_themes() -> Vec<Theme> {
@@ -316,5 +338,18 @@ mod tests {
         assert_eq!(paper.fg, "#111111");
         assert_eq!(list.len(), 5);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sources_dedup_and_cap() {
+        let mut cfg = UserConfig::default();
+        for i in 0..10 {
+            record_recent_source(&mut cfg, format!("/runs/{i}"), None);
+        }
+        assert_eq!(cfg.recent_sources.len(), 8);
+        assert_eq!(cfg.recent_sources[0].dir, "/runs/9");
+        record_recent_source(&mut cfg, "/runs/5".into(), None);
+        assert_eq!(cfg.recent_sources.len(), 8);
+        assert_eq!(cfg.recent_sources[0].dir, "/runs/5");
     }
 }
