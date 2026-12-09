@@ -98,7 +98,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Exit tinytrack"),
 ];
 
-const CONFIG_KEYS: &[&str] = &["theme", "palette", "ema", "sync_secs", "show_preempted", "vim_keys", "sync_media"];
+const CONFIG_KEYS: &[&str] = &["theme", "palette", "ema", "sync_secs", "show_preempted", "vim_keys", "sync_media", "render"];
 
 const DARK_TERM_PALETTE: [(u8, u8, u8); 6] = [
     (96, 165, 250),  // #60a5fa bright cobalt
@@ -345,6 +345,16 @@ impl RenderMode {
             RenderMode::Kitty => "kitty",
             RenderMode::Braille => "braille",
             RenderMode::HalfBlock => "halfblock",
+        }
+    }
+
+    fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "kitty" | "pixel" | "pixels" => Some(RenderMode::Kitty),
+            "braille" => Some(RenderMode::Braille),
+            "halfblock" | "block" | "plain" | "line" => Some(RenderMode::HalfBlock),
+            "auto" => Some(RenderMode::Auto),
+            _ => None,
         }
     }
 
@@ -2356,6 +2366,11 @@ impl App {
         let theme = ThemeColors::from_theme_and_palette(&raw_theme, active_palette.as_deref(), no_color);
         let ema = config.ema.clamp(0.0, 0.99);
         let show_preempted = config.show_preempted;
+        let render_mode = config
+            .render
+            .as_deref()
+            .and_then(RenderMode::from_str_opt)
+            .unwrap_or(RenderMode::Kitty);
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let mut app = Self {
             source,
@@ -2388,7 +2403,7 @@ impl App {
             mode: Mode::Home,
             ema,
             show_preempted,
-            render_mode: RenderMode::Auto,
+            render_mode,
             kitty_supported: detect_kitty_graphics(),
             kitty_plots: Vec::new(),
             kitty_media: None,
@@ -4348,6 +4363,8 @@ impl App {
             }
             Ok(SlashCmd::Render(m)) => {
                 self.render_mode = m;
+                self.config.render = Some(m.label().to_string());
+                let _ = save_config(&self.config);
                 self.set_toast(
                     format!(
                         "✓ Renderer → {} ({})",
@@ -4418,6 +4435,7 @@ impl App {
                     format!("{:<18} {}s", "sync_secs", self.config.sync_secs),
                     format!("{:<18} {}", "show_preempted", self.config.show_preempted),
                     format!("{:<18} {}", "vim_keys", self.config.vim_keys),
+                    format!("{:<18} {}", "render", self.render_mode.label()),
                     format!(
                         "{:<18} {}",
                         "sync_media",
@@ -4473,6 +4491,15 @@ impl App {
                         self.set_toast("✓ Saved sync_media=false (always skip)", false);
                     }
                     _ => self.set_toast("sync_media expects ask, true, or false", true),
+                },
+                "render" => match RenderMode::from_str_opt(&val) {
+                    Some(m) => {
+                        self.render_mode = m;
+                        self.config.render = Some(m.label().to_string());
+                        let _ = save_config(&self.config);
+                        self.set_toast(format!("✓ Saved render={}", m.label()), false);
+                    }
+                    None => self.set_toast("render expects kitty, braille, halfblock, or auto", true),
                 },
                 "ema" => match val.parse::<f64>() {
                     Ok(v) if (0.0..1.0).contains(&v) => {

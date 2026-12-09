@@ -128,6 +128,8 @@ pub struct UserConfig {
     #[serde(default)]
     pub sync_media: Option<bool>,
     #[serde(default)]
+    pub render: Option<String>,
+    #[serde(default)]
     pub recent_sources: Vec<RecentSource>,
 }
 
@@ -141,6 +143,7 @@ impl Default for UserConfig {
             show_preempted: false,
             vim_keys: false,
             sync_media: None,
+            render: None,
             recent_sources: Vec::new(),
         }
     }
