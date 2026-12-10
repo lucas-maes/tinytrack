@@ -15,12 +15,70 @@ pub struct RemoteRef {
     pub run_id: Option<String>,
 }
 
+fn expand_tilde_path(s: &str) -> PathBuf {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(h) = home_dir() {
+            return h.join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(h) = home_dir() {
+            return h;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn canonical_local_key(s: &str) -> String {
+    let p = expand_tilde_path(s);
+    let resolved = fs::canonicalize(&p).unwrap_or(p);
+    let raw = resolved.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn canonical_import_key(provider: &str, spec: &str) -> (String, String) {
+    let p_lc = provider.trim().to_ascii_lowercase();
+    let norm_provider = match p_lc.as_str() {
+        "tb" | "tensor-board" | "tensorboard" => "tensorboard".to_string(),
+        other => other.to_string(),
+    };
+    let s = spec.trim();
+    let looks_local = norm_provider == "tensorboard"
+        || s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with('.')
+        || expand_tilde_path(s).exists();
+    let norm_spec = if looks_local {
+        canonical_local_key(s)
+    } else if matches!(norm_provider.as_str(), "wandb" | "swanlab") {
+        if let Ok(r) = parse_remote_spec(s) {
+            let ent = r.entity.to_ascii_lowercase();
+            let proj = r.project.to_ascii_lowercase();
+            match r.run_id {
+                Some(rid) => format!("{ent}/{proj}/{rid}"),
+                None => format!("{ent}/{proj}"),
+            }
+        } else {
+            s.trim_end_matches('/').to_string()
+        }
+    } else {
+        s.trim_end_matches('/').to_string()
+    };
+    (norm_provider, norm_spec)
+}
+
 /// Deterministic per-source cache directory under `~/.cache/tinytrack/imports/<hash>/`
 /// (fallback: `$TMPDIR/tinytrack-imports/<hash>/`).
-/// Matches `tui::import_cache_dir` so CLI pulls (`tt wandb ...`) and TUI imports (`/wandb ...`)
-/// share the exact same cache directory and never write `./runs` in the current working directory.
+/// Canonicalizes provider aliases, trailing slashes, URLs vs `entity/project`, and local paths
+/// so reopening the same source always reuses the exact same cache directory.
 pub fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
-    let key = format!("{provider}:{}", spec.trim());
+    let (norm_provider, norm_spec) = canonical_import_key(provider, spec);
+    let key = format!("{norm_provider}:{norm_spec}");
     let mut h: u64 = 0xcbf29ce484222325;
     for b in key.as_bytes() {
         h ^= *b as u64;
@@ -37,8 +95,13 @@ pub fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
 /// Deterministic per-table cache directory under `~/.cache/tinytrack/views/<hash>/`
 /// (fallback: `$TMPDIR/tinytrack-views/<hash>/`) for `tt view`.
 pub fn view_cache_dir(label: &str) -> PathBuf {
+    let norm = if label.trim() == "stdin" {
+        "stdin".to_string()
+    } else {
+        canonical_local_key(label)
+    };
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in label.trim().as_bytes() {
+    for b in norm.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -48,6 +111,74 @@ pub fn view_cache_dir(label: &str) -> PathBuf {
         .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("views"))
         .unwrap_or_else(|| env::temp_dir().join("tinytrack-views"));
     base.join(hex)
+}
+
+fn collect_stamp_files(path: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    if path.is_file() {
+        out.push(path.to_path_buf());
+    } else if path.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for e in entries.flatten() {
+                collect_stamp_files(&e.path(), depth + 1, out);
+            }
+        }
+    }
+}
+
+fn compute_source_stamp(paths: &[PathBuf]) -> String {
+    let mut files = Vec::new();
+    for p in paths {
+        collect_stamp_files(p, 0, &mut files);
+    }
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for f in files {
+        hasher.update(f.to_string_lossy().as_bytes());
+        hasher.update(&[0u8]);
+        if let Ok(meta) = fs::metadata(&f) {
+            hasher.update(&meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    hasher.update(&dur.as_secs().to_le_bytes());
+                    hasher.update(&dur.subsec_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    crate::crypto::hex_encode(&hasher.finalize().as_bytes()[..8])
+}
+
+fn expected_run_dir_name(project: &str, run_id: &str, key: Option<&MasterKey>) -> String {
+    match key {
+        Some(k) => k.hash_run_dir(project, run_id),
+        None => crate::crypto::plain_run_dir(project, run_id),
+    }
+}
+
+fn check_import_stamp(
+    out_dir: &Path,
+    project: &str,
+    run_id: &str,
+    key: Option<&MasterKey>,
+    stamp: &str,
+) -> Option<String> {
+    let run_dir = expected_run_dir_name(project, run_id, key);
+    let dir_path = out_dir.join(&run_dir);
+    let stamp_ok = fs::read_to_string(dir_path.join(".import_stamp"))
+        .map(|s| s.trim() == stamp)
+        .unwrap_or(false);
+    if stamp_ok && dir_path.join("events").join("r0000_a0001.bin").exists() {
+        Some(run_dir)
+    } else {
+        None
+    }
+}
+
+fn write_import_stamp(out_dir: &Path, run_dir: &str, stamp: &str) {
+    let _ = fs::write(out_dir.join(run_dir).join(".import_stamp"), stamp);
 }
 
 fn split_csv_line(line: &str) -> Vec<String> {
@@ -615,6 +746,19 @@ fn write_imported_run(
     media: Vec<(u64, String, String, Vec<u8>)>,
     key: Option<MasterKey>,
 ) -> io::Result<String> {
+    // Replace existing r0000_a*.bin shards in-place so repeated re-imports/polls
+    // never accumulate r0000_a0001.bin, r0000_a0002.bin, ... bloat on disk.
+    let expected_dir = expected_run_dir_name(&project, &run_id, key.as_ref());
+    let events_dir = out_dir.join(&expected_dir).join("events");
+    if let Ok(entries) = fs::read_dir(&events_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("r0000_a") && s.ends_with(".bin") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let writer = RunWriter::open(WriterConfig {
         root_dir: out_dir.to_path_buf(),
         project,
@@ -820,7 +964,9 @@ pub fn pull_wandb_with_opts(
 
     let mut cached_media: std::collections::BTreeSet<(String, u64, String)> =
         std::collections::BTreeSet::new();
-    if include_media && out_dir.exists() {
+    let mut cached_media_items: BTreeMap<String, Vec<(u64, String, String, Vec<u8>)>> =
+        BTreeMap::new();
+    if out_dir.exists() {
         let mut existing = crate::reader::Store::new(out_dir.to_path_buf(), key.clone());
         if existing.refresh().is_ok() {
             for run in existing.list_runs() {
@@ -828,6 +974,12 @@ pub fn pull_wandb_with_opts(
                 for m in &run.media {
                     if media_dir.join(&m.rel_path).exists() {
                         cached_media.insert((run.id.clone(), m.step, m.metric.clone()));
+                        if let Ok(bytes) = existing.read_media(&run.run_dir, &m.rel_path) {
+                            cached_media_items
+                                .entry(run.id.clone())
+                                .or_default()
+                                .push((m.step, m.metric.clone(), m.mime.clone(), bytes));
+                        }
                     }
                 }
             }
@@ -897,7 +1049,8 @@ pub fn pull_wandb_with_opts(
             }
         }
 
-        let mut media_items: Vec<(u64, String, String, Vec<u8>)> = Vec::new();
+        let mut media_items: Vec<(u64, String, String, Vec<u8>)> =
+            cached_media_items.remove(&run_id).unwrap_or_default();
         if include_media && !media_refs.is_empty() {
             if media_refs.len() > 16 {
                 let start = media_refs.len() - 16;
@@ -1479,6 +1632,11 @@ fn convert_single_wandb_dir(
         .map(|p| format!("wandb/{p}"))
         .unwrap_or_else(|| "wandb/local".to_string());
 
+    let stamp = compute_source_stamp(&[run_path.to_path_buf()]);
+    if let Some(existing) = check_import_stamp(out_dir, &project, &run_id, key.as_ref(), &stamp) {
+        return Ok(existing);
+    }
+
     if let Ok(raw_cfg) = fs::read_to_string(files_dir.join("config.yaml")) {
         if let Value::Object(map) = parse_wandb_config_yaml(&raw_cfg) {
             for (k, v) in map {
@@ -1579,7 +1737,7 @@ fn convert_single_wandb_dir(
         }
     }
 
-    write_imported_run(
+    let dir_name = write_imported_run(
         out_dir,
         project,
         run_id,
@@ -1590,7 +1748,9 @@ fn convert_single_wandb_dir(
         bin_data.steps,
         media_items,
         key,
-    )
+    )?;
+    write_import_stamp(out_dir, &dir_name, &stamp);
+    Ok(dir_name)
 }
 
 /// Convert a local W&B run directory, offline `.wandb` binary file, or parent `wandb/` folder into `out_dir`.
@@ -1971,9 +2131,6 @@ pub fn convert_tensorboard_dir(
     key: Option<MasterKey>,
 ) -> io::Result<Vec<String>> {
     if src.is_file() {
-        let mut steps = BTreeMap::new();
-        let mut media = Vec::new();
-        parse_tfevents_file(src, &mut steps, &mut media)?;
         let run_id = src
             .parent()
             .and_then(|p| p.file_name())
@@ -1981,6 +2138,13 @@ pub fn convert_tensorboard_dir(
             .and_then(|s| s.to_str())
             .unwrap_or("tb-run")
             .to_string();
+        let stamp = compute_source_stamp(&[src.to_path_buf()]);
+        if let Some(existing) = check_import_stamp(out_dir, "tensorboard", &run_id, key.as_ref(), &stamp) {
+            return Ok(vec![existing]);
+        }
+        let mut steps = BTreeMap::new();
+        let mut media = Vec::new();
+        parse_tfevents_file(src, &mut steps, &mut media)?;
         let dir_name = write_imported_run(
             out_dir,
             "tensorboard".to_string(),
@@ -1993,6 +2157,7 @@ pub fn convert_tensorboard_dir(
             media,
             key,
         )?;
+        write_import_stamp(out_dir, &dir_name, &stamp);
         return Ok(vec![dir_name]);
     }
 
@@ -2008,11 +2173,6 @@ pub fn convert_tensorboard_dir(
     let mut imported = Vec::with_capacity(groups.len());
     for (leaf, mut files) in groups {
         files.sort();
-        let mut steps = BTreeMap::new();
-        let mut media = Vec::new();
-        for f in &files {
-            let _ = parse_tfevents_file(f, &mut steps, &mut media);
-        }
         let run_id = leaf
             .strip_prefix(src)
             .ok()
@@ -2020,6 +2180,16 @@ pub fn convert_tensorboard_dir(
             .map(|rel| rel.to_string_lossy().replace(['/', '\\'], "_"))
             .or_else(|| src.file_name().and_then(|s| s.to_str()).map(String::from))
             .unwrap_or_else(|| "tb-run".to_string());
+        let stamp = compute_source_stamp(&files);
+        if let Some(existing) = check_import_stamp(out_dir, "tensorboard", &run_id, key.as_ref(), &stamp) {
+            imported.push(existing);
+            continue;
+        }
+        let mut steps = BTreeMap::new();
+        let mut media = Vec::new();
+        for f in &files {
+            let _ = parse_tfevents_file(f, &mut steps, &mut media);
+        }
 
         let dir_name = write_imported_run(
             out_dir,
@@ -2033,6 +2203,7 @@ pub fn convert_tensorboard_dir(
             media,
             key.clone(),
         )?;
+        write_import_stamp(out_dir, &dir_name, &stamp);
         imported.push(dir_name);
     }
     Ok(imported)
@@ -2473,6 +2644,90 @@ machine api.wandb.ai
         let mut store = crate::reader::Store::new(jsonl_out, None);
         store.refresh().unwrap();
         assert_eq!(store.list_runs().len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_dir_canonicalization_prevents_duplicates() {
+        // W&B: URL, trailing slash, mixed case, whitespace all map to the exact same cache dir
+        let wb1 = import_cache_dir("wandb", "alice/proj-a");
+        let wb2 = import_cache_dir("wandb", "https://wandb.ai/Alice/Proj-A/");
+        let wb3 = import_cache_dir("wandb", "  alice/proj-a/  ");
+        assert_eq!(wb1, wb2);
+        assert_eq!(wb1, wb3);
+
+        // SwanLab: URL vs entity/project
+        let sw1 = import_cache_dir("swanlab", "team/demo");
+        let sw2 = import_cache_dir("swanlab", "https://swanlab.cn/@Team/Demo/");
+        assert_eq!(sw1, sw2);
+        assert_ne!(wb1, sw1);
+
+        // TensorBoard aliases + trailing slashes
+        let base = env::temp_dir().join(format!("tinytrack-tb-canon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let tb1 = import_cache_dir("tensorboard", &base.to_string_lossy());
+        let tb2 = import_cache_dir("tb", &format!("{}/", base.display()));
+        let tb3 = import_cache_dir("tensor-board", &format!("{}/.", base.display()));
+        assert_eq!(tb1, tb2);
+        assert_eq!(tb1, tb3);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reimport_reuses_single_shard_and_skips_unchanged_local_runs() {
+        let base = env::temp_dir().join(format!("tinytrack-reimport-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let wb_run = base.join("wb/run-1");
+        let files_dir = wb_run.join("files");
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::write(
+            files_dir.join("wandb-history.jsonl"),
+            "{\"_step\": 1, \"train/loss\": 2.0}\n{\"_step\": 2, \"train/loss\": 1.5}\n",
+        )
+        .unwrap();
+
+        let out_dir = base.join("cache");
+        let first = convert_wandb_dir(&wb_run, &out_dir, None).unwrap();
+        assert_eq!(first.len(), 1);
+        let events_dir = out_dir.join(&first[0]).join("events");
+        let shard1 = events_dir.join("r0000_a0001.bin");
+        assert!(shard1.exists());
+        let mtime1 = fs::metadata(&shard1).unwrap().modified().unwrap();
+
+        // Second import with unchanged source must skip cleanly (same mtime, still 1 shard)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second = convert_wandb_dir(&wb_run, &out_dir, None).unwrap();
+        assert_eq!(second, first);
+        let shards: Vec<_> = fs::read_dir(&events_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(shards, vec!["r0000_a0001.bin"]);
+        let mtime2 = fs::metadata(&shard1).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2, "unchanged local run should be skipped via .import_stamp");
+
+        // Updating source re-imports in-place into a single r0000_a0001.bin (no a0002 bloat!)
+        fs::write(
+            files_dir.join("wandb-history.jsonl"),
+            "{\"_step\": 1, \"train/loss\": 2.0}\n{\"_step\": 2, \"train/loss\": 1.5}\n{\"_step\": 3, \"train/loss\": 1.0}\n",
+        )
+        .unwrap();
+        let third = convert_wandb_dir(&wb_run, &out_dir, None).unwrap();
+        assert_eq!(third, first);
+        let shards_after: Vec<_> = fs::read_dir(&events_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(shards_after, vec!["r0000_a0001.bin"]);
+
+        let mut store = crate::reader::Store::new(out_dir, None);
+        store.refresh().unwrap();
+        let pts = store.query_series(&[first[0].clone()], "train/loss", 100, 0.0, false);
+        assert_eq!(pts[&first[0]].len(), 3);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -2458,8 +2458,7 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
         std::io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        let key = format!("stdin-{}", std::process::id());
-        (buf, "stdin".to_string(), key)
+        (buf, "stdin".to_string(), "stdin".to_string())
     } else {
         let p = expand_tilde(&src);
         let raw = fs::read_to_string(&p)

@@ -1667,25 +1667,111 @@ impl RgbaCanvas {
     }
 
     fn composite_coverage(&mut self, cov_buf: &[u8], rgb: (u8, u8, u8)) {
+        self.composite_coverage_at(0, 0, self.width, self.height, cov_buf, rgb);
+    }
+
+    fn composite_coverage_at(
+        &mut self,
+        ox: usize,
+        oy: usize,
+        cw: usize,
+        ch: usize,
+        cov_buf: &[u8],
+        rgb: (u8, u8, u8),
+    ) {
         let (sr, sg, sb) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
-        for (i, &c) in cov_buf.iter().enumerate() {
-            if c == 0 {
-                continue;
+        for ly in 0..ch {
+            let gy = oy + ly;
+            if gy >= self.height {
+                break;
             }
-            let idx = i * 4;
-            if c == 255 {
+            let src_row = ly * cw;
+            let dst_row = gy * self.width;
+            for lx in 0..cw {
+                let c = cov_buf[src_row + lx];
+                if c == 0 {
+                    continue;
+                }
+                let gx = ox + lx;
+                if gx >= self.width {
+                    break;
+                }
+                let idx = (dst_row + gx) * 4;
+                if c == 255 {
+                    self.pixels[idx] = rgb.0;
+                    self.pixels[idx + 1] = rgb.1;
+                    self.pixels[idx + 2] = rgb.2;
+                    self.pixels[idx + 3] = 255;
+                } else {
+                    let a = c as u32;
+                    let inv = 255 - a;
+                    self.pixels[idx] = ((sr * a + self.pixels[idx] as u32 * inv + 127) / 255) as u8;
+                    self.pixels[idx + 1] = ((sg * a + self.pixels[idx + 1] as u32 * inv + 127) / 255) as u8;
+                    self.pixels[idx + 2] = ((sb * a + self.pixels[idx + 2] as u32 * inv + 127) / 255) as u8;
+                    self.pixels[idx + 3] = 255;
+                }
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: (u8, u8, u8)) {
+        let x1 = (x + w).min(self.width);
+        let y1 = (y + h).min(self.height);
+        for py in y..y1 {
+            let row = py * self.width;
+            for px in x..x1 {
+                let idx = (row + px) * 4;
                 self.pixels[idx] = rgb.0;
                 self.pixels[idx + 1] = rgb.1;
                 self.pixels[idx + 2] = rgb.2;
                 self.pixels[idx + 3] = 255;
-            } else {
-                let a = c as u32;
-                let inv = 255 - a;
-                self.pixels[idx] = ((sr * a + self.pixels[idx] as u32 * inv + 127) / 255) as u8;
-                self.pixels[idx + 1] = ((sg * a + self.pixels[idx + 1] as u32 * inv + 127) / 255) as u8;
-                self.pixels[idx + 2] = ((sb * a + self.pixels[idx + 2] as u32 * inv + 127) / 255) as u8;
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, x: usize, y: usize, w: usize, h: usize, thickness: usize, rgb: (u8, u8, u8)) {
+        if w == 0 || h == 0 || thickness == 0 {
+            return;
+        }
+        let t = thickness.min(w).min(h);
+        self.fill_rect(x, y, w, t, rgb);
+        self.fill_rect(x, y + h - t, w, t, rgb);
+        self.fill_rect(x, y, t, h, rgb);
+        self.fill_rect(x + w - t, y, t, h, rgb);
+    }
+
+    fn hline_dashed(&mut self, x: usize, y: usize, w: usize, dash: usize, gap: usize, rgb: (u8, u8, u8)) {
+        if y >= self.height || dash == 0 {
+            return;
+        }
+        let period = dash + gap;
+        let x1 = (x + w).min(self.width);
+        let row = y * self.width;
+        for px in x..x1 {
+            if (px - x) % period < dash {
+                let idx = (row + px) * 4;
+                self.pixels[idx] = rgb.0;
+                self.pixels[idx + 1] = rgb.1;
+                self.pixels[idx + 2] = rgb.2;
                 self.pixels[idx + 3] = 255;
             }
+        }
+    }
+
+    fn draw_text_5x7(&mut self, x: usize, y: usize, text: &str, scale: usize, rgb: (u8, u8, u8)) {
+        let s = scale.max(1);
+        let adv = 6 * s;
+        let mut cx = x;
+        for ch in text.chars() {
+            let glyph = bitmap_glyph_5x7(ch);
+            for (row_i, &bits) in glyph.iter().enumerate() {
+                for col_i in 0..5usize {
+                    if (bits >> (4 - col_i)) & 1 != 0 {
+                        self.fill_rect(cx + col_i * s, y + row_i * s, s, s, rgb);
+                    }
+                }
+            }
+            cx += adv;
         }
     }
 
@@ -2109,6 +2195,337 @@ pub(crate) fn encode_rgba_png(rgba: &[u8], width: usize, height: usize) -> Vec<u
     png_push_chunk(&mut png, b"IDAT", &zlib);
     png_push_chunk(&mut png, b"IEND", &[]);
     png
+}
+
+fn color_to_rgb(c: Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => fallback,
+    }
+}
+
+fn measure_text_5x7(text: &str, scale: usize) -> usize {
+    let n = text.chars().count();
+    if n == 0 {
+        0
+    } else {
+        (n * 6 - 1) * scale.max(1)
+    }
+}
+
+/// Crisp 5x7 monospace bitmap glyphs for printable ASCII (used by terminal-twin PNG export/copy).
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+        '-' | '−' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00],
+        _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+    }
+}
+
+/// Render a razor-sharp 2x Retina (1600x1000) terminal-twin plot PNG with exact active theme
+/// chrome, card surface, border, header badges (EMA/zoom), Y/X ticks, per-series non-compounding
+/// AA curves + dash styles, and bottom color-coded legend.
+#[allow(clippy::too_many_arguments)]
+fn render_terminal_plot_png(
+    title: &str,
+    x_label: &str,
+    series: &[(String, Vec<(f64, f64)>)],
+    color_indices: &[usize],
+    bounds: (f64, f64, f64, f64),
+    ema: f64,
+    zoomed: bool,
+    theme: &ThemeColors,
+) -> Vec<u8> {
+    const W: usize = 1600;
+    const H: usize = 1000;
+    let canvas_rgb = color_to_rgb(theme.canvas_bg, (18, 18, 18));
+    let surface_rgb = theme.surface_rgb;
+    let badge_bg = theme.surface_focus_rgb;
+    let border_rgb = color_to_rgb(theme.border, (54, 58, 66));
+    let fg_rgb = color_to_rgb(theme.fg, (232, 234, 240));
+    let muted_rgb = color_to_rgb(theme.muted, (132, 138, 150));
+    let accent_rgb = color_to_rgb(theme.accent, (96, 165, 250));
+
+    let mut cv = RgbaCanvas::new(W, H, canvas_rgb);
+
+    // Inner matte card matching terminal aesthetic
+    let (card_x, card_y, card_w, card_h) = (32usize, 32usize, W - 64, H - 64);
+    cv.fill_rect(card_x, card_y, card_w, card_h, surface_rgb);
+    cv.stroke_rect(card_x, card_y, card_w, card_h, 2, border_rgb);
+
+    // Header: left "y: <title>", right active badges (ema, zoom)
+    let hdr_y = card_y + 28;
+    let hdr_x = card_x + 36;
+    cv.draw_text_5x7(hdr_x, hdr_y, "y: ", 3, muted_rgb);
+    let prefix_w = measure_text_5x7("y: ", 3) + 3;
+    let title_disp = truncate(title, 44);
+    cv.draw_text_5x7(hdr_x + prefix_w, hdr_y, &title_disp, 3, fg_rgb);
+
+    let mut badges: Vec<(String, (u8, u8, u8))> = Vec::new();
+    if ema > 0.0 {
+        badges.push((format!("ema {:.2}", ema), accent_rgb));
+    }
+    if zoomed {
+        badges.push(("zoom".into(), accent_rgb));
+    }
+    let mut bx_right = card_x + card_w - 36;
+    for (lbl, col) in badges.iter().rev() {
+        let tw = measure_text_5x7(lbl, 2);
+        let bw = tw + 24;
+        let bh = 28;
+        let bx = bx_right.saturating_sub(bw);
+        let by = hdr_y.saturating_sub(2);
+        cv.fill_rect(bx, by, bw, bh, badge_bg);
+        cv.stroke_rect(bx, by, bw, bh, 1, border_rgb);
+        cv.draw_text_5x7(bx + 12, by + 7, lbl, 2, *col);
+        bx_right = bx.saturating_sub(14);
+    }
+
+    // Subtle hairline below header
+    cv.fill_rect(card_x + 32, card_y + 78, card_w - 64, 1, theme.grid_rgb);
+
+    // Plot area inside card
+    let (plot_x, plot_y, plot_w, plot_h) = (188usize, 138usize, 1320usize, 636usize);
+
+    // Dashed horizontal gridlines (25%, 50%, 75%)
+    for frac in [0.25f32, 0.50, 0.75] {
+        let gy = plot_y + ((plot_h - 1) as f32 * frac).round() as usize;
+        cv.hline_dashed(plot_x, gy, plot_w, 8, 6, theme.grid_rgb);
+    }
+
+    // Crisp 2px left Y-axis and bottom X-axis
+    cv.fill_rect(plot_x, plot_y, 2, plot_h, theme.axis_rgb);
+    cv.fill_rect(plot_x, plot_y + plot_h - 2, plot_w, 2, theme.axis_rgb);
+
+    // Render curves into plot-local max-coverage buffer (guarantees zero bleed outside axes!)
+    let (x_min, x_max, y_min, y_max) = bounds;
+    let x_span = x_max - x_min;
+    let y_span = y_max - y_min;
+    if x_span.is_finite() && y_span.is_finite() && x_span.abs() >= 1e-12 && y_span.abs() >= 1e-12 {
+        let (pad_x, pad_y) = (10.0f32, 12.0f32);
+        let pw = (plot_w as f32 - pad_x * 2.0).max(1.0);
+        let ph = (plot_h as f32 - pad_y * 2.0).max(1.0);
+        let (w_f, h_f) = (plot_w as f32, plot_h as f32);
+        let radius = 1.45f32;
+        let mut cov_buf = vec![0u8; plot_w * plot_h];
+        for (idx, (_, pts)) in series.iter().enumerate() {
+            cov_buf.fill(0);
+            let cidx = color_indices.get(idx).copied().unwrap_or(idx);
+            let color = theme.series_rgb(cidx);
+            let style = LineStyle::for_index(cidx, theme.palette_rgb.len());
+            let mut arc_offset = 0.0f32;
+            let mut prev: Option<(f32, f32)> = None;
+            let last_idx = pts.len().saturating_sub(1);
+            for (pt_i, &(xv, yv)) in pts.iter().enumerate() {
+                if !xv.is_finite() || !yv.is_finite() {
+                    continue;
+                }
+                let x = pad_x + (((xv - x_min) / x_span) as f32) * pw;
+                let y = pad_y + (1.0 - (((yv - y_min) / y_span) as f32)) * ph;
+                if let Some((px, py)) = prev {
+                    if pt_i != last_idx && (x - px).abs() < 0.35 && (y - py).abs() < 0.35 {
+                        continue;
+                    }
+                    let off_same_side = (px < -6.0 && x < -6.0)
+                        || (px > w_f + 6.0 && x > w_f + 6.0)
+                        || (py < -6.0 && y < -6.0)
+                        || (py > h_f + 6.0 && y > h_f + 6.0);
+                    if !off_same_side {
+                        draw_aa_dashed_line_cov(
+                            &mut cov_buf,
+                            plot_w,
+                            plot_h,
+                            px,
+                            py,
+                            x,
+                            y,
+                            radius,
+                            style,
+                            &mut arc_offset,
+                        );
+                    } else {
+                        arc_offset += (x - px).hypot(y - py);
+                    }
+                } else if x >= 0.0 && x <= w_f && y >= 0.0 && y <= h_f {
+                    draw_aa_line_cov(&mut cov_buf, plot_w, plot_h, x, y, x, y, radius + 0.8);
+                }
+                prev = Some((x, y));
+            }
+            if let Some((lx, ly)) = prev {
+                if lx >= 0.0 && lx <= w_f && ly >= 0.0 && ly <= h_f {
+                    draw_aa_line_cov(&mut cov_buf, plot_w, plot_h, lx, ly, lx, ly, radius + 1.4);
+                }
+            }
+            cv.composite_coverage_at(plot_x, plot_y, plot_w, plot_h, &cov_buf, color);
+        }
+    }
+
+    // Y-axis tick labels (5 ticks, right-aligned to plot_x - 16)
+    for step_i in 0..=4usize {
+        let frac = step_i as f64 / 4.0;
+        let val = y_max - frac * (y_max - y_min);
+        let lbl = fmt_tick(val);
+        let tw = measure_text_5x7(&lbl, 2);
+        let ty = plot_y + ((plot_h - 1) as f64 * frac).round() as usize;
+        let tx = plot_x.saturating_sub(16 + tw).max(card_x + 12);
+        cv.draw_text_5x7(tx, ty.saturating_sub(7), &lbl, 2, muted_rgb);
+    }
+
+    // X-axis tick labels (5 ticks)
+    let x_tick_y = plot_y + plot_h + 16;
+    for step_i in 0..=4usize {
+        let frac = step_i as f64 / 4.0;
+        let val = x_min + frac * (x_max - x_min);
+        let lbl = fmt_tick(val);
+        let tw = measure_text_5x7(&lbl, 2);
+        let cx = plot_x + ((plot_w - 1) as f64 * frac).round() as usize;
+        let tx = if step_i == 0 {
+            plot_x
+        } else if step_i == 4 {
+            (plot_x + plot_w).saturating_sub(tw)
+        } else {
+            cx.saturating_sub(tw / 2)
+        };
+        cv.draw_text_5x7(tx, x_tick_y, &lbl, 2, muted_rgb);
+    }
+
+    // Centered X-axis label
+    if !x_label.is_empty() {
+        let xw = measure_text_5x7(x_label, 2);
+        let xx = plot_x + plot_w.saturating_sub(xw) / 2;
+        cv.draw_text_5x7(xx, x_tick_y + 26, x_label, 2, muted_rgb);
+    }
+
+    // Bottom legend inside card (wrapping cleanly up to 2 rows)
+    let leg_left = card_x + 48;
+    let leg_right = card_x + card_w - 48;
+    let mut lx = leg_left;
+    let mut ly = card_y + card_h - 86;
+    let mut row_num = 0usize;
+    for (idx, (id, pts)) in series.iter().enumerate() {
+        let cidx = color_indices.get(idx).copied().unwrap_or(idx);
+        let scol = theme.series_rgb(cidx);
+        let name = truncate(id, 18);
+        let val_str = pts.last().map(|p| fmt_num(p.1)).unwrap_or_else(|| "-".into());
+        let name_w = measure_text_5x7(&name, 2);
+        let val_w = measure_text_5x7(&val_str, 2);
+        let item_w = 18 + 10 + name_w + 14 + val_w;
+        if lx > leg_left && lx + item_w > leg_right {
+            row_num += 1;
+            if row_num >= 2 {
+                break;
+            }
+            lx = leg_left;
+            ly += 34;
+        }
+        // Colored swatch square
+        cv.fill_rect(lx, ly, 14, 14, scol);
+        cv.draw_text_5x7(lx + 24, ly, &name, 2, fg_rgb);
+        cv.draw_text_5x7(
+            lx + 24 + name_w + 14,
+            ly,
+            &val_str,
+            2,
+            if idx == 0 { accent_rgb } else { muted_rgb },
+        );
+        lx += item_w + 36;
+    }
+
+    encode_rgba_png(&cv.pixels, W, H)
 }
 
 #[cfg(test)]
@@ -3349,6 +3766,42 @@ impl App {
         self.stop_remote_pull();
         let out_dir = import_cache_dir(provider, &spec);
         let _ = fs::create_dir_all(&out_dir);
+        // If this canonical cache dir already has runs on disk, show them immediately
+        // while the background pull fetches incremental updates.
+        let dir_str = out_dir.display().to_string();
+        let secs = self.source.sync_secs;
+        if self.source.switch(String::new(), dir_str, secs).is_ok() {
+            let cached_runs = if let Ok(mut s) = self.source.store().lock() {
+                let _ = s.refresh();
+                s.list_runs()
+            } else {
+                Vec::new()
+            };
+            if !cached_runs.is_empty() {
+                self.runs.clear();
+                self.selected.clear();
+                self.known_runs.clear();
+                self.reset_run_colors();
+                self.plots.clear();
+                self.focused_section = None;
+                self.media_thumbs.clear();
+                self.media_thumb_loading.clear();
+                self.active_filter = None;
+                self.search_query.clear();
+                self.search_mode = false;
+                self.user_cleared_all = false;
+                self.explicit_home = false;
+                self.focused_run = None;
+                self.run_cursor = 0;
+                self.run_scroll = 0;
+                self.runs = cached_runs;
+                self.assign_run_colors();
+                self.bump_data_rev();
+                self.auto_select_new_runs();
+                self.sync_plots();
+                self.mode = Mode::Workspace;
+            }
+        }
         let key = self.key.clone();
         let (tx, rx) = mpsc::channel();
         self.pulling_label = Some(format!("Pulling from {provider}..."));
@@ -3728,26 +4181,32 @@ impl App {
                         let n = ids.len();
                         let secs = self.source.sync_secs;
                         let dir_str = res.out_dir.display().to_string();
-                        if let Err(e) = self.source.switch(String::new(), dir_str, secs) {
-                            self.set_toast(format!("{} switch error: {e}", res.provider), true);
-                            dirty = true;
-                            return dirty;
+                        let already_loaded = self.source.status().mode == "local"
+                            && self.source.status().dir == dir_str
+                            && !self.runs.is_empty();
+                        if !already_loaded {
+                            if let Err(e) = self.source.switch(String::new(), dir_str, secs) {
+                                self.set_toast(format!("{} switch error: {e}", res.provider), true);
+                                dirty = true;
+                                return dirty;
+                            }
+                            self.runs.clear();
+                            self.selected.clear();
+                            self.known_runs.clear();
+                            self.reset_run_colors();
+                            self.plots.clear();
+                            self.focused_section = None;
+                            self.media_thumbs.clear();
+                            self.media_thumb_loading.clear();
+                            self.active_filter = None;
+                            self.search_query.clear();
+                            self.search_mode = false;
+                            self.user_cleared_all = false;
+                            self.explicit_home = false;
+                            self.focused_run = None;
+                            self.run_cursor = 0;
+                            self.run_scroll = 0;
                         }
-                        self.runs.clear();
-                        self.selected.clear();
-                        self.known_runs.clear();
-                        self.plots.clear();
-                        self.focused_section = None;
-                        self.media_thumbs.clear();
-                        self.media_thumb_loading.clear();
-                        self.active_filter = None;
-                        self.search_query.clear();
-                        self.search_mode = false;
-                        self.user_cleared_all = false;
-                        self.explicit_home = false;
-                        self.focused_run = None;
-                        self.run_cursor = 0;
-                        self.run_scroll = 0;
                         if let Ok(mut s) = self.source.store().lock() {
                             let _ = s.refresh();
                             self.runs = s.list_runs();
@@ -4219,41 +4678,27 @@ impl App {
     }
 
     fn write_plot_png(&self, pane: &PlotPane, series: &[(String, Vec<(f64, f64)>)], png_path: &Path) -> io::Result<()> {
-        let svg_path = png_path.with_extension("svg");
-        let svg_theme = self.effective_svg_theme();
-        let svg = render_plot_svg(&pane.display_title(), pane.x_axis.label(), series, &svg_theme);
-        if fs::write(&svg_path, &svg).is_ok() {
-            let converted = Command::new("rsvg-convert")
-                .arg("-o")
-                .arg(png_path)
-                .arg(&svg_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if svg_path != png_path {
-                let _ = fs::remove_file(&svg_path);
-            }
-            if converted && png_path.metadata().map(|m| m.len() > 8).unwrap_or(false) {
-                return Ok(());
-            }
+        let mut bounds = series_bounds(series);
+        if let Some((lo, hi)) = pane.x_range {
+            bounds.0 = lo;
+            bounds.1 = hi;
         }
-        // Native pure-Rust RGBA -> PNG fallback (works everywhere with zero external tools)
-        let bounds = series_bounds(series);
-        let (px_w, px_h) = (840usize, 460usize);
+        if let Some((lo, hi)) = pane.y_range {
+            bounds.2 = lo;
+            bounds.3 = hi;
+        }
+        let zoomed = pane.x_range.is_some() || pane.y_range.is_some();
         let c_idxs: Vec<usize> = series.iter().map(|(id, _)| self.run_color_idx(id)).collect();
-        let rgba = render_rgba_plot_wh_colored(
-            px_w,
-            px_h,
+        let png = render_terminal_plot_png(
+            &pane.display_title(),
+            pane.x_axis.label(),
             series,
-            Some(&c_idxs),
+            &c_idxs,
             bounds,
-            self.theme.surface_rgb,
+            self.ema,
+            zoomed,
             &self.theme,
-            1.0,
         );
-        let png = encode_rgba_png(&rgba, px_w, px_h);
         fs::write(png_path, png)
     }
 
@@ -10187,12 +10632,7 @@ fn mime_to_ext(mime: &str) -> &'static str {
 }
 
 pub(crate) fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
-    let key = format!("{provider}:{}", spec.trim());
-    let hex = stable_hash_hex(&key);
-    let base = env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("imports"))
-        .unwrap_or_else(|| env::temp_dir().join("tinytrack-imports"));
-    base.join(hex)
+    crate::import::import_cache_dir(provider, spec)
 }
 
 fn stable_hash_hex(s: &str) -> String {
@@ -11649,5 +12089,45 @@ mod tests {
         assert!(!is_newer_version("v0.1.1", "0.1.2"));
         assert!(!is_newer_version("v0.1.3-rc1", "0.1.3"));
         assert!(!is_newer_version("invalid", "0.1.2"));
+    }
+
+    #[test]
+    fn terminal_twin_copy_png_respects_theme_zoom_ema_and_colors() {
+        let dark = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let light = ThemeColors::from_theme(&get_theme("paper"), false);
+        let series = vec![
+            (
+                "run-alpha".to_string(),
+                (0..40).map(|i| (i as f64 * 100.0, 2.5 * (-0.05 * i as f64).exp() + 0.1)).collect::<Vec<_>>(),
+            ),
+            (
+                "run-beta".to_string(),
+                (0..40).map(|i| (i as f64 * 100.0, 2.2 * (-0.065 * i as f64).exp() + 0.08)).collect::<Vec<_>>(),
+            ),
+        ];
+        let full_bounds = series_bounds(&series);
+        let zoomed_bounds = (500.0, 2500.0, 0.2, 1.8);
+
+        let png_dark = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, &dark);
+        let png_light = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, &light);
+        let png_zoomed = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], zoomed_bounds, 0.6, true, &dark);
+        let png_recolored = render_terminal_plot_png("train/loss", "step", &series, &[3, 4], full_bounds, 0.6, false, &dark);
+
+        for png in [&png_dark, &png_light, &png_zoomed, &png_recolored] {
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(&png[12..16], b"IHDR");
+            // Verify 1600x1000 2x Retina dimensions in IHDR
+            let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+            let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+            assert_eq!((w, h), (1600, 1000));
+            assert!(png.windows(4).any(|w| w == b"IDAT"));
+            assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        }
+        assert_ne!(png_dark, png_light, "dark vs light theme must produce distinct PNGs");
+        assert_ne!(png_dark, png_zoomed, "zoomed bounds/badge must produce distinct PNG");
+        assert_ne!(png_dark, png_recolored, "run_color_map indices must affect rendered PNG");
+        if let Ok(out_path) = env::var("TT_COPY_PREVIEW_PATH") {
+            let _ = fs::write(out_path, &png_dark);
+        }
     }
 }

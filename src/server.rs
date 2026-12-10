@@ -366,15 +366,42 @@ fn quote_rsync_arg(s: &str) -> String {
     }
 }
 
+fn normalize_remote_dir(raw_dir: &str) -> String {
+    let mut s = raw_dir.trim();
+    if s.is_empty() || s == "." || s == "./" {
+        return ".".to_string();
+    }
+    if s == "/" {
+        return "/".to_string();
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        ".".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn make_cache_dir(host: &str, remote_dir: &str) -> Result<PathBuf, String> {
-    let hash = blake3::hash(format!("{host}:{remote_dir}").as_bytes());
+    let norm_host = host.trim();
+    let norm_dir = normalize_remote_dir(remote_dir);
+    let hash = blake3::hash(format!("{norm_host}:{norm_dir}").as_bytes());
     let hex = hex_encode(&hash.as_bytes()[..8]);
     let base = env::var("HOME")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/tinytrack-sync"));
+        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("ssh"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/tinytrack-ssh"));
     Ok(base.join(hex))
+}
+
+/// Deterministic canonical cache directory for an SSH source (`~/.cache/tinytrack/ssh/<hash16>/`).
+pub fn ssh_cache_dir(ssh_spec: &str, default_dir: &str) -> Result<PathBuf, String> {
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    make_cache_dir(&target.host, &target.remote_dir)
 }
 
 fn ssh_sock_path(target: &SshTarget) -> PathBuf {
@@ -1025,6 +1052,24 @@ mod tests {
         assert_eq!(parse_ssh_spec("alice@gpu-01", "").unwrap().remote_dir, ".");
         assert!(parse_ssh_spec("ssh -i 'unterminated", "/runs").is_err());
         assert!(parse_ssh_spec("ssh -J bastion alice@gpu-01 extra_cmd", "/runs").is_err());
+    }
+
+    #[test]
+    fn ssh_cache_dir_is_canonical_and_reused() {
+        let a = ssh_cache_dir("alice@gpu-01:runs", "").unwrap();
+        let b = ssh_cache_dir("alice@gpu-01:./runs/", "").unwrap();
+        let c = ssh_cache_dir("alice@gpu-01", "./runs").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        let d = ssh_cache_dir("alice@gpu-01", "").unwrap();
+        let e = ssh_cache_dir("alice@gpu-01:./", "").unwrap();
+        assert_eq!(d, e);
+        assert_ne!(a, d);
+        let s = a.to_string_lossy();
+        assert!(
+            s.contains(".cache/tinytrack/ssh/") || s.contains("tinytrack-ssh/"),
+            "unexpected ssh cache path: {s}"
+        );
     }
 
     #[test]
