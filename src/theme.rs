@@ -131,10 +131,21 @@ pub struct UserConfig {
     pub render: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
     #[serde(default)]
     pub recent_sources: Vec<RecentSource>,
     #[serde(default)]
     pub cmd_history: Vec<String>,
+}
+
+impl UserConfig {
+    pub fn effective_line_width(&self) -> f32 {
+        match self.line_width {
+            Some(v) if v.is_finite() => v.clamp(0.4, 3.0),
+            _ => 1.0,
+        }
+    }
 }
 
 impl Default for UserConfig {
@@ -149,6 +160,7 @@ impl Default for UserConfig {
             sync_media: None,
             render: None,
             cache_dir: None,
+            line_width: None,
             recent_sources: Vec::new(),
             cmd_history: Vec::new(),
         }
@@ -1184,5 +1196,28 @@ palette = [
             resolve_cache_root_dir(None, None, None, None),
             env::temp_dir().join("tinytrack-cache")
         );
+    }
+
+    #[test]
+    fn line_width_serde_and_clamping() {
+        let mut cfg = UserConfig::default();
+        assert_eq!(cfg.effective_line_width(), 1.0);
+        let json_default = serde_json::to_string(&cfg).unwrap();
+        assert!(!json_default.contains("line_width"));
+
+        cfg.line_width = Some(1.5);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: UserConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.line_width, Some(1.5));
+        assert_eq!(back.effective_line_width(), 1.5);
+
+        cfg.line_width = Some(0.1);
+        assert_eq!(cfg.effective_line_width(), 0.4);
+        cfg.line_width = Some(9.0);
+        assert_eq!(cfg.effective_line_width(), 3.0);
+        cfg.line_width = Some(f32::NAN);
+        assert_eq!(cfg.effective_line_width(), 1.0);
+        cfg.line_width = Some(f32::INFINITY);
+        assert_eq!(cfg.effective_line_width(), 1.0);
     }
 }

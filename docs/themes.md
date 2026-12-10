@@ -73,8 +73,9 @@ Inside `tt`, run `/keys init` or `/keys reload` to apply edits without restartin
 - **Terminal TUI (`tt`)**:
   - `/theme [name]` — scrollable live-preview Theme Picker (`Tab`/`→` accepts ghost autocomplete)
   - `/palette [name]` — live-preview plot curve palette switcher (`Esc` restores, `Enter` saves)
+  - `/linewidth [val|reset]` (alias `/lw`) — scale plot curve thickness live (`0.4`–`3.0`, default `1.0`, persisted as `"line_width"` in `~/.config/tinytrack/config.json`)
   - `/keys [init|reload]` — create or reload custom keybindings
   - `/vim [on|off]` — toggle Vim navigation
   - `/config` — view persisted options and custom themes path
-  - `/set <key> <val>` — persist `theme`, `palette`, `ema`, `sync_secs`, `show_preempted`, or `vim_keys` to `~/.config/tinytrack/config.json`
-- **CLI**: `tt theme <name>`, `tt palette <name>`, `tt keys [init]`, `tt vim [on|off]`, `tt config`, `tt set <key> <val>`, and `tt export-plot <metric> --theme <name> --out plot.png`
+  - `/set <key> <val>` — persist `theme`, `palette`, `ema`, `line_width`, `sync_secs`, `show_preempted`, `vim_keys`, or `cache_dir` to `~/.config/tinytrack/config.json`
+- **CLI**: `tt theme <name>`, `tt palette <name>`, `tt keys [init]`, `tt vim [on|off]`, `tt config`, `tt set line_width <val|reset>` (or `--line-width <val>`), and `tt export-plot <metric> --theme <name> --out plot.png`

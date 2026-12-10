@@ -2052,6 +2052,7 @@ fn cmd_config() -> Result<(), String> {
     println!("sync_secs      {}", cfg.sync_secs);
     println!("show_preempted {}", cfg.show_preempted);
     println!("vim_keys       {}", cfg.vim_keys);
+    println!("line_width     {:.2}", cfg.effective_line_width());
     println!("themes_dir     {}", crate::theme::themes_dir().display());
     println!("cache_dir      {}", crate::theme::cache_root_dir().display());
     println!("keybindings    {}", crate::theme::keybindings_path().display());
@@ -2175,7 +2176,7 @@ fn cmd_rate(args: &[String]) -> Result<(), String> {
 
 fn cmd_set(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted|vim_keys|cache_dir> <value>".into());
+        return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted|vim_keys|cache_dir|line_width> <value>".into());
     }
     let key = args[0].as_str();
     let val = args[1].as_str();
@@ -2210,6 +2211,19 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
                 cfg.cache_dir = None;
             } else {
                 cfg.cache_dir = Some(val.to_string());
+            }
+        }
+        "line_width" | "linewidth" => {
+            if matches!(val.to_ascii_lowercase().as_str(), "default" | "reset" | "clear" | "none") {
+                cfg.line_width = None;
+            } else {
+                let v: f32 = val
+                    .parse()
+                    .map_err(|_| format!("invalid line_width '{val}' (expected 0.4..=3.0)"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("line_width must be a finite positive number (0.4..=3.0)".into());
+                }
+                cfg.line_width = Some(v.clamp(0.4, 3.0));
             }
         }
         other => {
@@ -2266,6 +2280,7 @@ pub struct TuiLaunchOpts {
     pub zoom: Option<usize>,
     pub theme: Option<String>,
     pub palette: Option<String>,
+    pub line_width: Option<f32>,
 }
 
 fn parse_range_pair(s: &str, flag: &str) -> Result<(f64, f64), String> {
@@ -2392,6 +2407,19 @@ pub fn parse_tui_launch_opts(args: &[String]) -> Result<TuiLaunchOpts, String> {
                 i += 1;
                 opts.palette = Some(args.get(i).ok_or("--palette requires a name")?.clone());
             }
+            "--line-width" | "--linewidth" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--line-width requires a positive number (0.4..=3.0)")?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --line-width '{raw}'"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--line-width must be a finite positive number (0.4..=3.0)".to_string());
+                }
+                opts.line_width = Some(v.clamp(0.4, 3.0));
+            }
             "--no-color" => env::set_var("NO_COLOR", "1"),
             other => return Err(format!("unknown flag for tui: {other}")),
         }
@@ -2481,6 +2509,19 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
                 i += 1;
                 opts.palette = Some(args.get(i).ok_or("--palette requires a name")?.clone());
             }
+            "--line-width" | "--linewidth" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--line-width requires a positive number (0.4..=3.0)")?;
+                let v: f32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --line-width '{raw}'"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--line-width must be a finite positive number (0.4..=3.0)".to_string());
+                }
+                opts.line_width = Some(v.clamp(0.4, 3.0));
+            }
             "--no-color" => env::set_var("NO_COLOR", "1"),
             "-" if source.is_none() => source = Some("-".to_string()),
             s if !s.starts_with('-') && source.is_none() => source = Some(s.to_string()),
@@ -2543,7 +2584,7 @@ fn usage() {
          Run with no command (or `tt --dir PATH` / `tt --ssh SPEC`) to open the interactive terminal UI.\n\
          \n\
          Commands:\n\
-           tui [--dir PATH] [--ssh SPEC] [--wandb SPEC] [--swanlab SPEC] [--tensorboard PATH] [--filter EXPR] [--ema F] [--plot Y[:X]] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME]\n\
+           tui [--dir PATH] [--ssh SPEC] [--wandb SPEC] [--swanlab SPEC] [--tensorboard PATH] [--filter EXPR] [--ema F] [--plot Y[:X]] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME] [--line-width F]\n\
            view <file.csv|tsv|jsonl|-> [--x COL] [--y C1,C2] [--group COL] [--ema F] [--xrange MIN:MAX] [--yrange MIN:MAX] [--zoom [IDX]] [--theme NAME] [--palette NAME]\n\
            skill                                                              Print agent skill instructions (SKILL.md)\n\
            ls|runs [--dir PATH] [--project P] [--json]\n\

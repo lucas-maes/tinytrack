@@ -87,6 +87,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/keys", "Customize keybindings: /keys [init|reload]"),
     ("/set", "Persist option: /set <key> <val>"),
     ("/cache", "Show or set cache directory: /cache [path|reset]"),
+    ("/linewidth", "Set plot line width scale: /linewidth <0.4..3.0|reset> (alias /lw)"),
     ("/ssh", "Sync remote dir: /ssh <spec>"),
     ("/dir", "Switch local dir: /dir <path>"),
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
@@ -575,6 +576,7 @@ pub(crate) enum SlashCmd {
     Keys(Option<String>),
     Set { key: String, val: String },
     Cache(Option<String>),
+    LineWidth(Option<String>),
     Ssh(String),
     Dir(String),
     Wandb(String),
@@ -710,6 +712,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
                 Ok(SlashCmd::Cache(Some(rest.into())))
             }
         }
+        "linewidth" | "line_width" | "line-width" | "lw" => {
+            if rest.is_empty() {
+                Ok(SlashCmd::LineWidth(None))
+            } else {
+                Ok(SlashCmd::LineWidth(Some(rest.into())))
+            }
+        }
         "ssh" => {
             if rest.is_empty() { Err("usage: /ssh <user@host:/path>".into()) } else { Ok(SlashCmd::Ssh(rest.into())) }
         }
@@ -791,6 +800,8 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/palette"
             | "/set"
             | "/cache"
+            | "/linewidth"
+            | "/lw"
             | "/ssh"
             | "/dir"
             | "/wandb"
@@ -1065,7 +1076,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette",
-                "/vim", "/config", "/keys", "/set", "/cache", "/rate", "/error", "/mouse", "/update", "/help",
+                "/vim", "/config", "/keys", "/set", "/cache", "/linewidth", "/rate", "/error", "/mouse", "/update", "/help",
                 "/quit",
             ]);
             v
@@ -1074,14 +1085,14 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/filter", "/table", "/show", "/plot", "/diff", "/media", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
             "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette", "/vim",
-            "/config", "/keys", "/set", "/cache", "/mouse", "/update", "/help", "/quit",
+            "/config", "/keys", "/set", "/cache", "/linewidth", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
-            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/keys", "/set", "/cache", "/dir",
+            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/keys", "/set", "/cache", "/linewidth", "/dir",
             "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/update",
         ],
     };
@@ -2065,6 +2076,7 @@ fn compute_single_plot_hash(
         0u8.hash(&mut h);
     }
     kp.color_indices.hash(&mut h);
+    ((kp.line_width_scale * 100.0).round() as u32).hash(&mut h);
     kp.series.len().hash(&mut h);
     for (name, pts) in &kp.series {
         name.hash(&mut h);
@@ -2107,6 +2119,7 @@ fn compute_kitty_frame_hash(
         1u8.hash(&mut h);
         (kp.rect.x, kp.rect.y, kp.rect.width, kp.rect.height).hash(&mut h);
         kp.bg_rgb.hash(&mut h);
+        ((kp.line_width_scale * 100.0).round() as u32).hash(&mut h);
         (
             kp.bounds.0.to_bits(),
             kp.bounds.1.to_bits(),
@@ -2120,6 +2133,7 @@ fn compute_kitty_frame_hash(
             0u8.hash(&mut h);
         }
         kp.color_indices.hash(&mut h);
+    ((kp.line_width_scale * 100.0).round() as u32).hash(&mut h);
     kp.series.len().hash(&mut h);
         for (name, pts) in &kp.series {
             name.hash(&mut h);
@@ -2159,6 +2173,7 @@ struct KittyPlot {
     rect: Rect,
     series: Vec<(String, Vec<(f64, f64)>)>,
     color_indices: Vec<usize>,
+    line_width_scale: f32,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
     selection_norm: Option<(f64, f64, f64, f64)>,
@@ -2338,6 +2353,7 @@ fn render_terminal_plot_png(
     bounds: (f64, f64, f64, f64),
     ema: f64,
     zoomed: bool,
+    line_width_scale: f32,
     theme: &ThemeColors,
 ) -> Vec<u8> {
     const W: usize = 1600;
@@ -2410,7 +2426,12 @@ fn render_terminal_plot_png(
         let pw = (plot_w as f32 - pad_x * 2.0).max(1.0);
         let ph = (plot_h as f32 - pad_y * 2.0).max(1.0);
         let (w_f, h_f) = (plot_w as f32, plot_h as f32);
-        let radius = 1.45f32;
+        let lw_scale = if line_width_scale.is_finite() && line_width_scale > 0.0 {
+            line_width_scale.clamp(0.4, 3.0)
+        } else {
+            1.0
+        };
+        let radius = 1.75f32 * lw_scale;
         let mut cov_buf = vec![0u8; plot_w * plot_h];
         for (idx, (_, pts)) in series.iter().enumerate() {
             cov_buf.fill(0);
@@ -2791,16 +2812,22 @@ fn render_rgba_plot(
         px_w = ((px_w as f64 * scale).round() as usize).max(64);
         px_h = ((px_h as f64 * scale).round() as usize).max(48);
     }
-    // DPI-aware razor-sharp stroke:
-    // - 1x displays (cw <= 12): crisp 1px stroke (half_w ~ 0.52) with tight 0.38px AA edge
-    // - 2x Retina (cw >= 14): crisp 1.4-1.7px physical stroke (half_w ~ 0.70..0.85) with 0.45px AA edge
-    let radius = if cw <= 12 {
-        0.52
+    // DPI-aware razor-sharp stroke scaled by user's line_width preference (default 1.0, 0.4..=3.0):
+    // - 1x displays (cw <= 12): crisp base half_w ~ 0.68 with tight AA edge
+    // - 2x Retina (cw >= 14): crisp base half_w ~ 0.92..1.15 with tight 0.45px AA edge
+    let base_radius = if cw <= 12 {
+        0.68
     } else if px_h < 280 {
-        0.70
+        0.92
     } else {
-        ((cw as f32 / 20.0) * 0.80).clamp(0.70, 0.85)
+        ((cw as f32 / 20.0) * 1.05).clamp(0.92, 1.15)
     };
+    let lw_scale = if kp.line_width_scale.is_finite() && kp.line_width_scale > 0.0 {
+        kp.line_width_scale.clamp(0.4, 3.0)
+    } else {
+        1.0
+    };
+    let radius = base_radius * lw_scale;
     let c_opt = if kp.color_indices.is_empty() { None } else { Some(kp.color_indices.as_slice()) };
     let mut pixels = render_rgba_plot_wh_colored(px_w, px_h, &kp.series, c_opt, kp.bounds, kp.bg_rgb, theme, radius);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
@@ -3206,6 +3233,7 @@ struct App {
     focus: Focus,
     mode: Mode,
     ema: f64,
+    line_width: f32,
     show_preempted: bool,
     render_mode: RenderMode,
     kitty_supported: bool,
@@ -3337,6 +3365,7 @@ impl App {
         let active_palette = config.palette.clone();
         let theme = ThemeColors::from_theme_and_palette(&raw_theme, active_palette.as_deref(), no_color);
         let ema = config.ema.clamp(0.0, 0.99);
+        let line_width = config.effective_line_width();
         let show_preempted = config.show_preempted;
         let render_mode = config
             .render
@@ -3383,6 +3412,7 @@ impl App {
             focus: Focus::Sidebar,
             mode: Mode::Home,
             ema,
+            line_width,
             show_preempted,
             render_mode,
             kitty_supported: detect_kitty_graphics(),
@@ -4707,6 +4737,7 @@ impl App {
             bounds,
             self.ema,
             zoomed,
+            self.line_width,
             &self.theme,
         );
         fs::write(png_path, png)
@@ -5924,6 +5955,29 @@ impl App {
                         }
                     }
                 }
+                "line_width" | "linewidth" => {
+                    let lower = val.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "reset" | "default") {
+                        self.config.line_width = None;
+                        self.line_width = 1.0;
+                        let _ = save_config(&self.config);
+                        self.bump_data_rev();
+                        self.set_toast("✓ Line width reset to 1.00x", false);
+                    } else if let Ok(v) = val.parse::<f32>() {
+                        if v.is_finite() && v > 0.0 {
+                            let clamped = v.clamp(0.4, 3.0);
+                            self.config.line_width = Some(clamped);
+                            self.line_width = clamped;
+                            let _ = save_config(&self.config);
+                            self.bump_data_rev();
+                            self.set_toast(format!("✓ Line width set to {clamped:.2}x"), false);
+                        } else {
+                            self.set_toast("line_width must be a finite positive number (0.4..3.0)", true);
+                        }
+                    } else {
+                        self.set_toast("line_width expects a number (0.4..3.0) or reset", true);
+                    }
+                }
                 "ema" => match val.parse::<f64>() {
                     Ok(v) if (0.0..1.0).contains(&v) => {
                         self.ema = v; self.config.ema = v; let _ = save_config(&self.config);
@@ -5984,6 +6038,35 @@ impl App {
                         } else {
                             self.set_toast(format!("✓ Cache dir set to {}", resolved.display()), false);
                         }
+                    }
+                }
+            },
+            Ok(SlashCmd::LineWidth(arg)) => match arg {
+                None => {
+                    self.set_toast(format!("Line width: {:.2}x (range 0.4..3.0)", self.line_width), false);
+                }
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "reset" | "default") {
+                        self.config.line_width = None;
+                        self.line_width = 1.0;
+                        let _ = save_config(&self.config);
+                        self.bump_data_rev();
+                        self.set_toast("✓ Line width reset to 1.00x", false);
+                    } else if let Ok(v) = trimmed.parse::<f32>() {
+                        if v.is_finite() && v > 0.0 {
+                            let clamped = v.clamp(0.4, 3.0);
+                            self.config.line_width = Some(clamped);
+                            self.line_width = clamped;
+                            let _ = save_config(&self.config);
+                            self.bump_data_rev();
+                            self.set_toast(format!("✓ Line width set to {clamped:.2}x"), false);
+                        } else {
+                            self.set_toast("line_width must be a finite positive number (0.4..3.0)", true);
+                        }
+                    } else {
+                        self.set_toast("usage: /linewidth <0.4..3.0|reset>", true);
                     }
                 }
             },
@@ -8935,6 +9018,7 @@ impl App {
             rect: canvas_rect,
             series,
             color_indices,
+            line_width_scale: self.line_width,
             bounds,
             bg_rgb,
             selection_norm,
@@ -10315,6 +10399,7 @@ impl App {
                     ("/keys", "/keys [init|reload]", "Create or reload custom keybindings.toml", "/keys init"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
                     ("/cache", "/cache [path|reset]", "Show or change cache directory for imports & SSH", "/cache ~/scratch/tt  /cache reset"),
+                    ("/linewidth", "/linewidth [0.4..3.0|reset]", "Scale plot line thickness (alias /lw)", "/linewidth 1.4  /lw reset"),
                     ("/rate", "/rate <secs|off>", "Set cluster auto-sync rate or pause (alias /sync)", "/rate 15  /rate off"),
                     ("/error", "/error", "Show full sync / connection error details", "/error"),
                     ("/mouse", "/mouse [on|off]", "Toggle mouse capture to drag-copy text (or press m)", "/mouse off"),
@@ -10777,6 +10862,11 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
     if let Some(ema) = opts.ema {
         app.ema = ema.clamp(0.0, 0.99);
     }
+    if let Some(lw) = opts.line_width {
+        if lw.is_finite() && lw > 0.0 {
+            app.line_width = lw.clamp(0.4, 3.0);
+        }
+    }
     if opts.filter.is_some()
         || !opts.plots.is_empty()
         || opts.xrange.is_some()
@@ -11174,6 +11264,7 @@ mod tests {
             rect: Rect { x: 2, y: 2, width: 30, height: 10 },
             series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
             color_indices: vec![],
+            line_width_scale: 1.0,
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: theme.surface_rgb,
             selection_norm: None,
@@ -11182,6 +11273,7 @@ mod tests {
             rect: kp1.rect,
             series: kp1.series.clone(),
             color_indices: vec![],
+            line_width_scale: 1.0,
             bounds: kp1.bounds,
             bg_rgb: kp1.bg_rgb,
             selection_norm: Some((0.1, 0.1, 0.5, 0.5)),
@@ -11192,6 +11284,7 @@ mod tests {
                 rect: Rect { x: 2, y: 2, width: 30, height: 10 },
                 series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
                 color_indices: vec![],
+                line_width_scale: 1.0,
                 bounds: (0.0, 1.0, 0.0, 1.0),
                 bg_rgb: theme.surface_rgb,
                 selection_norm: None,
@@ -11248,6 +11341,7 @@ mod tests {
             rect: Rect { x: 0, y: 0, width: 10, height: 4 },
             series: vec![],
             color_indices: vec![],
+            line_width_scale: 1.0,
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: midnight.surface_focus_rgb,
             selection_norm: None,
@@ -12032,6 +12126,7 @@ mod tests {
             rect: Rect { x: 0, y: 0, width: 400, height: 150 },
             series: vec![("r1".into(), vec![(0.0, 1.0), (10.0, 0.2)])],
             color_indices: vec![0],
+            line_width_scale: 1.0,
             bounds: (0.0, 10.0, 0.0, 1.0),
             bg_rgb: theme.surface_rgb,
             selection_norm: None,
@@ -12177,10 +12272,10 @@ mod tests {
         let full_bounds = series_bounds(&series);
         let zoomed_bounds = (500.0, 2500.0, 0.2, 1.8);
 
-        let png_dark = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, &dark);
-        let png_light = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, &light);
-        let png_zoomed = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], zoomed_bounds, 0.6, true, &dark);
-        let png_recolored = render_terminal_plot_png("train/loss", "step", &series, &[3, 4], full_bounds, 0.6, false, &dark);
+        let png_dark = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, 1.0, &dark);
+        let png_light = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], full_bounds, 0.6, false, 1.0, &light);
+        let png_zoomed = render_terminal_plot_png("train/loss", "step", &series, &[0, 1], zoomed_bounds, 0.6, true, 1.0, &dark);
+        let png_recolored = render_terminal_plot_png("train/loss", "step", &series, &[3, 4], full_bounds, 0.6, false, 1.0, &dark);
 
         for png in [&png_dark, &png_light, &png_zoomed, &png_recolored] {
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -12198,5 +12293,44 @@ mod tests {
         if let Ok(out_path) = env::var("TT_COPY_PREVIEW_PATH") {
             let _ = fs::write(out_path, &png_dark);
         }
+    }
+
+    #[test]
+    fn line_width_scales_rasterized_curve_thickness_and_slash_cmd() {
+        assert_eq!(parse_slash_command("/linewidth").unwrap(), SlashCmd::LineWidth(None));
+        assert_eq!(parse_slash_command("/lw 1.5").unwrap(), SlashCmd::LineWidth(Some("1.5".into())));
+        assert_eq!(parse_slash_command("/linewidth reset").unwrap(), SlashCmd::LineWidth(Some("reset".into())));
+
+        let theme = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let mk_kp = |lw: f32| KittyPlot {
+            rect: Rect { x: 0, y: 0, width: 20, height: 10 },
+            series: vec![("r1".into(), vec![(0.0, 0.5), (1.0, 0.5)])],
+            color_indices: vec![0],
+            line_width_scale: lw,
+            bounds: (0.0, 1.0, 0.0, 1.0),
+            bg_rgb: theme.surface_rgb,
+            selection_norm: None,
+        };
+        let kp_thin = mk_kp(0.5);
+        let kp_thick = mk_kp(2.0);
+        // Hash must differ when line_width changes so cache invalidates immediately.
+        assert_ne!(
+            compute_single_plot_hash(&kp_thin, &theme, (16, 32), 1),
+            compute_single_plot_hash(&kp_thick, &theme, (16, 32), 1),
+        );
+        let (pw, ph, rgba_thin) = render_rgba_plot(&kp_thin, &theme, (16, 32));
+        let (_, _, rgba_thick) = render_rgba_plot(&kp_thick, &theme, (16, 32));
+        let line_rgb = theme.series_rgb(0);
+        let count_painted = |buf: &[u8]| -> usize {
+            (0..ph)
+                .filter(|&y| {
+                    let off = (y * pw + pw / 2) * 4;
+                    (buf[off], buf[off + 1], buf[off + 2]) == line_rgb
+                })
+                .count()
+        };
+        let thin_px = count_painted(&rgba_thin);
+        let thick_px = count_painted(&rgba_thick);
+        assert!(thin_px >= 1 && thick_px > thin_px, "expected thick ({thick_px}) > thin ({thin_px})");
     }
 }

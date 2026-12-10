@@ -78,10 +78,11 @@ Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--te
 | `/tensorboard <logdir\|file>` | Convert TensorBoard `.tfevents` scalars & images (alias `/tb`) |
 | `/theme [name]` | Scrollable live-preview Theme Picker (36 built-in + custom `.toml`/`.json` themes) |
 | `/palette [name]` | Live-preview plot line palette override (9 presets or any theme name) |
+| `/linewidth [val\|reset]` | Scale plot line thickness live (`0.4`–`3.0`, default `1.0`; alias `/lw`) |
 | `/keys [init\|reload]` | Create or reload custom `~/.config/tinytrack/keybindings.toml` |
 | `/vim [on\|off]` | Toggle optional Vim keybindings (`h`/`j`/`k`/`l`, `G`, `Ctrl+d`/`Ctrl+u`, `:`) |
 | `/mouse [on\|off]` | Toggle mouse capture for native drag-select & copy (hotkey: `m`) |
-| `/config` / `/set <key> <val>` | View or persist `theme`, `palette`, `ema`, `sync_secs`, `show_preempted`, `vim_keys`, `cache_dir` |
+| `/config` / `/set <key> <val>` | View or persist `theme`, `palette`, `ema`, `line_width`, `sync_secs`, `show_preempted`, `vim_keys`, `cache_dir` |
 | `/cache [path\|reset]` | View, set, or reset the custom cache directory for imports, SSH sync, and views |
 | `/dir <path>` | Switch local runs directory |
 | `/export <tsv\|png\|svg\|jsonl> [path]` | Export focused plot (supports `~/` and auto-mkdir; hotkeys: `t` TSV, `g` PNG/SVG) |
@@ -110,7 +111,7 @@ All non-interactive subcommands work cleanly in pipes, scripts, and CI:
 - **`tt pull` / `tt convert` / `tt import` `<wandb|tensorboard|swanlab> <spec|url|path> [--dir PATH]`** — Pull and convert remote W&B/SwanLab runs, local W&B run directories, or TensorBoard `.tfevents` files/logdirs into local `tinytrack` storage. Shorthand aliases `tt wandb <spec>`, `tt tensorboard <path>` (`tt tb <path>`), and `tt swanlab <spec>` also work directly.
 - **`tt rate <secs|off>`** — Persist auto-sync interval (`10`, `30s`, `2m`, `1h`, or `off` for manual-only).
 - **`tt ssh <spec>` / `tt dir <path>`** — Launch the interactive TUI directly on a remote SSH cluster or local runs directory.
-- **`tt theme [name | new <name> [--toml|--json]]` / `tt palette [name]` / `tt keys [init]` / `tt vim [on|off]` / `tt cache [path|reset]` / `tt config` / `tt set <key> <val>`** — Manage themes, plot palettes, custom keybindings, cache directory (`--cache-dir <path>` or `TINYTRACK_CACHE_DIR`), and user options from the shell.
+- **`tt theme [name | new <name> [--toml|--json]]` / `tt palette [name]` / `tt keys [init]` / `tt vim [on|off]` / `tt cache [path|reset]` / `tt config` / `tt set <key> <val>`** — Manage themes, plot palettes, custom keybindings, cache directory (`--cache-dir <path>` or `TINYTRACK_CACHE_DIR`), plot line width (`--line-width <val>` or `tt set line_width <0.4..3.0|reset>`), and user options from the shell.
 - **`tt view <file.csv|tsv|jsonl|-> [--x COL] [--y C1,C2] [--group COL] [--ema ...] [--xrange min:max] [--yrange min:max] [--zoom [idx]] [--theme ...] [--palette ...]`** — Instantly visualize any CSV, TSV, JSONL file, or piped stdin (`-`) in the interactive `tt` terminal plotter (e.g. `python eval.py --jsonl | tt view - --x tokens --y acc`).
 - **`tt skill`** — Print the built-in `SKILL.md` agent guide for Claude Code, Codex, Antigravity, and Cursor.
 - **`tt update [--main] [--verbose]`** — Download and install the latest prebuilt GitHub Release binary (no Rust toolchain required; `--main` builds from `main`).
