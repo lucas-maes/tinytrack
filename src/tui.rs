@@ -14,7 +14,7 @@ use crate::server::{
 use crate::theme::{
     builtin_palettes, create_keybindings_template, create_theme_template, get_theme,
     keybindings_path, load_all_themes, load_config, load_keybindings, parse_hex_rgb,
-    record_recent_entry, record_recent_source, resolve_palette, save_config, themes_dir,
+    record_cmd_history, record_recent_entry, record_recent_source, resolve_palette, save_config, themes_dir,
     KeyBindings, LineStyle, RecentSource, Theme, UserConfig,
 };
 use crossterm::event::{
@@ -2687,6 +2687,10 @@ struct App {
     media: MediaState,
     cmd_mode: bool,
     cmd_buf: String,
+    /// Index into `config.cmd_history` while recalling with ↑/↓ (None = editing a fresh line).
+    hist_idx: Option<usize>,
+    /// What was typed before recall started; restored on ↓ past the newest entry and used as a prefix filter.
+    hist_draft: String,
     ac_idx: usize,
     ac_scroll: usize,
     theme_preview_backup: Option<String>,
@@ -2856,6 +2860,8 @@ impl App {
             media: MediaState::default(),
             cmd_mode: false,
             cmd_buf: String::new(),
+            hist_idx: None,
+            hist_draft: String::new(),
             ac_idx: 0,
             ac_scroll: 0,
             theme_preview_backup: None,
@@ -4719,6 +4725,45 @@ impl App {
         self.flash_btn = Some((btn, Instant::now()));
     }
 
+    /// Run a command typed (or picked) in the command bar and remember it in the history.
+    fn submit_cmd(&mut self, cmd: &str) -> bool {
+        record_cmd_history(&mut self.config, cmd);
+        let _ = save_config(&self.config);
+        self.execute_slash(cmd)
+    }
+
+    /// Move one step through the command history (`older` = ↑). Entries are filtered by the
+    /// draft typed before recall began, so `/the` + ↑ only cycles through past `/theme ...` calls.
+    fn history_step(&mut self, older: bool) {
+        if self.hist_idx.is_none() {
+            if !older {
+                return;
+            }
+            self.hist_draft = self.cmd_buf.clone();
+        }
+        let hist = &self.config.cmd_history;
+        let prefix = self.hist_draft.as_str();
+        let hit = |c: &String| c.starts_with(prefix) && c != prefix;
+        let next = match (self.hist_idx, older) {
+            (None, _) => hist.iter().rposition(hit),
+            (Some(i), true) => hist[..i].iter().rposition(hit),
+            (Some(i), false) => hist[i + 1..].iter().position(hit).map(|j| i + 1 + j),
+        };
+        match next {
+            Some(i) => {
+                self.hist_idx = Some(i);
+                self.cmd_buf = hist[i].clone();
+            }
+            None if older => return, // already at the oldest match: stay put, like a shell
+            None => {
+                self.hist_idx = None;
+                self.cmd_buf = std::mem::take(&mut self.hist_draft);
+            }
+        }
+        self.ac_idx = 0;
+        self.sync_ac_theme_preview();
+    }
+
     fn execute_slash(&mut self, input: &str) -> bool {
         let parsed = parse_slash_command(input);
         if let Ok(ref cmd) = parsed {
@@ -5286,7 +5331,7 @@ impl App {
                                 self.cmd_mode = false;
                                 self.cmd_buf.clear();
                                 self.ac_idx = 0;
-                                let _ = self.execute_slash(&cmd);
+                                let _ = self.submit_cmd(&cmd);
                             }
                         }
                         return;
@@ -5754,6 +5799,25 @@ impl App {
             return false;
         }
         if self.cmd_mode {
+            // Shell-style history: ↑ recalls older commands (prefix-filtered by what was typed),
+            // ↓ walks back to newer ones and finally the original draft. ↑ only takes over from the
+            // autocomplete list when its selection is already at the top; Ctrl+P / Ctrl+N always recall.
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            if self.hist_idx.map_or(false, |i| self.config.cmd_history.get(i) != Some(&self.cmd_buf)) {
+                self.hist_idx = None;
+            }
+            let browsing = self.hist_idx.is_some();
+            let up = matches!(key.code, KeyCode::Up) && (browsing || self.ac_idx == 0)
+                || ctrl && matches!(key.code, KeyCode::Char('p'));
+            let down = matches!(key.code, KeyCode::Down) && browsing
+                || ctrl && matches!(key.code, KeyCode::Char('n'));
+            if up || down {
+                self.history_step(up);
+                return false;
+            }
+            if !matches!(key.code, KeyCode::Enter) {
+                self.hist_idx = None;
+            }
             match key.code {
                 KeyCode::Esc => {
                     self.cmd_mode = false;
@@ -5762,6 +5826,14 @@ impl App {
                     self.restore_theme_preview();
                 }
                 KeyCode::Enter => {
+                    if self.hist_idx.take().is_some() {
+                        // A recalled command runs exactly as it was submitted before.
+                        let cmd = std::mem::take(&mut self.cmd_buf);
+                        self.theme_preview_backup = None;
+                        self.cmd_mode = false;
+                        self.ac_idx = 0;
+                        return self.submit_cmd(&cmd);
+                    }
                     let sugs = self.current_suggestions();
                     if let Some(s) = sugs.get(self.ac_idx).or_else(|| sugs.first()) {
                         if !self.cmd_buf.contains(' ') {
@@ -5776,7 +5848,7 @@ impl App {
                             self.cmd_mode = false;
                             self.cmd_buf.clear();
                             self.ac_idx = 0;
-                            return self.execute_slash(&cmd);
+                            return self.submit_cmd(&cmd);
                         } else if s.text.ends_with(' ') {
                             self.cmd_buf = s.text.clone();
                             self.ac_idx = 0;
@@ -5788,14 +5860,14 @@ impl App {
                             self.cmd_mode = false;
                             self.cmd_buf.clear();
                             self.ac_idx = 0;
-                            return self.execute_slash(&cmd);
+                            return self.submit_cmd(&cmd);
                         }
                     }
                     let cmd = std::mem::take(&mut self.cmd_buf);
                     self.theme_preview_backup = None;
                     self.cmd_mode = false;
                     self.ac_idx = 0;
-                    return self.execute_slash(&cmd);
+                    return self.submit_cmd(&cmd);
                 }
                 KeyCode::Tab | KeyCode::Right => {
                     let sugs = self.current_suggestions();
@@ -9482,6 +9554,7 @@ impl App {
             ("t / g / c", "Export focused plot to TSV / PNG / Copy PNG to clipboard"),
             ("m / Shift+drag", "Toggle mouse capture to drag-select & copy any text"),
             ("/  Tab or →", "Open command bar, accept inline ghost completion"),
+            ("↑ / ↓  (Ctrl+P / N)", "Command bar: recall previous / next command (prefix-filtered)"),
         ] {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {keys:<22} "), Style::default().fg(self.theme.accent)),
@@ -11013,5 +11086,62 @@ mod tests {
         app.focused_section = Some("val".into());
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn command_bar_history_recall() {
+        let mut cfg = UserConfig::default();
+        record_cmd_history(&mut cfg, "/theme midnight");
+        record_cmd_history(&mut cfg, "/ema 0.9");
+        record_cmd_history(&mut cfg, "/theme dracula");
+        record_cmd_history(&mut cfg, "/ema 0.9"); // dedup: moved to the end
+        record_cmd_history(&mut cfg, "/"); // ignored
+        assert_eq!(cfg.cmd_history, vec!["/theme midnight", "/theme dracula", "/ema 0.9"]);
+
+        let dir = env::temp_dir().join(format!("tt-tui-hist-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, cfg);
+        let key = |app: &mut App, code| { app.handle_key(KeyEvent::new(code, KeyModifiers::NONE)); };
+        app.cmd_mode = true;
+        app.cmd_buf = "/".into();
+
+        // ↑ walks back from newest to oldest and stops at the oldest
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/ema 0.9");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/theme dracula");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/theme midnight");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/theme midnight");
+        // ↓ walks forward and finally restores the draft
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.cmd_buf, "/theme dracula");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.cmd_buf, "/");
+        assert!(app.hist_idx.is_none());
+
+        // Prefix filter: "/th" + ↑ only visits /theme entries
+        app.cmd_buf = "/th".into();
+        app.ac_idx = 0;
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/theme dracula");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/theme midnight");
+        // Typing leaves history mode; the edited line is the new draft
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.hist_idx.is_none());
+        assert_eq!(app.cmd_buf, "/theme midnightx");
+
+        // Autocomplete keeps ↑ while its selection is below the top
+        app.cmd_buf = "/".into();
+        app.ac_idx = 2;
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cmd_buf, "/");
+        assert_eq!(app.ac_idx, 1);
+        // Ctrl+P always recalls
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.cmd_buf, "/ema 0.9");
     }
 }
