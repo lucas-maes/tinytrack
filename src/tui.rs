@@ -180,8 +180,20 @@ pub(crate) fn plot_section_name(pane: &PlotPane) -> String {
 }
 
 pub(crate) fn group_plot_sections(plots: &[PlotPane]) -> Vec<(String, Vec<usize>)> {
+    group_plot_sections_filtered(plots, None)
+}
+
+pub(crate) fn group_plot_sections_filtered(
+    plots: &[PlotPane],
+    visible: Option<&BTreeSet<usize>>,
+) -> Vec<(String, Vec<usize>)> {
     let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, p) in plots.iter().enumerate() {
+        if let Some(vis) = visible {
+            if !vis.contains(&idx) {
+                continue;
+            }
+        }
         map.entry(plot_section_name(p)).or_default().push(idx);
     }
     let rank = |s: &str| -> u8 {
@@ -206,14 +218,24 @@ enum GridRow {
     Plots(Vec<usize>),
 }
 
+#[cfg(test)]
 fn build_grid_rows(
     plots: &[PlotPane],
     collapsed: &BTreeSet<String>,
     grid_cols: usize,
 ) -> Vec<GridRow> {
+    build_grid_rows_filtered(plots, None, collapsed, grid_cols)
+}
+
+fn build_grid_rows_filtered(
+    plots: &[PlotPane],
+    visible: Option<&BTreeSet<usize>>,
+    collapsed: &BTreeSet<String>,
+    grid_cols: usize,
+) -> Vec<GridRow> {
     let gc = grid_cols.max(1);
     let mut rows = Vec::new();
-    for (section, indices) in group_plot_sections(plots) {
+    for (section, indices) in group_plot_sections_filtered(plots, visible) {
         let folded = collapsed.contains(&section);
         rows.push(GridRow::Header { section, count: indices.len(), folded });
         if !folded {
@@ -225,15 +247,17 @@ fn build_grid_rows(
     rows
 }
 
-fn move_grid_nav(
+#[allow(clippy::too_many_arguments)]
+fn move_grid_nav_filtered(
     plots: &[PlotPane],
+    visible: Option<&BTreeSet<usize>>,
     collapsed: &BTreeSet<String>,
     plot_idx: usize,
     focused_section: Option<&str>,
     grid_cols: usize,
     dir: NavDir,
 ) -> (Focus, usize, Option<String>, bool) {
-    let rows = build_grid_rows(plots, collapsed, grid_cols);
+    let rows = build_grid_rows_filtered(plots, visible, collapsed, grid_cols);
     if rows.is_empty() {
         return match dir {
             NavDir::Left => (Focus::Sidebar, plot_idx, focused_section.map(String::from), false),
@@ -1738,7 +1762,10 @@ fn draw_aa_line_cov(
     y1: f32,
     radius: f32,
 ) {
-    let max_d = radius + 0.5;
+    // Tight AA edge (0.38px on 1x displays, 0.45px on 2x Retina) + gamma-aware coverage shaping
+    // so diagonal curves stay razor-sharp and solid without soft blurry halos.
+    let aa_w = if radius <= 0.60 { 0.38f32 } else { 0.45f32 };
+    let max_d = radius + aa_w * 0.5;
     let max_d_sq = max_d * max_d;
     let pad = (max_d + 0.5).ceil() as isize;
     let min_x = (x0.min(x1).floor() as isize - pad).max(0);
@@ -1762,7 +1789,8 @@ fn draw_aa_line_cov(
             let dpy = fy - (y0 + t * dy);
             let dist_sq = dpx * dpx + dpy * dpy;
             if dist_sq < max_d_sq {
-                let cov = (max_d - dist_sq.sqrt()).clamp(0.0, 1.0);
+                let raw_cov = ((max_d - dist_sq.sqrt()) / aa_w).clamp(0.0, 1.0);
+                let cov = if raw_cov >= 1.0 { 1.0 } else { raw_cov.powf(0.85) };
                 let c_u8 = (cov * 255.0 + 0.5) as u8;
                 let idx = row_off + px as usize;
                 if c_u8 > cov_buf[idx] {
@@ -1940,6 +1968,7 @@ fn compute_single_plot_hash(
     } else {
         0u8.hash(&mut h);
     }
+    kp.color_indices.hash(&mut h);
     kp.series.len().hash(&mut h);
     for (name, pts) in &kp.series {
         name.hash(&mut h);
@@ -1994,7 +2023,8 @@ fn compute_kitty_frame_hash(
         } else {
             0u8.hash(&mut h);
         }
-        kp.series.len().hash(&mut h);
+        kp.color_indices.hash(&mut h);
+    kp.series.len().hash(&mut h);
         for (name, pts) in &kp.series {
             name.hash(&mut h);
             pts.len().hash(&mut h);
@@ -2032,6 +2062,7 @@ fn compute_kitty_frame_hash(
 struct KittyPlot {
     rect: Rect,
     series: Vec<(String, Vec<(f64, f64)>)>,
+    color_indices: Vec<usize>,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
     selection_norm: Option<(f64, f64, f64, f64)>,
@@ -2080,10 +2111,25 @@ pub(crate) fn encode_rgba_png(rgba: &[u8], width: usize, height: usize) -> Vec<u
     png
 }
 
+#[cfg(test)]
 fn render_rgba_plot_wh(
     px_w: usize,
     px_h: usize,
     series: &[(String, Vec<(f64, f64)>)],
+    bounds: (f64, f64, f64, f64),
+    bg_rgb: (u8, u8, u8),
+    theme: &ThemeColors,
+    radius: f32,
+) -> Vec<u8> {
+    render_rgba_plot_wh_colored(px_w, px_h, series, None, bounds, bg_rgb, theme, radius)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rgba_plot_wh_colored(
+    px_w: usize,
+    px_h: usize,
+    series: &[(String, Vec<(f64, f64)>)],
+    color_indices: Option<&[usize]>,
     bounds: (f64, f64, f64, f64),
     bg_rgb: (u8, u8, u8),
     theme: &ThemeColors,
@@ -2098,6 +2144,11 @@ fn render_rgba_plot_wh(
     cv.hline(px_h - 1, theme.axis_rgb);
 
     let (x_min, x_max, y_min, y_max) = bounds;
+    let x_span = x_max - x_min;
+    let y_span = y_max - y_min;
+    if !x_span.is_finite() || !y_span.is_finite() || x_span.abs() < 1e-12 || y_span.abs() < 1e-12 {
+        return cv.pixels;
+    }
     let (pad_x, pad_y) = (6.0f32, 8.0f32);
     let pw = (px_w as f32 - pad_x * 2.0).max(1.0);
     let ph = (px_h as f32 - pad_y * 2.0).max(1.0);
@@ -2106,15 +2157,16 @@ fn render_rgba_plot_wh(
     let mut cov_buf = vec![0u8; px_w * px_h];
     for (idx, (_, pts)) in series.iter().enumerate() {
         cov_buf.fill(0);
-        let color = theme.series_rgb(idx);
-        let style = LineStyle::for_index(idx, theme.palette_rgb.len());
+        let cidx = color_indices.and_then(|c| c.get(idx).copied()).unwrap_or(idx);
+        let color = theme.series_rgb(cidx);
+        let style = LineStyle::for_index(cidx, theme.palette_rgb.len());
         let mut arc_offset = 0.0f32;
         let mut prev: Option<(f32, f32)> = None;
         let last_idx = pts.len().saturating_sub(1);
         for (pt_i, &(xv, yv)) in pts.iter().enumerate() {
             if !xv.is_finite() || !yv.is_finite() { continue; }
-            let x = pad_x + (((xv - x_min) / (x_max - x_min)) as f32) * pw;
-            let y = pad_y + (1.0 - (((yv - y_min) / (y_max - y_min)) as f32)) * ph;
+            let x = pad_x + (((xv - x_min) / x_span) as f32) * pw;
+            let y = pad_y + (1.0 - (((yv - y_min) / y_span) as f32)) * ph;
             if let Some((px, py)) = prev {
                 if pt_i != last_idx && (x - px).abs() < 0.35 && (y - py).abs() < 0.35 {
                     continue;
@@ -2198,15 +2250,67 @@ fn copy_png_file_to_clipboard(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Many macOS Retina terminals report 1x logical points (e.g. 8x16..10x20) via TIOCGWINSZ.
-/// Doubling 1x logical cell sizes to native 2x Retina backing pixels preserves the exact cell
-/// aspect ratio and prevents blurry bilinear upscaling by the terminal emulator.
+/// Trust exact TIOCGWINSZ 1:1 cell pixel dimensions without blind 2x doubling
+/// (doubling on 1x external monitors forces 2x bilinear downscaling and blurs curves).
 pub(crate) fn effective_retina_cell_px(cw: usize, ch: usize) -> (usize, usize) {
-    if cw < 14 || ch < 28 {
-        ((cw * 2).clamp(12, 48), (ch * 2).clamp(20, 96))
-    } else {
-        (cw.clamp(12, 48), ch.clamp(20, 96))
+    (cw.clamp(6, 48), ch.clamp(10, 96))
+}
+
+pub(crate) const REFRESH_GRACE_MS: u64 = 800;
+
+/// Suppress routine background refresh indicators that finish under `REFRESH_GRACE_MS` (800ms).
+pub(crate) fn should_show_sync_indicator(
+    in_flight_ms: Option<u64>,
+    manual_active: bool,
+    remote_pull_active: bool,
+    video_loading: bool,
+) -> bool {
+    manual_active
+        || remote_pull_active
+        || video_loading
+        || in_flight_ms.map_or(false, |ms| ms >= REFRESH_GRACE_MS)
+}
+
+/// Compare two semver tags (with optional leading `v` and prerelease suffix).
+/// Returns `true` strictly when `latest > current`.
+pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse(raw: &str) -> Option<(u64, u64, u64, bool)> {
+        let s = raw.trim().trim_start_matches(['v', 'V']);
+        let (core, is_pre) = match s.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (s, false),
+        };
+        let mut parts = core.split('.');
+        let maj: u64 = parts.next()?.parse().ok()?;
+        let min: u64 = parts.next().unwrap_or("0").parse().ok()?;
+        let pat: u64 = parts.next().unwrap_or("0").parse().ok()?;
+        Some((maj, min, pat, is_pre))
     }
+    let (Some((lmaj, lmin, lpat, lpre)), Some((cmaj, cmin, cpat, cpre))) =
+        (parse(latest), parse(current))
+    else {
+        return false;
+    };
+    if (lmaj, lmin, lpat) != (cmaj, cmin, cpat) {
+        return (lmaj, lmin, lpat) > (cmaj, cmin, cpat);
+    }
+    // Same numeric triple: stable release is newer than prerelease (e.g. 0.1.3 > 0.1.3-rc1).
+    !lpre && cpre
+}
+
+pub(crate) fn is_terminal_too_small(cols: u16, rows: u16) -> bool {
+    cols < 24 || rows < 8
+}
+
+pub(crate) fn sanitize_zoom_range(lo: f64, hi: f64) -> Option<(f64, f64)> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let (a, b) = (lo.min(hi), lo.max(hi));
+    if (b - a).abs() < 1e-9 {
+        return None;
+    }
+    Some((a, b))
 }
 
 #[cfg(unix)]
@@ -2251,24 +2355,27 @@ fn render_rgba_plot(
     theme: &ThemeColors,
     cell_px: (usize, usize),
 ) -> (usize, usize, Vec<u8>) {
-    let (w, h) = (kp.rect.width as usize, kp.rect.height as usize);
+    let (w, h) = ((kp.rect.width as usize).max(1), (kp.rect.height as usize).max(1));
     let (cw, ch) = effective_retina_cell_px(cell_px.0.max(6), cell_px.1.max(10));
     let mut px_w = (w * cw).max(64);
     let mut px_h = (h * ch).max(48);
-    if px_w > 4096 || px_h > 2560 {
-        let scale = (4096.0 / px_w as f64).min(2560.0 / px_h as f64);
+    if px_w > 2400 || px_h > 1600 {
+        let scale = (2400.0 / px_w as f64).min(1600.0 / px_h as f64);
         px_w = ((px_w as f64 * scale).round() as usize).max(64);
         px_h = ((px_h as f64 * scale).round() as usize).max(48);
     }
-    // Crisp, slender stroke (~1.5-2.1 physical px = 0.75-1.05pt on 2x Retina), tapering
-    // slightly thinner on compact tiles so curves stay razor-sharp in smaller terminals.
-    let base_radius = ((cw as f32 / 20.0) * 0.90).clamp(0.75, 1.10);
-    let radius = if px_h < 280 {
-        (base_radius * 0.82).max(0.65)
+    // DPI-aware razor-sharp stroke:
+    // - 1x displays (cw <= 12): crisp 1px stroke (half_w ~ 0.52) with tight 0.38px AA edge
+    // - 2x Retina (cw >= 14): crisp 1.4-1.7px physical stroke (half_w ~ 0.70..0.85) with 0.45px AA edge
+    let radius = if cw <= 12 {
+        0.52
+    } else if px_h < 280 {
+        0.70
     } else {
-        base_radius
+        ((cw as f32 / 20.0) * 0.80).clamp(0.70, 0.85)
     };
-    let mut pixels = render_rgba_plot_wh(px_w, px_h, &kp.series, kp.bounds, kp.bg_rgb, theme, radius);
+    let c_opt = if kp.color_indices.is_empty() { None } else { Some(kp.color_indices.as_slice()) };
+    let mut pixels = render_rgba_plot_wh_colored(px_w, px_h, &kp.series, c_opt, kp.bounds, kp.bg_rgb, theme, radius);
     if let Some((fx0, fy0, fx1, fy1)) = kp.selection_norm {
         let (ar, ag, ab) = match theme.accent {
             Color::Rgb(r, g, b) => (r, g, b),
@@ -2707,7 +2814,11 @@ struct App {
     tick: usize,
     spinner_hold: usize,
     refreshing: Arc<AtomicBool>,
+    refresh_started_at: Option<Instant>,
+    manual_refresh_until: Option<Instant>,
     refresh_rx: Option<Receiver<Vec<RunInfo>>>,
+    run_color_map: HashMap<String, usize>,
+    next_color_idx: usize,
     pulling_label: Option<String>,
     pull_rx: Option<Receiver<PullResult>>,
     media_check_rx: Option<Receiver<(PendingMediaSource, bool)>>,
@@ -2876,9 +2987,13 @@ impl App {
             logo_anim_start: Some(Instant::now()),
             delete_mode: false,
             tick: 0,
-            spinner_hold: 3,
+            spinner_hold: 0,
             refreshing: Arc::new(AtomicBool::new(false)),
+            refresh_started_at: None,
+            manual_refresh_until: None,
             refresh_rx: None,
+            run_color_map: HashMap::new(),
+            next_color_idx: 0,
             pulling_label: None,
             pull_rx: None,
             media_check_rx: None,
@@ -2988,6 +3103,41 @@ impl App {
         self.series_cache.borrow_mut().clear();
     }
 
+    /// Assign persistent deterministic palette indices to newly discovered runs,
+    /// sorted by `(created_ms, run_dir)`. Existing runs NEVER change color on live updates.
+    fn assign_run_colors(&mut self) {
+        let mut unseen: Vec<(u64, String)> = self
+            .runs
+            .iter()
+            .filter(|r| !self.run_color_map.contains_key(&r.run_dir))
+            .map(|r| (r.created_ms, r.run_dir.clone()))
+            .collect();
+        unseen.sort();
+        for (_, rd) in unseen {
+            if !self.run_color_map.contains_key(&rd) {
+                self.run_color_map.insert(rd, self.next_color_idx);
+                self.next_color_idx += 1;
+            }
+        }
+    }
+
+    fn reset_run_colors(&mut self) {
+        self.run_color_map.clear();
+        self.next_color_idx = 0;
+    }
+
+    fn run_color_idx(&self, run_dir_or_id: &str) -> usize {
+        if let Some(&idx) = self.run_color_map.get(run_dir_or_id) {
+            return idx;
+        }
+        if let Some(r) = self.runs.iter().find(|r| r.id == run_dir_or_id) {
+            if let Some(&idx) = self.run_color_map.get(&r.run_dir) {
+                return idx;
+            }
+        }
+        0
+    }
+
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
         self.toast = Some((msg.into(), is_err, Instant::now()));
     }
@@ -3003,8 +3153,57 @@ impl App {
                 self.plots.push(PlotPane::new_media(m));
             }
         }
-        if self.plot_idx >= self.plots.len() {
-            self.plot_idx = self.plots.len().saturating_sub(1);
+        self.clamp_visible_plot_focus();
+    }
+
+    /// Plot indices whose metric/media exists in at least one currently active (selected or focused) run.
+    fn visible_plot_indices(&self) -> BTreeSet<usize> {
+        let active = self.active_runs(usize::MAX);
+        if active.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut scalar_metrics: BTreeSet<&str> = BTreeSet::new();
+        let mut media_metrics: BTreeSet<&str> = BTreeSet::new();
+        for r in &active {
+            for m in &r.metrics {
+                scalar_metrics.insert(m.as_str());
+            }
+            for m in &r.media {
+                media_metrics.insert(m.metric.as_str());
+            }
+        }
+        self.plots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let keep = if p.is_media {
+                    media_metrics.contains(p.y_metric.as_str())
+                } else {
+                    scalar_metrics.contains(p.y_metric.as_str())
+                };
+                keep.then_some(i)
+            })
+            .collect()
+    }
+
+    fn clamp_visible_plot_focus(&mut self) {
+        let vis = self.visible_plot_indices();
+        if vis.is_empty() {
+            self.plot_idx = 0;
+            self.focused_section = None;
+            self.plot_row_scroll = 0;
+            return;
+        }
+        if !vis.contains(&self.plot_idx) {
+            self.plot_idx = *vis.iter().next().unwrap_or(&0);
+        }
+        if let Some(ref fsec) = self.focused_section {
+            let still_exists = group_plot_sections_filtered(&self.plots, Some(&vis))
+                .iter()
+                .any(|(s, _)| s == fsec);
+            if !still_exists {
+                self.focused_section = None;
+            }
         }
     }
 
@@ -3015,6 +3214,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.refresh_rx = Some(rx);
         self.last_refresh = Instant::now();
+        self.refresh_started_at = Some(Instant::now());
         thread::spawn(move || {
             let runs = if let Ok(mut s) = store.lock() {
                 let _ = s.refresh();
@@ -3313,6 +3513,7 @@ impl App {
                 self.runs.clear();
                 self.selected.clear();
                 self.known_runs.clear();
+                self.reset_run_colors();
                 self.user_cleared_all = false;
                 self.active_filter = None;
                 self.search_query.clear();
@@ -3368,6 +3569,7 @@ impl App {
                 self.runs.clear();
                 self.selected.clear();
                 self.known_runs.clear();
+                self.reset_run_colors();
                 self.user_cleared_all = false;
                 self.active_filter = None;
                 self.search_query.clear();
@@ -3459,6 +3661,7 @@ impl App {
             if let Ok(runs) = rx.try_recv() {
                 let had_runs = !self.runs.is_empty();
                 self.runs = runs;
+                self.assign_run_colors();
                 self.bump_data_rev();
                 self.auto_select_new_runs();
                 if self.run_cursor >= self.runs.len() {
@@ -3477,6 +3680,7 @@ impl App {
                     }
                 }
                 self.refresh_rx = None;
+                self.refresh_started_at = None;
                 dirty = true;
             }
         }
@@ -3548,6 +3752,7 @@ impl App {
                             let _ = s.refresh();
                             self.runs = s.list_runs();
                         }
+                        self.assign_run_colors();
                         self.bump_data_rev();
                         self.auto_select_new_runs();
                         for id in &ids {
@@ -3610,8 +3815,17 @@ impl App {
             if let Ok(opt) = rx.try_recv() {
                 self.update_check_rx = None;
                 if let Some(tag) = opt {
-                    self.available_update = Some(tag);
-                    dirty = true;
+                    if is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
+                        let first_time = self.available_update.is_none();
+                        self.available_update = Some(tag.clone());
+                        if first_time && self.mode != Mode::Home {
+                            self.set_toast(
+                                format!("↑ Update available: {tag} — run /update or click badge"),
+                                false,
+                            );
+                        }
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -3694,6 +3908,10 @@ impl App {
             self.media.last_frame = Instant::now();
             dirty = true;
         }
+        if self.manual_refresh_until.map_or(false, |t| Instant::now() >= t) {
+            self.manual_refresh_until = None;
+            dirty = true;
+        }
         let busy = self.is_busy();
         let empty_shimmer = self.is_empty_shimmer();
         if busy || empty_shimmer {
@@ -3715,12 +3933,30 @@ impl App {
     }
 
     fn is_busy(&self) -> bool {
-        self.refreshing.load(Ordering::Relaxed)
+        let in_flight_ms = if self.refreshing.load(Ordering::Relaxed)
             || self.source.status().syncing
             || self.active_remote_pull.as_ref().map_or(false, |p| p.syncing.load(Ordering::Relaxed))
-            || self.media.video_loading
-            || self.spinner_hold > 0
-            || self.pulling_label.is_some()
+        {
+            Some(
+                self.refresh_started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+        let manual_active = self.manual_refresh_until.map_or(false, |t| Instant::now() < t);
+        let remote_pull_active = self.pulling_label.is_some()
+            || self
+                .active_remote_pull
+                .as_ref()
+                .map_or(false, |p| p.media_downloading.load(Ordering::Relaxed));
+        should_show_sync_indicator(
+            in_flight_ms,
+            manual_active,
+            remote_pull_active,
+            self.media.video_loading || self.updating,
+        )
     }
 
     fn all_metrics(&self) -> Vec<String> {
@@ -3911,14 +4147,11 @@ impl App {
 
     fn collect_pane_series(&self, pane: &PlotPane, max_points: usize) -> Vec<(String, Vec<(f64, f64)>)> {
         let cap = self.theme.palette.len().max(12) * 4;
-        let mut runs: Vec<&RunInfo> = self
+        let runs: Vec<&RunInfo> = self
             .active_runs(cap)
             .into_iter()
             .filter(|r| r.metrics.iter().any(|m| m == &pane.y_metric))
             .collect();
-        if runs.is_empty() {
-            runs = self.runs.iter().filter(|r| r.metrics.iter().any(|m| m == &pane.y_metric)).take(cap).collect();
-        }
         if runs.is_empty() { return Vec::new(); }
         let run_dirs: Vec<String> = runs.iter().map(|r| r.run_dir.clone()).collect();
         let mut sh = DefaultHasher::new();
@@ -4009,7 +4242,17 @@ impl App {
         // Native pure-Rust RGBA -> PNG fallback (works everywhere with zero external tools)
         let bounds = series_bounds(series);
         let (px_w, px_h) = (840usize, 460usize);
-        let rgba = render_rgba_plot_wh(px_w, px_h, series, bounds, self.theme.surface_rgb, &self.theme, 1.0);
+        let c_idxs: Vec<usize> = series.iter().map(|(id, _)| self.run_color_idx(id)).collect();
+        let rgba = render_rgba_plot_wh_colored(
+            px_w,
+            px_h,
+            series,
+            Some(&c_idxs),
+            bounds,
+            self.theme.surface_rgb,
+            &self.theme,
+            1.0,
+        );
         let png = encode_rgba_png(&rgba, px_w, px_h);
         fs::write(png_path, png)
     }
@@ -4573,13 +4816,28 @@ impl App {
             return;
         };
         if let Some(pane) = self.plots.get_mut(plot_idx) {
+            let Some((sx0, sx1)) = sanitize_zoom_range(x0, x1) else {
+                self.set_toast("Already at max zoom (press 0 to reset)", false);
+                return;
+            };
+            let Some((sy0, sy1)) = sanitize_zoom_range(y0, y1) else {
+                self.set_toast("Already at max zoom (press 0 to reset)", false);
+                return;
+            };
+            let cx = (sx0 + sx1) * 0.5;
+            let cy = (sy0 + sy1) * 0.5;
+            let hx = (sx1 - sx0) * 0.25;
+            let hy = (sy1 - sy0) * 0.25;
+            let (Some(nx), Some(ny)) = (
+                sanitize_zoom_range(cx - hx, cx + hx),
+                sanitize_zoom_range(cy - hy, cy + hy),
+            ) else {
+                self.set_toast("Already at max zoom (press 0 to reset)", false);
+                return;
+            };
             pane.zoom_stack.push((pane.x_range, pane.y_range));
-            let cx = (x0 + x1) * 0.5;
-            let cy = (y0 + y1) * 0.5;
-            let hx = ((x1 - x0) * 0.25).max(1e-9);
-            let hy = ((y1 - y0) * 0.25).max(1e-9);
-            pane.x_range = Some((cx - hx, cx + hx));
-            pane.y_range = Some((cy - hy, cy + hy));
+            pane.x_range = Some(nx);
+            pane.y_range = Some(ny);
             self.set_toast("✓ Zoomed in 2× (- zoom out, 0 reset)", false);
         }
     }
@@ -4913,9 +5171,19 @@ impl App {
                 }
             }
             Ok(SlashCmd::XRange(range)) => {
+                let sanitized = match range {
+                    Some((lo, hi)) => match sanitize_zoom_range(lo, hi) {
+                        Some(r) => Some(r),
+                        None => {
+                            self.set_toast("Invalid X-range (must be finite with span >= 1e-9)", true);
+                            return false;
+                        }
+                    },
+                    None => None,
+                };
                 if let Some(p) = self.plots.get_mut(self.plot_idx) {
-                    p.x_range = range;
-                    let msg = match range {
+                    p.x_range = sanitized;
+                    let msg = match sanitized {
                         Some((lo, hi)) => format!("✓ X-range → [{}, {}]", fmt_tick(lo), fmt_tick(hi)),
                         None => "✓ X-range → auto".into(),
                     };
@@ -4923,9 +5191,19 @@ impl App {
                 }
             }
             Ok(SlashCmd::YRange(range)) => {
+                let sanitized = match range {
+                    Some((lo, hi)) => match sanitize_zoom_range(lo, hi) {
+                        Some(r) => Some(r),
+                        None => {
+                            self.set_toast("Invalid Y-range (must be finite with span >= 1e-9)", true);
+                            return false;
+                        }
+                    },
+                    None => None,
+                };
                 if let Some(p) = self.plots.get_mut(self.plot_idx) {
-                    p.y_range = range;
-                    let msg = match range {
+                    p.y_range = sanitized;
+                    let msg = match sanitized {
                         Some((lo, hi)) => format!("✓ Y-range → [{}, {}]", fmt_tick(lo), fmt_tick(hi)),
                         None => "✓ Y-range → auto".into(),
                     };
@@ -5252,13 +5530,12 @@ impl App {
                 Err(e) => self.set_toast(e, true),
             },
             Ok(SlashCmd::Refresh) => {
-                self.spinner_hold = 4;
+                self.manual_refresh_until = Some(Instant::now() + Duration::from_millis(600));
                 self.source.trigger_sync();
                 if let Some(ref active) = self.active_remote_pull {
                     active.force_now.store(true, Ordering::SeqCst);
                 }
                 self.trigger_refresh();
-                self.set_toast("Refreshing...", false);
             }
             Ok(SlashCmd::Rate(secs)) => {
                 self.source.set_sync_secs(secs);
@@ -5526,11 +5803,14 @@ impl App {
                             dz.cur_x,
                             dz.cur_y,
                         );
-                        if (nx1 - nx0).abs() > 1e-12 && (ny1 - ny0).abs() > 1e-12 {
+                        if let (Some(xr), Some(yr)) = (
+                            sanitize_zoom_range(nx0, nx1),
+                            sanitize_zoom_range(ny0, ny1),
+                        ) {
                             if let Some(pane) = self.plots.get_mut(dz.hit.plot_idx) {
                                 pane.zoom_stack.push((pane.x_range, pane.y_range));
-                                pane.x_range = Some((nx0, nx1));
-                                pane.y_range = Some((ny0, ny1));
+                                pane.x_range = Some(xr);
+                                pane.y_range = Some(yr);
                                 self.plot_idx = dz.hit.plot_idx;
                                 if dz.from_grid {
                                     self.focus = Focus::Grid;
@@ -5930,7 +6210,7 @@ impl App {
             KeyCode::Char(c) if c == kb.help => { self.help_open = true; self.help_scroll = 0; return false; }
             KeyCode::Char(c) if c == kb.quit && self.mode != Mode::Home => return true,
             KeyCode::Char(c) if c == kb.refresh && self.mode != Mode::Home => {
-                self.spinner_hold = 4;
+                self.manual_refresh_until = Some(Instant::now() + Duration::from_millis(600));
                 self.source.trigger_sync();
                 self.trigger_refresh();
                 return false;
@@ -6121,17 +6401,19 @@ impl App {
                     }
                     _ => {}
                 },
-                Focus::Grid => match key.code {
+                Focus::Grid => {
+                    let vis = self.visible_plot_indices();
+                    match key.code {
                     KeyCode::Left => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('h') if vim => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Left);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Right => {
-                        let (nf, ni, ns, hit_right) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
+                        let (nf, ni, ns, hit_right) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
                         if hit_right {
                             self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
                         } else {
@@ -6139,7 +6421,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('l') if vim => {
-                        let (nf, ni, ns, hit_right) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
+                        let (nf, ni, ns, hit_right) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Right);
                         if hit_right {
                             self.mode = Mode::ConfigTable { row: self.run_cursor, col_scroll: 0, diff_only: false };
                         } else {
@@ -6147,24 +6429,26 @@ impl App {
                         }
                     }
                     KeyCode::Up => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('k') if vim => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Up);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Down => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
                     KeyCode::Char('j') if vim => {
-                        let (nf, ni, ns, _) = move_grid_nav(&self.plots, &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
+                        let (nf, ni, ns, _) = move_grid_nav_filtered(&self.plots, Some(&vis), &self.collapsed_sections, self.plot_idx, self.focused_section.as_deref(), spec.grid_cols, NavDir::Down);
                         self.focus = nf; self.plot_idx = ni; self.focused_section = ns;
                     }
-                    KeyCode::Char('G') if vim && !self.plots.is_empty() => {
+                    KeyCode::Char('G') if vim && !vis.is_empty() => {
                         self.focused_section = None;
-                        self.plot_idx = self.plots.len() - 1;
+                        if let Some(&last) = vis.iter().next_back() {
+                            self.plot_idx = last;
+                        }
                     }
                     KeyCode::Enter | KeyCode::Char(' ') if self.focused_section.is_some() => {
                         if let Some(sec) = self.focused_section.clone() {
@@ -6183,7 +6467,7 @@ impl App {
                         }
                     }
                     KeyCode::Char('Z') => {
-                        let secs: Vec<String> = group_plot_sections(&self.plots).into_iter().map(|(s, _)| s).collect();
+                        let secs: Vec<String> = group_plot_sections_filtered(&self.plots, Some(&vis)).into_iter().map(|(s, _)| s).collect();
                         if self.collapsed_sections.len() >= secs.len() {
                             self.collapsed_sections.clear();
                             self.set_toast("✓ Unfolded all plot sections", false);
@@ -6248,6 +6532,7 @@ impl App {
                     }
                     KeyCode::Char('d') if self.runs.len() >= 2 => self.mode = Mode::Diff { scroll: 0 },
                     _ => {}
+                }
                 },
             },
             Mode::Fullscreen(idx) => {
@@ -6666,6 +6951,33 @@ impl App {
             area,
         );
 
+        // Guard against tiny terminals (e.g. zoomed way in) to avoid layout underflow or 0x0 Kitty placements.
+        if is_terminal_too_small(area.width, area.height) {
+            let mut lines = vec![Line::from(Span::styled(
+                "Terminal too small",
+                Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Center)];
+            if area.height >= 3 {
+                lines.push(
+                    Line::from(Span::styled(
+                        format!("{}x{} (min 24x8)", area.width, area.height),
+                        Style::default().fg(self.theme.muted),
+                    ))
+                    .alignment(Alignment::Center),
+                );
+            }
+            let top = area.height.saturating_sub(lines.len() as u16) / 2;
+            let msg_rect = Rect {
+                x: area.x,
+                y: area.y.saturating_add(top),
+                width: area.width,
+                height: (lines.len() as u16).min(area.height.saturating_sub(top)),
+            };
+            f.render_widget(Paragraph::new(lines), msg_rect);
+            return;
+        }
+
         let chunks = RLayout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -6861,7 +7173,7 @@ impl App {
         let mut left = vec![
             Span::raw(" "),
             Span::styled("tinytrack", Style::default().fg(self.theme.fg).add_modifier(Modifier::BOLD)),
-            Span::styled(" v0.1", Style::default().fg(self.theme.muted)),
+            Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), Style::default().fg(self.theme.muted)),
             Span::styled(format!("   {src}"), Style::default().fg(self.theme.muted)),
         ];
         if self.encrypted {
@@ -6869,7 +7181,7 @@ impl App {
         }
         let cols = RLayout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(28)])
+            .constraints([Constraint::Min(10), Constraint::Length(30)])
             .split(area);
         if let Some(ref expr) = self.active_filter {
             let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
@@ -6891,29 +7203,6 @@ impl App {
                     .bg(self.theme.surface_focus_bg)
                     .add_modifier(Modifier::BOLD),
             ));
-        }
-        if let Some(ref tag) = self.available_update {
-            if !self.updating {
-                let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
-                let chip = format!("[↑ update {tag}]");
-                let chip_x = cols[0].x.saturating_add((prefix_w + 3) as u16);
-                let chip_w = chip.chars().count() as u16;
-                if chip_x.saturating_add(chip_w) <= cols[0].x.saturating_add(cols[0].width) {
-                    self.hits.buttons.push((
-                        ActionBtn::RunUpdate,
-                        Rect { x: chip_x, y: cols[0].y, width: chip_w, height: 1 },
-                    ));
-                }
-                let amber = if self.theme.no_color { Color::Reset } else { Color::Rgb(229, 165, 75) };
-                left.push(Span::raw("   "));
-                left.push(Span::styled(
-                    chip,
-                    Style::default()
-                        .fg(amber)
-                        .bg(self.theme.surface_focus_bg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
         }
         if snap.last_error.is_some() {
             let prefix_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
@@ -6938,34 +7227,60 @@ impl App {
         let right = if self.updating {
             let sp = SPINNER[self.tick % SPINNER.len()];
             let pct = self.update_progress.lock().map(|p| p.0).unwrap_or(0);
-            Some(Span::styled(
+            Some(Line::from(Span::styled(
                 format!("{sp} Updating {pct:3}%  "),
                 Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-            ))
+            )))
         } else if self.is_busy() {
-            let sp = SPINNER[self.tick % SPINNER.len()];
             let media_dl = self
                 .active_remote_pull
                 .as_ref()
                 .map_or(false, |p| p.media_downloading.load(Ordering::Relaxed));
-            let remote_syncing = self
-                .active_remote_pull
-                .as_ref()
-                .map_or(false, |p| p.syncing.load(Ordering::Relaxed));
-            let lbl = self.pulling_label.as_deref().unwrap_or(if media_dl {
-                "Downloading media..."
-            } else if snap.syncing || remote_syncing {
-                "Syncing"
+            if let Some(ref lbl) = self.pulling_label {
+                let sp = SPINNER[self.tick % SPINNER.len()];
+                Some(Line::from(Span::styled(
+                    format!("{sp} {lbl}  "),
+                    Style::default().fg(self.theme.accent),
+                )))
+            } else if media_dl {
+                let sp = SPINNER[self.tick % SPINNER.len()];
+                Some(Line::from(Span::styled(
+                    format!("{sp} Downloading media...  "),
+                    Style::default().fg(self.theme.muted),
+                )))
             } else {
-                "Refreshing"
-            });
-            Some(Span::styled(format!("{sp} {lbl}  "), Style::default().fg(self.theme.accent)))
+                // Calm, subtle dim indicator only shown when a sync exceeds 800ms or user pressed refresh.
+                Some(Line::from(Span::styled(
+                    "↻ syncing  ",
+                    Style::default().fg(self.theme.muted).add_modifier(Modifier::DIM),
+                )))
+            }
+        } else if let Some(ref tag) = self.available_update {
+            // Sleek clickable update badge in top-right header when app is open.
+            let badge = format!(" ↑ {tag}  /update ");
+            let badge_w = badge.chars().count() as u16;
+            let bx = cols[1].x.saturating_add(cols[1].width.saturating_sub(badge_w.saturating_add(1)));
+            self.hits.buttons.push((
+                ActionBtn::RunUpdate,
+                Rect { x: bx, y: cols[1].y, width: badge_w.min(cols[1].width), height: 1 },
+            ));
+            let accent = if self.theme.no_color { Color::Reset } else { self.theme.accent };
+            Some(Line::from(vec![
+                Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(accent)
+                        .bg(self.theme.surface_focus_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ]))
         } else {
             None
         };
         f.render_widget(Paragraph::new(Line::from(left)), cols[0]);
         if let Some(r) = right {
-            f.render_widget(Paragraph::new(Line::from(r)).alignment(Alignment::Right), cols[1]);
+            f.render_widget(Paragraph::new(r).alignment(Alignment::Right), cols[1]);
         }
     }
 
@@ -7032,22 +7347,40 @@ impl App {
             .collect();
         f.render_widget(Paragraph::new(logo_lines), vchunks[1]);
 
-        let (sub_text, sub_style) = if let Some(ref tag) = self.available_update {
-            let amber = if self.theme.no_color { Color::Reset } else { Color::Rgb(229, 165, 75) };
-            (
-                format!("↑ update available: v{} -> {tag}  press Enter to update", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(amber).add_modifier(Modifier::BOLD),
-            )
+        if let Some(ref tag) = self.available_update {
+            let accent = if self.theme.no_color { Color::Reset } else { self.theme.accent };
+            let pill = format!(" ↑ Update available: {tag} — press Enter to update & restart ");
+            let pw = (pill.chars().count() as u16).min(area.width);
+            let px = area.x + area.width.saturating_sub(pw) / 2;
+            self.hits.buttons.push((
+                ActionBtn::RunUpdate,
+                Rect { x: px, y: vchunks[3].y, width: pw, height: 1 },
+            ));
+            f.render_widget(
+                Paragraph::new(
+                    Line::from(Span::styled(
+                        pill,
+                        Style::default()
+                            .fg(accent)
+                            .bg(self.theme.surface_focus_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .alignment(Alignment::Center),
+                ),
+                vchunks[3],
+            );
         } else {
-            (
-                "minimal experiment tracker for ML runs  v0.1".to_string(),
-                Style::default().fg(self.theme.muted),
-            )
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(sub_text, sub_style)).alignment(Alignment::Center)),
-            vchunks[3],
-        );
+            f.render_widget(
+                Paragraph::new(
+                    Line::from(Span::styled(
+                        format!("minimal experiment tracker for ML runs  v{}", env!("CARGO_PKG_VERSION")),
+                        Style::default().fg(self.theme.muted),
+                    ))
+                    .alignment(Alignment::Center),
+                ),
+                vchunks[3],
+            );
+        }
 
         let box_w = area.width.min(68);
         let box_x = area.x + area.width.saturating_sub(box_w) / 2;
@@ -7258,13 +7591,13 @@ impl App {
             .skip(offset)
             .take(list_h.max(1))
             .filter_map(|(disp_i, &orig_i)| self.runs.get(orig_i).map(|r| (disp_i, orig_i, r)))
-            .map(|(disp_i, orig_i, r)| {
+            .map(|(disp_i, _orig_i, r)| {
                 let active = disp_i == self.run_cursor && focused;
                 let ptr = if active { "▎ " } else { "  " };
                 let is_sel = self.selected.contains(&r.run_dir);
                 let is_foc = self.focused_run.as_deref() == Some(&r.run_dir);
                 let dimmed = has_filter && !is_sel;
-                let run_col = if dimmed { self.theme.muted } else { self.theme.series(orig_i) };
+                let run_col = if dimmed { self.theme.muted } else { self.theme.series(self.run_color_idx(&r.run_dir)) };
                 let (st_icon, st_col) = self.theme.status_badge(&r.status);
                 let st_col = if dimmed { self.theme.muted } else { st_col };
                 let name_st = if dimmed {
@@ -7459,20 +7792,27 @@ impl App {
             self.draw_empty_selection_wave(f, area);
             return;
         }
-        if self.plots.is_empty() {
+        self.clamp_visible_plot_focus();
+        let vis = self.visible_plot_indices();
+        if self.plots.is_empty() || vis.is_empty() {
+            let msg = if self.plots.is_empty() {
+                "Waiting for metrics..."
+            } else {
+                "No metrics for selected runs"
+            };
             let block = Block::default()
                 .title(Span::styled("  Plots  ", Style::default().fg(self.theme.muted)))
                 .borders(Borders::NONE)
                 .padding(Padding::new(2, 2, 1, 1))
                 .style(Style::default().bg(self.theme.surface_bg));
             f.render_widget(
-                Paragraph::new(Span::styled("Waiting for metrics...", Style::default().fg(self.theme.muted))).block(block),
+                Paragraph::new(Span::styled(msg, Style::default().fg(self.theme.muted))).block(block),
                 area,
             );
             return;
         }
         let gc = grid_cols.max(1);
-        let rows = build_grid_rows(&self.plots, &self.collapsed_sections, gc);
+        let rows = build_grid_rows_filtered(&self.plots, Some(&vis), &self.collapsed_sections, gc);
         let visible_card_rows = if area.height >= 26 { 2 } else { 1 };
         self.plot_visible_rows = visible_card_rows;
         let card_h: u16 = if visible_card_rows == 2 {
@@ -7887,13 +8227,13 @@ impl App {
         let marker = self.render_mode.chart_marker();
         let datasets: Vec<Dataset> = series
             .iter()
-            .enumerate()
-            .map(|(i, (name, pts))| {
+            .map(|(name, pts)| {
+                let cidx = self.run_color_idx(name);
                 Dataset::default()
                     .name(truncate(name, 14))
                     .marker(marker)
                     .graph_type(GraphType::Line)
-                    .style(Style::default().fg(self.theme.series(i)))
+                    .style(Style::default().fg(self.theme.series(cidx)))
                     .data(pts)
             })
             .collect();
@@ -8080,9 +8420,11 @@ impl App {
                 None
             }
         });
+        let color_indices: Vec<usize> = series.iter().map(|(id, _)| self.run_color_idx(id)).collect();
         self.kitty_plots.push(KittyPlot {
             rect: canvas_rect,
             series,
+            color_indices,
             bounds,
             bg_rgb,
             selection_norm,
@@ -8173,9 +8515,10 @@ impl App {
             let (x_min, x_max, y_min, y_max) = bounds;
             let mut leg_spans = vec![];
             for (i, (id, pts)) in series.iter().enumerate() {
+                let cidx = self.run_color_idx(id);
                 let ls = pts.last().map(|p| p.1).unwrap_or(f64::NAN);
-                let glyph = LineStyle::for_index(i, self.theme.palette.len()).legend_glyph();
-                leg_spans.push(Span::styled(format!("{glyph} "), Style::default().fg(self.theme.series(i))));
+                let glyph = LineStyle::for_index(cidx, self.theme.palette.len()).legend_glyph();
+                leg_spans.push(Span::styled(format!("{glyph} "), Style::default().fg(self.theme.series(cidx))));
                 leg_spans.push(Span::styled(format!("{} ", truncate(id, 14)), Style::default().fg(self.theme.fg)));
                 leg_spans.push(Span::styled(
                     format!("{}   ", fmt_num(ls)),
@@ -8216,13 +8559,13 @@ impl App {
                 let tick_st = Style::default().fg(self.theme.fg);
                 let datasets: Vec<Dataset> = series
                     .iter()
-                    .enumerate()
-                    .map(|(i, (name, pts))| {
+                    .map(|(name, pts)| {
+                        let cidx = self.run_color_idx(name);
                         Dataset::default()
                             .name(truncate(name, 16))
                             .marker(marker)
                             .graph_type(GraphType::Line)
-                            .style(Style::default().fg(self.theme.series(i)))
+                            .style(Style::default().fg(self.theme.series(cidx)))
                             .data(pts)
                     })
                     .collect();
@@ -8400,7 +8743,7 @@ impl App {
             let ptr = if active { "▎ " } else { "  " };
             let is_sel = self.selected.contains(&r.run_dir);
             let dimmed = has_filter && !is_sel;
-            let run_col = if dimmed { self.theme.muted } else { self.theme.series(orig_i) };
+            let run_col = if dimmed { self.theme.muted } else { self.theme.series(self.run_color_idx(&r.run_dir)) };
             let mut cm = BTreeMap::new();
             flatten_json(&r.config, "", &mut cm);
             let mut sm = BTreeMap::new();
@@ -8846,8 +9189,9 @@ impl App {
         }
         let mut lines = Vec::new();
         let mut hdr = vec![Span::styled(format!("{:<22}", "Key"), Style::default().fg(self.theme.muted))];
-        for (i, r) in runs.iter().enumerate() {
-            hdr.push(Span::styled(format!(" {:<16}", truncate(&r.id, 16)), Style::default().fg(self.theme.series(i))));
+        for r in &runs {
+            let cidx = self.run_color_idx(&r.run_dir);
+            hdr.push(Span::styled(format!(" {:<16}", truncate(&r.id, 16)), Style::default().fg(self.theme.series(cidx))));
         }
         lines.push(Line::from(hdr));
         for k in cfg_keys {
@@ -10320,6 +10664,7 @@ mod tests {
         let kp1 = KittyPlot {
             rect: Rect { x: 2, y: 2, width: 30, height: 10 },
             series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
+            color_indices: vec![],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: theme.surface_rgb,
             selection_norm: None,
@@ -10327,6 +10672,7 @@ mod tests {
         let kp2 = KittyPlot {
             rect: kp1.rect,
             series: kp1.series.clone(),
+            color_indices: vec![],
             bounds: kp1.bounds,
             bg_rgb: kp1.bg_rgb,
             selection_norm: Some((0.1, 0.1, 0.5, 0.5)),
@@ -10336,6 +10682,7 @@ mod tests {
             &[KittyPlot {
                 rect: Rect { x: 2, y: 2, width: 30, height: 10 },
                 series: vec![("r1".into(), vec![(0.0, 1.0), (1.0, 0.5)])],
+                color_indices: vec![],
                 bounds: (0.0, 1.0, 0.0, 1.0),
                 bg_rgb: theme.surface_rgb,
                 selection_norm: None,
@@ -10391,6 +10738,7 @@ mod tests {
         let kp = KittyPlot {
             rect: Rect { x: 0, y: 0, width: 10, height: 4 },
             series: vec![],
+            color_indices: vec![],
             bounds: (0.0, 1.0, 0.0, 1.0),
             bg_rgb: midnight.surface_focus_rgb,
             selection_norm: None,
@@ -10940,9 +11288,9 @@ mod tests {
 
     #[test]
     fn retina_cell_scaling_and_non_compounding_coverage() {
-        // 1x logical macOS cell dimensions are doubled preserving aspect ratio; native 2x stays 1:1.
-        assert_eq!(effective_retina_cell_px(9, 18), (18, 36));
-        assert_eq!(effective_retina_cell_px(10, 20), (20, 40));
+        // Exact 1:1 TIOCGWINSZ cell dimensions are preserved (NO blind 2x doubling on 1x external monitors).
+        assert_eq!(effective_retina_cell_px(9, 18), (9, 18));
+        assert_eq!(effective_retina_cell_px(10, 20), (10, 20));
         assert_eq!(effective_retina_cell_px(18, 36), (18, 36));
         assert_eq!(effective_retina_cell_px(14, 28), (14, 28));
 
@@ -10957,8 +11305,8 @@ mod tests {
         }
         let dense = vec![("r1".to_string(), dense_pts)];
         let bounds = (0.0, 1.0, 0.0, 1.0);
-        let px1 = render_rgba_plot_wh(100, 60, &single, bounds, (18, 18, 18), &theme, 0.85);
-        let px20 = render_rgba_plot_wh(100, 60, &dense, bounds, (18, 18, 18), &theme, 0.85);
+        let px1 = render_rgba_plot_wh(100, 60, &single, bounds, (18, 18, 18), &theme, 0.52);
+        let px20 = render_rgba_plot_wh(100, 60, &dense, bounds, (18, 18, 18), &theme, 0.52);
         // Check a column in the middle of the horizontal line across all rows: exact match!
         for y in 0..60 {
             let off = (y * 100 + 50) * 4;
@@ -11062,6 +11410,21 @@ mod tests {
         let dir = env::temp_dir().join(format!("tt-tui-secnav-{}", std::process::id()));
         let src = SourceManager::new_local(dir, None, 3);
         let mut app = App::new(src, None, UserConfig::default());
+        app.runs.push(RunInfo {
+            run_dir: "p/r0".into(),
+            project: "p".into(),
+            id: "r0".into(),
+            config: serde_json::json!({}),
+            tags: vec![],
+            summary: serde_json::json!({}),
+            metrics: vec!["train/loss".into(), "val/loss".into()],
+            media: vec![],
+            status: "running".into(),
+            attempts: 1,
+            created_ms: 1,
+            updated_ms: 1,
+        });
+        app.selected.insert("p/r0".into());
         app.plots = vec![
             PlotPane::new("train/loss".into(), XAxis::Step),
             PlotPane::new("val/loss".into(), XAxis::Step),
@@ -11143,5 +11506,148 @@ mod tests {
         // Ctrl+P always recalls
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert_eq!(app.cmd_buf, "/ema 0.9");
+    }
+
+    #[test]
+    fn terminal_resize_bounds_and_degenerate_plot_zoom_safety() {
+        // Tiny terminals trigger safe guard; viable terminals pass.
+        assert!(is_terminal_too_small(20, 10));
+        assert!(is_terminal_too_small(40, 7));
+        assert!(is_terminal_too_small(0, 0));
+        assert!(!is_terminal_too_small(24, 8));
+        assert!(!is_terminal_too_small(120, 40));
+
+        // Huge terminal (zoomed way out) caps Kitty pixel size <= 2400x1600 without zero/overflow.
+        let theme = ThemeColors::from_theme(&get_theme("midnight"), false);
+        let huge_kp = KittyPlot {
+            rect: Rect { x: 0, y: 0, width: 400, height: 150 },
+            series: vec![("r1".into(), vec![(0.0, 1.0), (10.0, 0.2)])],
+            color_indices: vec![0],
+            bounds: (0.0, 10.0, 0.0, 1.0),
+            bg_rgb: theme.surface_rgb,
+            selection_norm: None,
+        };
+        let (px_w, px_h, rgba) = render_rgba_plot(&huge_kp, &theme, (18, 36));
+        assert!(px_w >= 64 && px_w <= 2400);
+        assert!(px_h >= 48 && px_h <= 1600);
+        assert_eq!(rgba.len(), px_w * px_h * 4);
+
+        // Degenerate / NaN / Inf zoom ranges are rejected safely.
+        assert_eq!(sanitize_zoom_range(f64::NAN, 1.0), None);
+        assert_eq!(sanitize_zoom_range(0.0, f64::INFINITY), None);
+        assert_eq!(sanitize_zoom_range(5.0, 5.0), None);
+        assert_eq!(sanitize_zoom_range(5.0, 5.0 + 1e-12), None);
+        assert_eq!(sanitize_zoom_range(10.0, 2.0), Some((2.0, 10.0)));
+
+        // Degenerate bounds in render_rgba_plot_wh must not panic or divide by zero.
+        let flat = render_rgba_plot_wh(64, 48, &huge_kp.series, (1.0, 1.0, 0.0, 0.0), (18, 18, 18), &theme, 0.52);
+        assert_eq!(flat.len(), 64 * 48 * 4);
+    }
+
+    #[test]
+    fn persistent_run_color_map_survives_live_resorts_and_new_runs() {
+        let dir = env::temp_dir().join(format!("tt-tui-colors-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        let mk = |id: &str, created_ms: u64, updated_ms: u64| RunInfo {
+            run_dir: format!("p/{id}"),
+            project: "p".into(),
+            id: id.into(),
+            config: serde_json::json!({}),
+            tags: vec![],
+            summary: serde_json::json!({}),
+            metrics: vec!["loss".into()],
+            media: vec![],
+            status: "running".into(),
+            attempts: 1,
+            created_ms,
+            updated_ms,
+        };
+        app.runs = vec![mk("b", 200, 300), mk("a", 100, 200)];
+        app.assign_run_colors();
+        // Deterministic by created_ms: "a" (100) -> 0, "b" (200) -> 1
+        assert_eq!(app.run_color_idx("p/a"), 0);
+        assert_eq!(app.run_color_idx("p/b"), 1);
+
+        // Live update re-sorts runs and adds a new run "c" at index 0
+        app.runs = vec![mk("c", 300, 999), mk("a", 100, 500), mk("b", 200, 400)];
+        app.assign_run_colors();
+        assert_eq!(app.run_color_idx("p/a"), 0);
+        assert_eq!(app.run_color_idx("p/b"), 1);
+        assert_eq!(app.run_color_idx("p/c"), 2);
+    }
+
+    #[test]
+    fn unselecting_run_hides_exclusive_metrics_and_sections() {
+        let dir = env::temp_dir().join(format!("tt-tui-hide-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+        let mk = |id: &str, metrics: &[&str]| RunInfo {
+            run_dir: format!("p/{id}"),
+            project: "p".into(),
+            id: id.into(),
+            config: serde_json::json!({}),
+            tags: vec![],
+            summary: serde_json::json!({}),
+            metrics: metrics.iter().map(|s| s.to_string()).collect(),
+            media: vec![],
+            status: "finished".into(),
+            attempts: 1,
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        app.runs = vec![
+            mk("r1", &["train/loss"]),
+            mk("r2", &["train/loss", "eval/fid"]),
+        ];
+        app.selected.insert("p/r1".into());
+        app.selected.insert("p/r2".into());
+        app.sync_plots();
+
+        let vis_both = app.visible_plot_indices();
+        let secs_both: Vec<String> = group_plot_sections_filtered(&app.plots, Some(&vis_both))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(secs_both, vec!["train", "eval"]);
+
+        // Hide r2 -> exclusive metric eval/fid and the entire "eval" section disappear.
+        app.selected.remove("p/r2");
+        app.clamp_visible_plot_focus();
+        let vis_r1 = app.visible_plot_indices();
+        let secs_r1: Vec<String> = group_plot_sections_filtered(&app.plots, Some(&vis_r1))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(secs_r1, vec!["train"]);
+        assert_eq!(vis_r1.len(), 1);
+
+        // Hide r1 too -> 0 visible panels.
+        app.selected.remove("p/r1");
+        app.clamp_visible_plot_focus();
+        assert!(app.visible_plot_indices().is_empty());
+    }
+
+    #[test]
+    fn refresh_indicator_grace_delay_and_semver_update_check() {
+        // Under 800ms grace threshold, routine background refresh stays completely silent.
+        assert!(!should_show_sync_indicator(None, false, false, false));
+        assert!(!should_show_sync_indicator(Some(0), false, false, false));
+        assert!(!should_show_sync_indicator(Some(799), false, false, false));
+        // At/above 800ms, or explicit manual refresh / remote pull / video load -> shown.
+        assert!(should_show_sync_indicator(Some(800), false, false, false));
+        assert!(should_show_sync_indicator(Some(10), true, false, false));
+        assert!(should_show_sync_indicator(None, false, true, false));
+        assert!(should_show_sync_indicator(None, false, false, true));
+
+        // Semver update comparison.
+        assert!(is_newer_version("v0.1.3", "0.1.2"));
+        assert!(is_newer_version("v0.2.0", "v0.1.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("v0.1.3", "0.1.3-rc1"));
+        assert!(!is_newer_version("v0.1.2", "0.1.2"));
+        assert!(!is_newer_version("v0.1.1", "0.1.2"));
+        assert!(!is_newer_version("v0.1.3-rc1", "0.1.3"));
+        assert!(!is_newer_version("invalid", "0.1.2"));
     }
 }
