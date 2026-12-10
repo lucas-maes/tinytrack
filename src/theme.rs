@@ -131,6 +131,8 @@ pub struct UserConfig {
     pub render: Option<String>,
     #[serde(default)]
     pub recent_sources: Vec<RecentSource>,
+    #[serde(default)]
+    pub cmd_history: Vec<String>,
 }
 
 impl Default for UserConfig {
@@ -145,6 +147,7 @@ impl Default for UserConfig {
             sync_media: None,
             render: None,
             recent_sources: Vec::new(),
+            cmd_history: Vec::new(),
         }
     }
 }
@@ -165,6 +168,19 @@ pub fn record_recent_entry(
     cfg.recent_sources.retain(|r| r != &entry);
     cfg.recent_sources.insert(0, entry);
     cfg.recent_sources.truncate(8);
+}
+
+/// Append a submitted slash command to the shell-style history (oldest first,
+/// duplicates moved to the end, capped at 200 entries).
+pub fn record_cmd_history(cfg: &mut UserConfig, cmd: &str) {
+    let cmd = cmd.trim();
+    if cmd.is_empty() || cmd == "/" {
+        return;
+    }
+    cfg.cmd_history.retain(|c| c != cmd);
+    cfg.cmd_history.push(cmd.to_string());
+    let excess = cfg.cmd_history.len().saturating_sub(200);
+    cfg.cmd_history.drain(..excess);
 }
 
 pub fn record_recent_source(cfg: &mut UserConfig, dir: String, ssh: Option<String>) {
