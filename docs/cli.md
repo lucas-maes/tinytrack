@@ -49,6 +49,7 @@ Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--te
 - `z` / `Z` — Fold/unfold the focused metric subsection (`Z` folds/unfolds all; headers show `click / [z] fold`)
 - `m` — Toggle mouse capture off/on to drag-select and copy text natively (or hold `Shift`/`Option` while dragging)
 - `/` — Focus the bottom slash-command prompt with **inline ghost-text autocomplete** (`Tab` or `→` accepts; live preview for `/theme` and `/palette`)
+- `↑` / `↓` (or `Ctrl+P` / `Ctrl+N`) in the command bar — Recall previous / next commands like a shell. History persists across sessions in `config.json` (last 200, deduplicated) and is prefix-filtered: type `/th` then `↑` to cycle only through past `/theme …` commands. While the autocomplete list has a lower entry selected, `↑` keeps moving the selection first.
 
 ### Slash Commands
 
