@@ -426,6 +426,7 @@ pub fn convert_table_to_runs(
             steps,
             Vec::new(),
             None,
+            None,
         )?;
     }
 
@@ -724,6 +725,102 @@ fn extract_wandb_media_paths(val: &Value) -> Vec<String> {
     paths
 }
 
+/// Parse an ISO-8601 UTC/offset timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]`)
+/// into Unix epoch milliseconds without external crates.
+pub(crate) fn parse_iso8601_ms(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.len() < 19 {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = t[0..4].parse().ok()?;
+    let month: u32 = t[5..7].parse().ok()?;
+    let day: u32 = t[8..10].parse().ok()?;
+    let hour: i64 = t[11..13].parse().ok()?;
+    let min: i64 = t[14..16].parse().ok()?;
+    let sec: i64 = t[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &t[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        rest = &after_dot[digits.len()..];
+        if !digits.is_empty() {
+            let mut padded = digits;
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            millis = padded[..3].parse().unwrap_or(0);
+        }
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        sign * (oh * 3600 + om * 60)
+    } else {
+        0
+    };
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
+    if total_secs < 0 {
+        return None;
+    }
+    Some((total_secs as u64).saturating_mul(1000).saturating_add(millis as u64))
+}
+
+pub(crate) fn parse_timestamp_ms(val: &Value) -> Option<u64> {
+    match val {
+        Value::String(s) => {
+            if let Ok(n) = s.trim().parse::<u64>() {
+                Some(if n < 1_000_000_000_000 { n.saturating_mul(1000) } else { n })
+            } else {
+                parse_iso8601_ms(s)
+            }
+        }
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            if !f.is_finite() || f <= 0.0 {
+                return None;
+            }
+            Some(if f < 1e12 { (f * 1000.0) as u64 } else { f as u64 })
+        }
+        _ => None,
+    }
+}
+
+fn earliest_path_time_ms(paths: &[PathBuf]) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for p in paths {
+        if let Ok(meta) = fs::metadata(p) {
+            let t = meta.created().ok().or_else(|| meta.modified().ok());
+            if let Some(Ok(dur)) = t.map(|st| st.duration_since(std::time::UNIX_EPOCH)) {
+                let ms = dur.as_millis() as u64;
+                best = Some(best.map_or(ms, |b| b.min(ms)));
+            }
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_imported_run(
     out_dir: &Path,
@@ -736,11 +833,13 @@ fn write_imported_run(
     steps: BTreeMap<u64, Vec<(String, f64)>>,
     media: Vec<(u64, String, String, Vec<u8>)>,
     key: Option<MasterKey>,
+    created_ms: Option<u64>,
 ) -> io::Result<String> {
     // Replace existing r0000_a*.bin shards in-place so repeated re-imports/polls
     // never accumulate r0000_a0001.bin, r0000_a0002.bin, ... bloat on disk.
     let expected_dir = expected_run_dir_name(&project, &run_id, key.as_ref());
-    let events_dir = out_dir.join(&expected_dir).join("events");
+    let run_dir_path = out_dir.join(&expected_dir);
+    let events_dir = run_dir_path.join("events");
     if let Ok(entries) = fs::read_dir(&events_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -748,6 +847,24 @@ fn write_imported_run(
             if s.starts_with("r0000_a") && s.ends_with(".bin") {
                 let _ = fs::remove_file(entry.path());
             }
+        }
+    }
+    // On first import, seed meta.enc with the run's true creation timestamp (e.g. W&B createdAt
+    // or TensorBoard file time). If meta.enc already exists, preserve its original created_ms!
+    let meta_path = run_dir_path.join("meta.enc");
+    if let Some(ts) = created_ms {
+        if !meta_path.exists() {
+            fs::create_dir_all(&run_dir_path)?;
+            let meta = crate::format::RunMeta {
+                project: project.clone(),
+                id: run_id.clone(),
+                config: config.clone(),
+                tags: tags.clone(),
+                created_ms: ts,
+            };
+            let json = serde_json::to_vec(&meta)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            fs::write(&meta_path, crate::crypto::seal_blob(key.as_ref(), &json)?)?;
         }
     }
     let writer = RunWriter::open(WriterConfig {
@@ -894,14 +1011,14 @@ pub fn pull_wandb_with_opts(
         (
             "query($entity: String!, $project: String!, $run: String!) { \
              project(name: $project, entityName: $entity) { \
-             run(name: $run) { name displayName state tags config summaryMetrics history(samples: 2000) } } }",
+             run(name: $run) { name displayName state tags createdAt config summaryMetrics history(samples: 2000) } } }",
             serde_json::json!({ "entity": r.entity, "project": r.project, "run": run_name }),
         )
     } else {
         (
             "query($entity: String!, $project: String!) { \
              project(name: $project, entityName: $entity) { \
-             runs(first: 20) { edges { node { name displayName state tags config summaryMetrics history(samples: 2000) } } } } }",
+             runs(first: 20) { edges { node { name displayName state tags createdAt config summaryMetrics history(samples: 2000) } } } } }",
             serde_json::json!({ "entity": r.entity, "project": r.project }),
         )
     };
@@ -1087,6 +1204,7 @@ pub fn pull_wandb_with_opts(
             }
         }
 
+        let created_ms = node.get("createdAt").and_then(parse_timestamp_ms);
         let dir_name = write_imported_run(
             out_dir,
             project_name.clone(),
@@ -1098,6 +1216,7 @@ pub fn pull_wandb_with_opts(
             steps,
             media_items,
             key.clone(),
+            created_ms,
         )?;
         imported.push(dir_name);
     }
@@ -1220,6 +1339,11 @@ pub fn pull_swanlab(
             }
         }
 
+        let created_ms = node
+            .get("createdAt")
+            .or_else(|| node.get("createTime"))
+            .or_else(|| node.get("created_at"))
+            .and_then(parse_timestamp_ms);
         let dir_name = write_imported_run(
             out_dir,
             project_name.clone(),
@@ -1231,6 +1355,7 @@ pub fn pull_swanlab(
             steps,
             Vec::new(),
             key.clone(),
+            created_ms,
         )?;
         imported.push(dir_name);
     }
@@ -1728,6 +1853,12 @@ fn convert_single_wandb_dir(
         }
     }
 
+    let wb_created_ms = fs::read_to_string(files_dir.join("wandb-metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("startedAt").and_then(parse_timestamp_ms))
+        .or_else(|| earliest_path_time_ms(&[run_path.to_path_buf()]));
+
     let dir_name = write_imported_run(
         out_dir,
         project,
@@ -1739,6 +1870,7 @@ fn convert_single_wandb_dir(
         bin_data.steps,
         media_items,
         key,
+        wb_created_ms,
     )?;
     write_import_stamp(out_dir, &dir_name, &stamp);
     Ok(dir_name)
@@ -2136,6 +2268,7 @@ pub fn convert_tensorboard_dir(
         let mut steps = BTreeMap::new();
         let mut media = Vec::new();
         parse_tfevents_file(src, &mut steps, &mut media)?;
+        let tb_created_ms = earliest_path_time_ms(&[src.to_path_buf()]);
         let dir_name = write_imported_run(
             out_dir,
             "tensorboard".to_string(),
@@ -2147,6 +2280,7 @@ pub fn convert_tensorboard_dir(
             steps,
             media,
             key,
+            tb_created_ms,
         )?;
         write_import_stamp(out_dir, &dir_name, &stamp);
         return Ok(vec![dir_name]);
@@ -2182,6 +2316,7 @@ pub fn convert_tensorboard_dir(
             let _ = parse_tfevents_file(f, &mut steps, &mut media);
         }
 
+        let tb_created_ms = earliest_path_time_ms(&files);
         let dir_name = write_imported_run(
             out_dir,
             "tensorboard".to_string(),
@@ -2193,6 +2328,7 @@ pub fn convert_tensorboard_dir(
             steps,
             media,
             key.clone(),
+            tb_created_ms,
         )?;
         write_import_stamp(out_dir, &dir_name, &stamp);
         imported.push(dir_name);
@@ -2719,6 +2855,67 @@ machine api.wandb.ai
         store.refresh().unwrap();
         let pts = store.query_series(&[first[0].clone()], "train/loss", 100, 0.0, false);
         assert_eq!(pts[&first[0]].len(), 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn imported_run_preserves_created_ms_and_parses_iso8601() {
+        // 1970-01-01T00:00:00Z -> 0
+        assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00Z"), Some(0));
+        // 2024-03-01T00:00:00Z (leap year) -> 1709251200000
+        assert_eq!(parse_iso8601_ms("2024-03-01T00:00:00Z"), Some(1_709_251_200_000));
+        // Fractional millis + timezone offset (+02:00)
+        assert_eq!(
+            parse_iso8601_ms("2024-03-01T02:00:00.500+02:00"),
+            Some(1_709_251_200_500)
+        );
+        // Unix seconds vs milliseconds JSON numbers
+        assert_eq!(parse_timestamp_ms(&serde_json::json!(1_709_251_200)), Some(1_709_251_200_000));
+        assert_eq!(parse_timestamp_ms(&serde_json::json!(1_709_251_200_123u64)), Some(1_709_251_200_123));
+
+        // First import sets created_ms; re-importing later preserves the original created_ms
+        let base = env::temp_dir().join(format!("tinytrack-created-ms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut steps = BTreeMap::new();
+        steps.insert(1, vec![("train/loss".to_string(), 2.0)]);
+        let orig_ts = 1_700_000_000_000u64;
+        write_imported_run(
+            &base,
+            "wandb/a/p".to_string(),
+            "exp-1".to_string(),
+            Value::Object(Map::new()),
+            Vec::new(),
+            Value::Object(Map::new()),
+            LifecycleState::Finished,
+            steps.clone(),
+            Vec::new(),
+            None,
+            Some(orig_ts),
+        )
+        .unwrap();
+
+        steps.insert(2, vec![("train/loss".to_string(), 1.5)]);
+        write_imported_run(
+            &base,
+            "wandb/a/p".to_string(),
+            "exp-1".to_string(),
+            Value::Object(Map::new()),
+            Vec::new(),
+            Value::Object(Map::new()),
+            LifecycleState::Finished,
+            steps,
+            Vec::new(),
+            None,
+            Some(orig_ts + 999_999),
+        )
+        .unwrap();
+
+        let mut store = crate::reader::Store::new(base.clone(), None);
+        store.refresh().unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].created_ms, orig_ts);
 
         let _ = fs::remove_dir_all(&base);
     }

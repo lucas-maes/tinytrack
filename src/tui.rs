@@ -3560,6 +3560,12 @@ impl App {
         self.series_cache.borrow_mut().clear();
     }
 
+    /// Sort `self.runs` strictly by creation time: newest at top (index 0), oldest at bottom,
+    /// with deterministic tie-breaker on `(id, run_dir)`. Never sorts by `updated_ms`/mtime.
+    fn sort_runs_by_created(&mut self) {
+        sort_runs_newest_first(&mut self.runs);
+    }
+
     /// Assign persistent deterministic palette indices to newly discovered runs,
     /// sorted by `(created_ms, run_dir)`. Existing runs NEVER change color on live updates.
     fn assign_run_colors(&mut self) {
@@ -3835,6 +3841,7 @@ impl App {
                 self.run_cursor = 0;
                 self.run_scroll = 0;
                 self.runs = cached_runs;
+                self.sort_runs_by_created();
                 self.assign_run_colors();
                 self.bump_data_rev();
                 self.auto_select_new_runs();
@@ -4154,6 +4161,7 @@ impl App {
             if let Ok(runs) = rx.try_recv() {
                 let had_runs = !self.runs.is_empty();
                 self.runs = runs;
+                self.sort_runs_by_created();
                 self.assign_run_colors();
                 self.bump_data_rev();
                 self.auto_select_new_runs();
@@ -4251,6 +4259,7 @@ impl App {
                             let _ = s.refresh();
                             self.runs = s.list_runs();
                         }
+                        self.sort_runs_by_created();
                         self.assign_run_colors();
                         self.bump_data_rev();
                         self.auto_select_new_runs();
@@ -10782,6 +10791,15 @@ fn mime_to_ext(mime: &str) -> &'static str {
     }
 }
 
+pub(crate) fn sort_runs_newest_first(runs: &mut [RunInfo]) {
+    runs.sort_by(|a, b| {
+        b.created_ms
+            .cmp(&a.created_ms)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.run_dir.cmp(&b.run_dir))
+    });
+}
+
 pub(crate) fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
     crate::import::import_cache_dir(provider, spec)
 }
@@ -12332,5 +12350,37 @@ mod tests {
         let thin_px = count_painted(&rgba_thin);
         let thick_px = count_painted(&rgba_thick);
         assert!(thin_px >= 1 && thick_px > thin_px, "expected thick ({thick_px}) > thin ({thin_px})");
+    }
+
+    #[test]
+    fn runs_sorted_newest_top_oldest_bottom_and_stable_on_live_update() {
+        let mk = |id: &str, created_ms: u64, updated_ms: u64| RunInfo {
+            run_dir: format!("p/{id}"),
+            project: "p".into(),
+            id: id.into(),
+            config: serde_json::json!({}),
+            tags: vec![],
+            summary: serde_json::json!({}),
+            metrics: vec!["loss".into()],
+            media: vec![],
+            status: "running".into(),
+            attempts: 1,
+            created_ms,
+            updated_ms,
+        };
+        let mut runs = vec![
+            mk("old-run", 1_000, 9_999),
+            mk("new-run", 3_000, 3_050),
+            mk("mid-run", 2_000, 5_000),
+        ];
+        sort_runs_newest_first(&mut runs);
+        let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["new-run", "mid-run", "old-run"]);
+
+        // Live update: old-run logs new steps and jumps to the largest updated_ms — order must NOT change.
+        runs[2].updated_ms = 999_999;
+        sort_runs_newest_first(&mut runs);
+        let ids_after: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["new-run", "mid-run", "old-run"]);
     }
 }
