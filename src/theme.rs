@@ -129,6 +129,8 @@ pub struct UserConfig {
     pub sync_media: Option<bool>,
     #[serde(default)]
     pub render: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
     #[serde(default)]
     pub recent_sources: Vec<RecentSource>,
     #[serde(default)]
@@ -146,6 +148,7 @@ impl Default for UserConfig {
             vim_keys: false,
             sync_media: None,
             render: None,
+            cache_dir: None,
             recent_sources: Vec::new(),
             cmd_history: Vec::new(),
         }
@@ -473,6 +476,60 @@ pub fn themes_dir() -> PathBuf {
 
 pub fn keybindings_path() -> PathBuf {
     config_dir().join("keybindings.toml")
+}
+
+fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h).join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(h);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Resolve the unified tinytrack cache root directory with precedence:
+/// 1. `TINYTRACK_CACHE_DIR` env var (non-empty)
+/// 2. `UserConfig.cache_dir` (non-empty)
+/// 3. `$XDG_CACHE_HOME/tinytrack` (non-empty)
+/// 4. `$HOME/.cache/tinytrack` (fallback `/tmp/tinytrack-cache`)
+pub fn resolve_cache_root_dir(
+    env_override: Option<&str>,
+    cfg_override: Option<&str>,
+    xdg_cache: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(v) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_with_home(v, home);
+    }
+    if let Some(v) = cfg_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_with_home(v, home);
+    }
+    if let Some(xdg) = xdg_cache.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_with_home(xdg, home).join("tinytrack");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".cache").join("tinytrack");
+    }
+    env::temp_dir().join("tinytrack-cache")
+}
+
+/// Unified cache root directory for imports, SSH sync, and ad-hoc table views.
+pub fn cache_root_dir() -> PathBuf {
+    let env_val = env::var("TINYTRACK_CACHE_DIR").ok();
+    let cfg_val = load_config().cache_dir;
+    let xdg_val = env::var("XDG_CACHE_HOME").ok();
+    let home_val = env::var("HOME").ok();
+    resolve_cache_root_dir(
+        env_val.as_deref(),
+        cfg_val.as_deref(),
+        xdg_val.as_deref(),
+        home_val.as_deref(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1092,5 +1149,40 @@ palette = [
         assert_eq!(parsed.quit, 'Q');
         assert_eq!(parsed.xaxis, def.xaxis);
         assert_eq!(parsed.refresh, def.refresh);
+    }
+
+    #[test]
+    fn cache_root_dir_precedence_and_tilde_expansion() {
+        let home = Some("/Users/alice");
+        // 1. TINYTRACK_CACHE_DIR beats UserConfig.cache_dir, XDG_CACHE_HOME, and HOME
+        assert_eq!(
+            resolve_cache_root_dir(
+                Some("~/fast-cache/tt"),
+                Some("/mnt/cfg-cache"),
+                Some("/mnt/xdg"),
+                home,
+            ),
+            PathBuf::from("/Users/alice/fast-cache/tt")
+        );
+        // 2. UserConfig.cache_dir beats XDG_CACHE_HOME and HOME (with ~/ expansion)
+        assert_eq!(
+            resolve_cache_root_dir(None, Some("~/custom-tt"), Some("/mnt/xdg"), home),
+            PathBuf::from("/Users/alice/custom-tt")
+        );
+        // 3. XDG_CACHE_HOME beats default HOME/.cache/tinytrack
+        assert_eq!(
+            resolve_cache_root_dir(Some("  "), None, Some("/var/cache"), home),
+            PathBuf::from("/var/cache/tinytrack")
+        );
+        // 4. Default HOME/.cache/tinytrack
+        assert_eq!(
+            resolve_cache_root_dir(None, None, None, home),
+            PathBuf::from("/Users/alice/.cache/tinytrack")
+        );
+        // 5. Fallback when HOME is unset
+        assert_eq!(
+            resolve_cache_root_dir(None, None, None, None),
+            env::temp_dir().join("tinytrack-cache")
+        );
     }
 }

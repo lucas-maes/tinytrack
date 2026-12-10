@@ -138,7 +138,7 @@ See [Distributed Training](distributed.md) for `torchrun`, SLURM, and OpenMPI en
 
 ## Importing Existing W&B, TensorBoard & SwanLab Runs
 
-Pull or convert existing runs from **Weights & Biases** (online API or offline `.wandb` LevelDB/protobuf + media), **TensorBoard** (`.tfevents` scalars + images), or **SwanLab** into isolated local cache (`~/.cache/tinytrack/imports/`, never cluttering your local `./runs` unless `--dir` is passed):
+Pull or convert existing runs from **Weights & Biases** (online API or offline `.wandb` LevelDB/protobuf + media), **TensorBoard** (`.tfevents` scalars + images), or **SwanLab** into a canonical, incrementally reused local cache (`~/.cache/tinytrack/imports/` by default — override via `--cache-dir <path>`, `TINYTRACK_CACHE_DIR`, `tt cache <path>`, or in-TUI `/cache <path>`, never cluttering `./runs` unless `--dir` is passed):
 
 ```bash
 # TensorBoard .tfevents (single file or recursive logdir tree — pure Rust, zero TensorFlow dep)

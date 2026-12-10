@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{env, fs, io, thread};
+use std::{fs, io, thread};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SshTarget {
@@ -390,12 +390,7 @@ fn make_cache_dir(host: &str, remote_dir: &str) -> Result<PathBuf, String> {
     let norm_dir = normalize_remote_dir(remote_dir);
     let hash = blake3::hash(format!("{norm_host}:{norm_dir}").as_bytes());
     let hex = hex_encode(&hash.as_bytes()[..8]);
-    let base = env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("ssh"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/tinytrack-ssh"));
-    Ok(base.join(hex))
+    Ok(crate::theme::cache_root_dir().join("ssh").join(hex))
 }
 
 /// Deterministic canonical cache directory for an SSH source (`~/.cache/tinytrack/ssh/<hash16>/`).

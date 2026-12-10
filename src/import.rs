@@ -85,15 +85,10 @@ pub fn import_cache_dir(provider: &str, spec: &str) -> PathBuf {
         h = h.wrapping_mul(0x100000001b3);
     }
     let hex = format!("{h:016x}");
-    let base = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("imports"))
-        .unwrap_or_else(|| env::temp_dir().join("tinytrack-imports"));
-    base.join(hex)
+    crate::theme::cache_root_dir().join("imports").join(hex)
 }
 
-/// Deterministic per-table cache directory under `~/.cache/tinytrack/views/<hash>/`
-/// (fallback: `$TMPDIR/tinytrack-views/<hash>/`) for `tt view`.
+/// Deterministic per-table cache directory under `<cache_root>/views/<hash>/` for `tt view`.
 pub fn view_cache_dir(label: &str) -> PathBuf {
     let norm = if label.trim() == "stdin" {
         "stdin".to_string()
@@ -106,11 +101,7 @@ pub fn view_cache_dir(label: &str) -> PathBuf {
         h = h.wrapping_mul(0x100000001b3);
     }
     let hex = format!("{h:016x}");
-    let base = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("tinytrack").join("views"))
-        .unwrap_or_else(|| env::temp_dir().join("tinytrack-views"));
-    base.join(hex)
+    crate::theme::cache_root_dir().join("views").join(hex)
 }
 
 fn collect_stamp_files(path: &Path, depth: u8, out: &mut Vec<PathBuf>) {

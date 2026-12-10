@@ -2053,7 +2053,38 @@ fn cmd_config() -> Result<(), String> {
     println!("show_preempted {}", cfg.show_preempted);
     println!("vim_keys       {}", cfg.vim_keys);
     println!("themes_dir     {}", crate::theme::themes_dir().display());
+    println!("cache_dir      {}", crate::theme::cache_root_dir().display());
     println!("keybindings    {}", crate::theme::keybindings_path().display());
+    Ok(())
+}
+
+fn cmd_cache(args: &[String]) -> Result<(), String> {
+    let mut cfg = crate::theme::load_config();
+    let Some(arg) = args.first().map(String::as_str) else {
+        let active = crate::theme::cache_root_dir();
+        let source = if env::var("TINYTRACK_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+        {
+            "TINYTRACK_CACHE_DIR"
+        } else if cfg.cache_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            "config"
+        } else {
+            "default"
+        };
+        println!("{} ({})", active.display(), source);
+        return Ok(());
+    };
+    if matches!(arg.to_ascii_lowercase().as_str(), "default" | "reset" | "clear" | "none") {
+        cfg.cache_dir = None;
+        crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+        println!("Reset cache_dir to default: {}", crate::theme::cache_root_dir().display());
+    } else {
+        cfg.cache_dir = Some(arg.to_string());
+        crate::theme::save_config(&cfg).map_err(|e| format!("failed to save config: {e}"))?;
+        println!("Set cache_dir = {}", crate::theme::cache_root_dir().display());
+    }
     Ok(())
 }
 
@@ -2144,7 +2175,7 @@ fn cmd_rate(args: &[String]) -> Result<(), String> {
 
 fn cmd_set(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted> <value>".into());
+        return Err("usage: tinytrack set <theme|ema|sync_secs|show_preempted|vim_keys|cache_dir> <value>".into());
     }
     let key = args[0].as_str();
     let val = args[1].as_str();
@@ -2173,6 +2204,13 @@ fn cmd_set(args: &[String]) -> Result<(), String> {
         }
         "vim_keys" => {
             cfg.vim_keys = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        "cache_dir" => {
+            if matches!(val.to_ascii_lowercase().as_str(), "default" | "reset" | "clear" | "none") {
+                cfg.cache_dir = None;
+            } else {
+                cfg.cache_dir = Some(val.to_string());
+            }
         }
         other => {
             return Err(format!(
@@ -2519,14 +2557,46 @@ fn usage() {
            wandb|swanlab|tensorboard|tb <spec|url|local_path> [--dir PATH]\n\
            ssh <spec> [--dir PATH] [--sync-secs 3]\n\
            dir <path> [--sync-secs 3]\n\
-           theme [name | new <name> [--json|--toml]] | palette [name] | keys [init] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
+           theme [name | new <name> [--json|--toml]] | palette [name] | keys [init] | cache [path|reset] | vim [on|off] | config | set <key> <value> | rate <secs|off>\n\
            update [--main] [--verbose] | keygen [--out PATH] [--force]\n\
          \n\
-         Environment: TINYTRACK_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
+         Global options: --cache-dir PATH\n\
+         Environment: TINYTRACK_DIR, TINYTRACK_CACHE_DIR, TINYTRACK_KEY_FILE, TINYTRACK_KEY, NO_COLOR"
     );
 }
 
+fn strip_global_cache_dir(args: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        out.push(first.clone());
+    }
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--cache-dir" {
+            i += 1;
+            let val = args.get(i).ok_or("--cache-dir requires a path")?;
+            env::set_var("TINYTRACK_CACHE_DIR", expand_tilde(val));
+        } else if let Some(val) = args[i].strip_prefix("--cache-dir=") {
+            if val.trim().is_empty() {
+                return Err("--cache-dir requires a path".to_string());
+            }
+            env::set_var("TINYTRACK_CACHE_DIR", expand_tilde(val));
+        } else {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 pub fn main_with_args(args: &[String]) -> i32 {
+    let args = match strip_global_cache_dir(args) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 1;
+        }
+    };
     let res: Result<(), String> = match args.get(1).map(String::as_str) {
         None => cmd_tui(&[]),
         Some("-h" | "--help" | "help") => {
@@ -2555,6 +2625,7 @@ pub fn main_with_args(args: &[String]) -> i32 {
         Some("theme") => cmd_theme(&args[2..]),
         Some("palette") => cmd_palette(&args[2..]),
         Some("keys" | "keybindings") => cmd_keys(&args[2..]),
+        Some("cache") => cmd_cache(&args[2..]),
         Some("vim") => cmd_vim(&args[2..]),
         Some("config") => cmd_config(),
         Some("set") => cmd_set(&args[2..]),

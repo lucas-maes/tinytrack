@@ -86,6 +86,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/config", "Show persisted options & themes dir"),
     ("/keys", "Customize keybindings: /keys [init|reload]"),
     ("/set", "Persist option: /set <key> <val>"),
+    ("/cache", "Show or set cache directory: /cache [path|reset]"),
     ("/ssh", "Sync remote dir: /ssh <spec>"),
     ("/dir", "Switch local dir: /dir <path>"),
     ("/wandb", "Pull W&B runs: /wandb <spec|url|dir>"),
@@ -573,6 +574,7 @@ pub(crate) enum SlashCmd {
     Config,
     Keys(Option<String>),
     Set { key: String, val: String },
+    Cache(Option<String>),
     Ssh(String),
     Dir(String),
     Wandb(String),
@@ -701,6 +703,13 @@ pub(crate) fn parse_slash_command(input: &str) -> Result<SlashCmd, String> {
                 Ok(SlashCmd::Set { key: key.to_ascii_lowercase(), val: val.into() })
             }
         }
+        "cache" | "cache_dir" | "cache-dir" => {
+            if rest.is_empty() {
+                Ok(SlashCmd::Cache(None))
+            } else {
+                Ok(SlashCmd::Cache(Some(rest.into())))
+            }
+        }
         "ssh" => {
             if rest.is_empty() { Err("usage: /ssh <user@host:/path>".into()) } else { Ok(SlashCmd::Ssh(rest.into())) }
         }
@@ -781,6 +790,7 @@ fn cmd_takes_args(cmd: &str) -> bool {
             | "/theme"
             | "/palette"
             | "/set"
+            | "/cache"
             | "/ssh"
             | "/dir"
             | "/wandb"
@@ -1055,7 +1065,7 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             }
             v.extend([
                 "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette",
-                "/vim", "/config", "/keys", "/set", "/rate", "/error", "/mouse", "/update", "/help",
+                "/vim", "/config", "/keys", "/set", "/cache", "/rate", "/error", "/mouse", "/update", "/help",
                 "/quit",
             ]);
             v
@@ -1064,14 +1074,14 @@ pub(crate) fn allowed_commands(ctx: CmdContext) -> Vec<(&'static str, &'static s
             "/filter", "/table", "/show", "/plot", "/diff", "/media", "/newplot", "/fold", "/unfold",
             "/delete", "/ema", "/preempted", "/render", "/refresh", "/rate", "/error", "/ls",
             "/dir", "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/theme", "/palette", "/vim",
-            "/config", "/keys", "/set", "/mouse", "/update", "/help", "/quit",
+            "/config", "/keys", "/set", "/cache", "/mouse", "/update", "/help", "/quit",
         ],
         CmdContext::WorkspacePlot => COMMANDS.iter().map(|(c, _)| *c).collect(),
         CmdContext::Fullscreen => vec![
             "/ema", "/xaxis", "/yaxis", "/xrange", "/yrange", "/rename", "/export", "/copy",
             "/dup", "/delete", "/fold", "/unfold", "/preempted", "/render", "/filter", "/table",
             "/refresh", "/rate", "/error", "/theme", "/palette", "/vim", "/mouse", "/help",
-            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/keys", "/set", "/dir",
+            "/quit", "/ls", "/plot", "/newplot", "/diff", "/media", "/show", "/config", "/keys", "/set", "/cache", "/dir",
             "/ssh", "/wandb", "/swanlab", "/tensorboard", "/tensor-board", "/update",
         ],
     };
@@ -5890,6 +5900,30 @@ impl App {
                     }
                     None => self.set_toast("render expects kitty, braille, halfblock, or auto", true),
                 },
+                "cache_dir" | "cache" => {
+                    let lower = val.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "reset" | "default" | "clear") {
+                        self.config.cache_dir = None;
+                        let _ = save_config(&self.config);
+                        let resolved = crate::theme::cache_root_dir();
+                        self.set_toast(format!("✓ Cache dir reset to {}", resolved.display()), false);
+                    } else {
+                        self.config.cache_dir = Some(val.clone());
+                        let _ = save_config(&self.config);
+                        let env_override = env::var("TINYTRACK_CACHE_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
+                        let resolved = crate::theme::cache_root_dir();
+                        if env_override.is_some() {
+                            self.set_toast(
+                                format!("✓ Saved cache_dir={val} (TINYTRACK_CACHE_DIR active: {})", resolved.display()),
+                                false,
+                            );
+                        } else {
+                            self.set_toast(format!("✓ Cache dir set to {}", resolved.display()), false);
+                        }
+                    }
+                }
                 "ema" => match val.parse::<f64>() {
                     Ok(v) if (0.0..1.0).contains(&v) => {
                         self.ema = v; self.config.ema = v; let _ = save_config(&self.config);
@@ -5921,6 +5955,37 @@ impl App {
                     _ => self.set_toast("show_preempted expects true or false", true),
                 },
                 other => self.set_toast(format!("unknown option '{other}'"), true),
+            },
+            Ok(SlashCmd::Cache(arg)) => match arg {
+                None => {
+                    let resolved = crate::theme::cache_root_dir();
+                    self.set_toast(format!("Cache dir: {}", resolved.display()), false);
+                }
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "reset" | "default" | "clear") {
+                        self.config.cache_dir = None;
+                        let _ = save_config(&self.config);
+                        let resolved = crate::theme::cache_root_dir();
+                        self.set_toast(format!("✓ Cache dir reset to {}", resolved.display()), false);
+                    } else {
+                        self.config.cache_dir = Some(trimmed.to_string());
+                        let _ = save_config(&self.config);
+                        let env_override = env::var("TINYTRACK_CACHE_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
+                        let resolved = crate::theme::cache_root_dir();
+                        if env_override.is_some() {
+                            self.set_toast(
+                                format!("✓ Saved cache_dir={trimmed} (TINYTRACK_CACHE_DIR active: {})", resolved.display()),
+                                false,
+                            );
+                        } else {
+                            self.set_toast(format!("✓ Cache dir set to {}", resolved.display()), false);
+                        }
+                    }
+                }
             },
             Ok(SlashCmd::Ssh(spec)) => {
                 self.begin_ssh_connect(spec, String::new());
@@ -10249,6 +10314,7 @@ impl App {
                     ("/config", "/config", "Show persisted config & themes folder", "/config"),
                     ("/keys", "/keys [init|reload]", "Create or reload custom keybindings.toml", "/keys init"),
                     ("/set", "/set <key> <val>", "Persist config option", "/set sync_secs 5"),
+                    ("/cache", "/cache [path|reset]", "Show or change cache directory for imports & SSH", "/cache ~/scratch/tt  /cache reset"),
                     ("/rate", "/rate <secs|off>", "Set cluster auto-sync rate or pause (alias /sync)", "/rate 15  /rate off"),
                     ("/error", "/error", "Show full sync / connection error details", "/error"),
                     ("/mouse", "/mouse [on|off]", "Toggle mouse capture to drag-copy text (or press m)", "/mouse off"),
@@ -11039,6 +11105,9 @@ mod tests {
         assert_eq!(parse_slash_command("/theme nord").unwrap(), SlashCmd::Theme(Some("nord".into())));
         assert_eq!(parse_slash_command("/config").unwrap(), SlashCmd::Config);
         assert_eq!(parse_slash_command("/set ema 0.5").unwrap(), SlashCmd::Set { key: "ema".into(), val: "0.5".into() });
+        assert_eq!(parse_slash_command("/cache").unwrap(), SlashCmd::Cache(None));
+        assert_eq!(parse_slash_command("/cache ~/my-cache").unwrap(), SlashCmd::Cache(Some("~/my-cache".into())));
+        assert_eq!(parse_slash_command("/cache reset").unwrap(), SlashCmd::Cache(Some("reset".into())));
         assert_eq!(parse_slash_command("/wandb alice/llm/exp-1").unwrap(), SlashCmd::Wandb("alice/llm/exp-1".into()));
         assert_eq!(parse_slash_command("/swanlab https://swanlab.cn/@bob/v/runs/r1").unwrap(), SlashCmd::Swanlab("https://swanlab.cn/@bob/v/runs/r1".into()));
         assert_eq!(parse_slash_command("/update").unwrap(), SlashCmd::Update);
