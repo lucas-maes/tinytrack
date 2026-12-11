@@ -9,7 +9,8 @@ use crate::import::{
 };
 use crate::reader::{MediaItem, Point, RunInfo, Store};
 use crate::server::{
-    ssh_master_alive, ssh_remote_has_media, start_ssh_master_pty, SourceManager, SshPtyAuth,
+    ssh_master_alive, ssh_remote_has_media, start_ssh_master_pty, try_ssh_master_noninteractive,
+    SourceManager, SshPtyAuth,
 };
 use crate::theme::{
     builtin_palettes, create_keybindings_template, create_theme_template, get_theme,
@@ -3283,6 +3284,8 @@ struct App {
     active_session: Option<RecentSource>,
     pending_launch: Option<TuiLaunchOpts>,
     ssh_auth: Option<SshAuthModal>,
+    ssh_probe_rx: Option<Receiver<(String, String, Result<bool, String>)>>,
+    ssh_connect_error: Option<String>,
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
     updating: bool,
@@ -3460,6 +3463,8 @@ impl App {
             active_session: None,
             pending_launch: None,
             ssh_auth: None,
+            ssh_probe_rx: None,
+            ssh_connect_error: None,
             available_update: None,
             update_check_rx: None,
             updating: false,
@@ -3933,6 +3938,7 @@ impl App {
     }
 
     fn begin_ssh_connect(&mut self, spec: String, dir: String) {
+        self.ssh_connect_error = None;
         match ssh_master_alive(&spec, &dir) {
             Ok(true) => {
                 self.finish_ssh_switch(spec, dir, Ok(()));
@@ -3940,10 +3946,27 @@ impl App {
             }
             Ok(false) => {}
             Err(e) => {
-                self.set_toast(format!("ssh error: {e}"), true);
+                self.ssh_connect_error = Some(e);
+                self.mode = Mode::ErrorModal { scroll: 0 };
                 return;
             }
         }
+        if self.ssh_probe_rx.is_some() {
+            self.set_toast("SSH connection already in progress...", false);
+            return;
+        }
+        let label = format!("Connecting to {spec}...");
+        self.pulling_label = Some(label.clone());
+        self.set_toast(label, false);
+        let (tx, rx) = mpsc::channel();
+        self.ssh_probe_rx = Some(rx);
+        thread::spawn(move || {
+            let res = try_ssh_master_noninteractive(&spec, &dir);
+            let _ = tx.send((spec, dir, res));
+        });
+    }
+
+    fn open_ssh_auth_modal(&mut self, spec: String, dir: String) {
         match start_ssh_master_pty(&spec, &dir) {
             Ok(pty) => {
                 let prev_mode = if self.mode == Mode::SshAuth {
@@ -3965,7 +3988,10 @@ impl App {
                 });
                 self.mode = Mode::SshAuth;
             }
-            Err(e) => self.set_toast(format!("ssh auth failed: {e}"), true),
+            Err(e) => {
+                self.ssh_connect_error = Some(format!("ssh auth failed: {e}"));
+                self.mode = Mode::ErrorModal { scroll: 0 };
+            }
         }
     }
 
@@ -4182,6 +4208,27 @@ impl App {
                 }
                 self.refresh_rx = None;
                 self.refresh_started_at = None;
+                dirty = true;
+            }
+        }
+        if let Some(rx) = &self.ssh_probe_rx {
+            if let Ok((spec, dir, res)) = rx.try_recv() {
+                self.ssh_probe_rx = None;
+                self.pulling_label = None;
+                match res {
+                    Ok(true) => {
+                        // Non-interactive key/agent auth succeeded silently: skip auth modal completely.
+                        self.finish_ssh_switch(spec, dir, Ok(()));
+                    }
+                    Ok(false) => {
+                        // Interactive auth (password/OTP/Duo) is genuinely required.
+                        self.open_ssh_auth_modal(spec, dir);
+                    }
+                    Err(msg) => {
+                        self.ssh_connect_error = Some(msg);
+                        self.mode = Mode::ErrorModal { scroll: 0 };
+                    }
+                }
                 dirty = true;
             }
         }
@@ -7416,6 +7463,7 @@ impl App {
             }
             Mode::ErrorModal { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') | KeyCode::Enter => {
+                    self.ssh_connect_error = None;
                     self.mode = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -10242,7 +10290,8 @@ impl App {
 
     fn draw_error_modal(&mut self, f: &mut Frame, area: Rect, scroll: usize) {
         let snap = self.source.status();
-        let has_err = snap.last_error.is_some();
+        let active_err = self.ssh_connect_error.as_deref().or(snap.last_error.as_deref());
+        let has_err = active_err.is_some();
         let red = Color::Rgb(239, 68, 68);
         let accent = if has_err { red } else { self.theme.accent };
         let box_w = ((area.width as usize * 86) / 100)
@@ -10303,7 +10352,7 @@ impl App {
             ]));
         }
         body.push(Line::default());
-        if let Some(ref err) = snap.last_error {
+        if let Some(err) = active_err {
             body.push(Line::from(Span::styled(
                 "Failed:",
                 Style::default().fg(red).add_modifier(Modifier::BOLD),
@@ -12382,5 +12431,41 @@ mod tests {
         sort_runs_newest_first(&mut runs);
         let ids_after: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids_after, vec!["new-run", "mid-run", "old-run"]);
+    }
+
+    #[test]
+    fn ssh_noninteractive_probe_skips_auth_modal_on_success_and_shows_error_modal_on_hard_error() {
+        let dir = env::temp_dir().join(format!("tt-tui-ssh-probe-{}", std::process::id()));
+        let src = SourceManager::new_local(dir, None, 3);
+        let mut app = App::new(src, None, UserConfig::default());
+
+        // Case 1: Hard SSH error (e.g. DNS failure) -> opens ErrorModal, never SshAuth
+        let (tx, rx) = mpsc::channel();
+        app.ssh_probe_rx = Some(rx);
+        tx.send((
+            "badhost:/runs".into(),
+            String::new(),
+            Err("ssh: Could not resolve hostname badhost".into()),
+        ))
+        .unwrap();
+        assert!(app.poll_background());
+        assert!(matches!(app.mode, Mode::ErrorModal { .. }));
+        assert!(app.ssh_auth.is_none());
+        assert_eq!(
+            app.ssh_connect_error.as_deref(),
+            Some("ssh: Could not resolve hostname badhost")
+        );
+
+        // Case 2: Silent key/agent success (Ok(true)) -> skips SshAuth modal completely
+        app.mode = Mode::Home;
+        app.ssh_connect_error = None;
+        let (tx2, rx2) = mpsc::channel();
+        app.ssh_probe_rx = Some(rx2);
+        app.config.sync_media = None;
+        tx2.send(("goodhost:/runs".into(), String::new(), Ok(true))).unwrap();
+        assert!(app.poll_background());
+        assert!(app.mode != Mode::SshAuth);
+        assert!(app.ssh_auth.is_none());
+        assert!(app.media_check_rx.is_some());
     }
 }
