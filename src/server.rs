@@ -443,6 +443,109 @@ pub fn ssh_master_alive(ssh_spec: &str, default_dir: &str) -> Result<bool, Strin
     Ok(alive)
 }
 
+/// Classify a failed non-interactive (`BatchMode=yes`) SSH handshake:
+/// - Returns `Ok(false)` when stderr indicates interactive authentication is required
+///   (password, OTP, Duo push, keyboard-interactive, passphrase, etc.).
+/// - Returns `Err(msg)` for non-auth failures (DNS, refused, timeout, changed host key, etc.).
+fn classify_batch_ssh_error(stderr: &str, status_str: &str) -> Result<bool, String> {
+    let lc = stderr.to_ascii_lowercase();
+    let needs_interactive = [
+        "permission denied",
+        "keyboard-interactive",
+        "password",
+        "passcode",
+        "verification",
+        "duo",
+        "authentication",
+        "too many authentication failures",
+        "publickey",
+        "passphrase",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+        && !lc.contains("host key verification failed");
+    if needs_interactive {
+        Ok(false)
+    } else {
+        let trimmed = stderr.trim();
+        if trimmed.is_empty() {
+            Err(format!("ssh failed ({status_str})"))
+        } else {
+            Err(trimmed.chars().take(4096).collect())
+        }
+    }
+}
+
+/// Attempt to establish an SSH ControlMaster non-interactively (`BatchMode=yes`, key/agent auth).
+/// - `Ok(true)`: already alive or key/agent auth succeeded silently (no password/OTP/push modal needed).
+/// - `Ok(false)`: interactive auth (password / OTP / Duo push) is required -> caller should use `start_ssh_master_pty`.
+/// - `Err(msg)`: hard connection/DNS/host-key error -> caller should display `msg` directly.
+pub fn try_ssh_master_noninteractive(ssh_spec: &str, default_dir: &str) -> Result<bool, String> {
+    if ssh_master_alive(ssh_spec, default_dir)? {
+        return Ok(true);
+    }
+    let target = parse_ssh_spec(ssh_spec, default_dir)?;
+    let sock = ssh_sock_path(&target);
+    let sock_opt = format!("ControlPath={}", sock.display());
+    let _ = fs::remove_file(&sock);
+
+    // Redirect stderr to a temp file and use `.status()` rather than `.output()` so a forked
+    // `ControlPersist=12h` background daemon inheriting fds can never block waiting for pipe EOF.
+    let err_path = std::env::temp_dir().join(format!(
+        "tt-ssh-batch-{}-{}.err",
+        std::process::id(),
+        now_ms()
+    ));
+    let err_stdio = fs::File::create(&err_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    let status = Command::new("ssh")
+        .args(&target.ssh_opts)
+        .args([
+            "-n",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ControlMaster=yes",
+            "-o",
+            &sock_opt,
+            "-o",
+            "ControlPersist=12h",
+            &target.host,
+            "true",
+        ])
+        .env_remove("SSH_ASKPASS")
+        .env_remove("DISPLAY")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err_stdio)
+        .status()
+        .map_err(|e| {
+            let _ = fs::remove_file(&err_path);
+            format!("failed to launch ssh: {e}")
+        })?;
+
+    let stderr_text = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&err_path);
+
+    if status.success() {
+        Ok(true)
+    } else {
+        let _ = fs::remove_file(&sock);
+        classify_batch_ssh_error(&stderr_text, &status.to_string())
+    }
+}
+
 /// Ensure an authenticated persistent SSH ControlMaster socket is open for `ssh_spec`.
 pub fn ensure_ssh_master(ssh_spec: &str, default_dir: &str) -> Result<(), String> {
     if ssh_master_alive(ssh_spec, default_dir)? {
@@ -890,8 +993,17 @@ fn build_ssh_transport(target: &SshTarget) -> String {
     parts.join(" ")
 }
 
-/// Lightweight probe over the authenticated ControlMaster checking whether any
-/// `media/` subdirectory exists under the remote SSH directory.
+const REMOTE_MEDIA_SENTINEL: &str = "__TT_HAS_MEDIA__";
+
+fn parse_remote_has_media_output(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .any(|l| l.trim() == REMOTE_MEDIA_SENTINEL)
+}
+
+/// Lightweight probe over the authenticated ControlMaster checking whether at least one
+/// non-empty regular media file exists under the remote SSH directory (ignoring empty
+/// `media/` directories and any SSH MOTD/banner noise).
 pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
     let Ok(target) = parse_ssh_spec(ssh_spec, default_dir) else {
         return false;
@@ -900,11 +1012,12 @@ pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
     let sock_opt = format!("ControlPath={}", sock.display());
     let quoted_dir = format!("'{}'", target.remote_dir.replace('\'', "'\\''"));
     let remote_cmd = format!(
-        "find {quoted_dir} -maxdepth 3 -type d -name media -print -quit 2>/dev/null"
+        "find {quoted_dir} -maxdepth 4 -type f -size +0c \\( -path '*/media/*' -o -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \\) 2>/dev/null | head -n 1 | grep -q . && printf '{REMOTE_MEDIA_SENTINEL}\\n'"
     );
     Command::new("ssh")
         .args(&target.ssh_opts)
         .args([
+            "-n",
             "-o",
             "ControlMaster=auto",
             "-o",
@@ -923,7 +1036,7 @@ pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .map(|o| o.status.success() && parse_remote_has_media_output(&o.stdout))
         .unwrap_or(false)
 }
 
@@ -1203,5 +1316,53 @@ mod tests {
             final_lines.iter().any(|l| l.contains("GOT:secret42")),
             "expected GOT:secret42 in {final_lines:?}"
         );
+    }
+
+    #[test]
+    fn parse_remote_has_media_output_ignores_motd_and_empty() {
+        assert!(!parse_remote_has_media_output(b""));
+        assert!(!parse_remote_has_media_output(b"Welcome to cluster login-01!\nLast login: Mon\n"));
+        assert!(!parse_remote_has_media_output(b"./runs/exp1/media\n"));
+        assert!(parse_remote_has_media_output(b"__TT_HAS_MEDIA__\n"));
+        assert!(parse_remote_has_media_output(
+            b"Welcome to cluster!\n__TT_HAS_MEDIA__\n"
+        ));
+    }
+
+    #[test]
+    fn classify_batch_ssh_error_distinguishes_auth_vs_network_errors() {
+        assert_eq!(
+            classify_batch_ssh_error(
+                "alice@cluster: Permission denied (publickey,keyboard-interactive).",
+                "exit status: 255",
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            classify_batch_ssh_error(
+                "Duo two-factor login required",
+                "exit status: 255",
+            ),
+            Ok(false)
+        );
+        let dns = classify_batch_ssh_error(
+            "ssh: Could not resolve hostname bad-host: nodename nor servname provided",
+            "exit status: 255",
+        );
+        assert!(dns.is_err());
+        assert!(dns.unwrap_err().contains("Could not resolve hostname"));
+
+        let refused = classify_batch_ssh_error(
+            "ssh: connect to host 10.0.0.1 port 22: Connection refused",
+            "exit status: 255",
+        );
+        assert!(refused.is_err());
+
+        // Host key verification failure must NOT be treated as an interactive auth prompt
+        let hostkey = classify_batch_ssh_error(
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+            "exit status: 255",
+        );
+        assert!(hostkey.is_err());
     }
 }
