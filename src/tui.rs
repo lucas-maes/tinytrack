@@ -43,7 +43,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -403,34 +403,170 @@ impl RenderMode {
 /// Set when the images go through tmux: commands in a passthrough, images shown by placeholder cells.
 static TMUX_KITTY: AtomicBool = AtomicBool::new(false);
 
-/// tmux hides the terminal it runs in: ask it for that terminal, and whether it lets its commands through.
-fn detect_tmux_kitty() -> bool {
+fn query_tmux_client_info() -> Option<(String, String)> {
     let asked = Command::new("tmux")
         .args(["display-message", "-p", "#{client_termname} #{allow-passthrough}"])
         .stderr(Stdio::null())
-        .output();
-    let Ok(asked) = asked else { return false };
+        .output()
+        .ok()?;
     let answer = String::from_utf8_lossy(&asked.stdout).to_ascii_lowercase();
     let mut words = answer.split_whitespace();
-    let (term, passthrough) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    (term.contains("kitty") || term.contains("ghostty")) && matches!(passthrough, "on" | "all")
+    let term = words.next().unwrap_or("").to_string();
+    let passthrough = words.next().unwrap_or("").to_string();
+    Some((term, passthrough))
+}
+
+fn tmux_passthrough_enabled() -> bool {
+    query_tmux_client_info()
+        .map(|(_, passthrough)| matches!(passthrough.as_str(), "on" | "all"))
+        .unwrap_or(false)
+}
+
+/// tmux hides the terminal it runs in: ask it for that terminal, and whether it lets its commands through.
+fn detect_tmux_kitty() -> bool {
+    let Some((term, passthrough)) = query_tmux_client_info() else {
+        return false;
+    };
+    (term.contains("kitty") || term.contains("ghostty") || term.contains("herdr"))
+        && matches!(passthrough.as_str(), "on" | "all")
+}
+
+pub(crate) fn is_basic_terminal_env(term_program: &str, term: &str) -> bool {
+    term_program == "Apple_Terminal" || term == "dumb"
+}
+
+pub(crate) fn detect_kitty_graphics_from_env(
+    term_program: &str,
+    term: &str,
+    kitty_window_id: &str,
+    ghostty_resources_dir: &str,
+) -> bool {
+    if is_basic_terminal_env(term_program, term) {
+        return false;
+    }
+    if !kitty_window_id.is_empty() || !ghostty_resources_dir.is_empty() {
+        return true;
+    }
+    let tp = term_program.to_ascii_lowercase();
+    if tp.contains("ghostty") || tp.contains("wezterm") || tp.contains("kitty") || tp.contains("herdr") {
+        return true;
+    }
+    let t = term.to_ascii_lowercase();
+    t.contains("kitty") || t.contains("ghostty") || t.contains("herdr")
 }
 
 fn detect_kitty_graphics() -> bool {
+    if is_basic_terminal() {
+        return false;
+    }
     if env::var("TMUX").map(|v| !v.is_empty()).unwrap_or(false) {
         let through = detect_tmux_kitty();
         TMUX_KITTY.store(through, Ordering::Relaxed);
         return through;
     }
-    if env::var("KITTY_WINDOW_ID").map(|v| !v.is_empty()).unwrap_or(false) {
-        return true;
+    let tp = env::var("TERM_PROGRAM").unwrap_or_default();
+    let term = env::var("TERM").unwrap_or_default();
+    let kwid = env::var("KITTY_WINDOW_ID").unwrap_or_default();
+    let ghostty_dir = env::var("GHOSTTY_RESOURCES_DIR").unwrap_or_default();
+    detect_kitty_graphics_from_env(&tp, &term, &kwid, &ghostty_dir)
+}
+
+/// Parse the raw reply from a Kitty Graphics protocol query (`i=31`) + DA1 sentinel (`\x1b[c`).
+pub(crate) fn parse_kitty_probe_response(buf: &[u8]) -> bool {
+    buf.windows(b"_Gi=31;OK".len()).any(|w| w == b"_Gi=31;OK")
+}
+
+fn da1_response_complete(buf: &[u8]) -> bool {
+    // DA1 reply has the form `\x1b[?...c` (e.g. `\x1b[?62;22c`).
+    let mut i = 0;
+    while i + 2 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
+                j += 1;
+            }
+            if j < buf.len() && buf[j] == b'c' {
+                return true;
+            }
+        }
+        i += 1;
     }
-    let tp = env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
-    if tp.contains("ghostty") || tp.contains("wezterm") || tp.contains("kitty") {
-        return true;
+    false
+}
+
+/// Active Kitty Graphics protocol probe for terminals where env vars are inconclusive
+/// (e.g. `herdr`, or `tt` running over SSH with `TERM=xterm-256color`).
+/// Must be called after raw mode is enabled and before crossterm polls stdin.
+#[cfg(unix)]
+fn probe_kitty_graphics_tty(via_tmux: bool) -> bool {
+    if is_basic_terminal() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
     }
-    let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
-    term.contains("kitty") || term.contains("ghostty")
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: std::ffi::c_short,
+        revents: std::ffi::c_short,
+    }
+    #[cfg(target_os = "macos")]
+    type Nfds = std::ffi::c_uint;
+    #[cfg(not(target_os = "macos"))]
+    type Nfds = std::ffi::c_ulong;
+    const POLLIN: std::ffi::c_short = 0x0001;
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: std::ffi::c_int) -> std::ffi::c_int;
+        fn read(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    }
+
+    let query: &[u8] = if via_tmux {
+        b"\x1bPtmux;\x1b\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\x1b\\\x1b\\\x1b[c"
+    } else {
+        b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c"
+    };
+    let mut stdout = io::stdout();
+    if stdout.write_all(query).is_err() || stdout.flush().is_err() {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(120);
+    let mut buf = Vec::with_capacity(128);
+    let mut tmp = [0u8; 256];
+    let mut last_read: Option<Instant> = None;
+
+    while Instant::now() < deadline && buf.len() < 4096 {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, 20) as std::ffi::c_int;
+        let mut pfd = PollFd { fd: 0, events: POLLIN, revents: 0 };
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1 as Nfds, rem_ms) };
+        if rc > 0 && (pfd.revents & POLLIN) != 0 {
+            let n = unsafe { read(0, tmp.as_mut_ptr() as *mut std::ffi::c_void, tmp.len()) };
+            if n > 0 {
+                buf.extend_from_slice(&tmp[..n as usize]);
+                last_read = Some(Instant::now());
+                if da1_response_complete(&buf) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else if rc == 0 {
+            if let Some(lr) = last_read {
+                if lr.elapsed() >= Duration::from_millis(25) {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    parse_kitty_probe_response(&buf)
+}
+
+#[cfg(not(unix))]
+fn probe_kitty_graphics_tty(_via_tmux: bool) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3067,7 +3203,7 @@ static EVER_EMITTED_KITTY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn is_basic_terminal() -> bool {
     let tp = env::var("TERM_PROGRAM").unwrap_or_default();
     let term = env::var("TERM").unwrap_or_default();
-    tp == "Apple_Terminal" || term == "dumb"
+    is_basic_terminal_env(&tp, &term)
 }
 
 struct TermGuard;
@@ -11195,6 +11331,16 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
     let _guard = TermGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::new(source, key, cfg);
+    if !app.kitty_supported && !is_basic_terminal() {
+        let in_tmux = env::var("TMUX").map(|v| !v.is_empty()).unwrap_or(false);
+        let can_probe = !in_tmux || tmux_passthrough_enabled();
+        if can_probe && probe_kitty_graphics_tty(in_tmux) {
+            if in_tmux {
+                TMUX_KITTY.store(true, Ordering::Relaxed);
+            }
+            app.kitty_supported = true;
+        }
+    }
     if let Some(ref theme_name) = opts.theme {
         app.raw_theme = get_theme(theme_name);
         app.theme = ThemeColors::from_theme_and_palette(
@@ -12816,5 +12962,33 @@ mod tests {
         assert!(app.mode != Mode::SshAuth);
         assert!(app.ssh_auth.is_none());
         assert!(app.media_check_rx.is_some());
+    }
+
+    #[test]
+    fn kitty_auto_detect_env_and_tty_probe_response() {
+        // Fast env detection: recognizes herdr, GHOSTTY_RESOURCES_DIR, ghostty, kitty, wezterm
+        assert!(detect_kitty_graphics_from_env("herdr", "xterm-256color", "", ""));
+        assert!(detect_kitty_graphics_from_env("", "xterm-herdr", "", ""));
+        assert!(detect_kitty_graphics_from_env("", "xterm-256color", "", "/Applications/Ghostty.app/Contents/Resources"));
+        assert!(detect_kitty_graphics_from_env("ghostty", "xterm-256color", "", ""));
+        assert!(detect_kitty_graphics_from_env("", "xterm-256color", "1", ""));
+        // Inconclusive SSH env (xterm-256color, no TERM_PROGRAM) -> false from env (triggers TTY probe)
+        assert!(!detect_kitty_graphics_from_env("", "xterm-256color", "", ""));
+        // Basic terminals are ALWAYS blocked even if stray vars are present
+        assert!(!detect_kitty_graphics_from_env("Apple_Terminal", "xterm-256color", "1", "/ghostty"));
+        assert!(!detect_kitty_graphics_from_env("", "dumb", "1", "/ghostty"));
+
+        // TTY Kitty Graphics protocol probe response parsing + DA1 completion
+        let ok_reply = b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c";
+        assert!(parse_kitty_probe_response(ok_reply));
+        assert!(da1_response_complete(ok_reply));
+
+        let da1_only = b"\x1b[?62;22c";
+        assert!(!parse_kitty_probe_response(da1_only));
+        assert!(da1_response_complete(da1_only));
+
+        assert!(!parse_kitty_probe_response(b""));
+        assert!(!parse_kitty_probe_response(b"\x1b_Gi=31;EINVAL:bad\x1b\\\x1b[?62;c"));
+        assert!(!da1_response_complete(b"\x1b_Gi=31;OK\x1b\\"));
     }
 }
