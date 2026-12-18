@@ -1213,16 +1213,17 @@ pub(crate) fn config_table_columns(runs: &[RunInfo], diff_only: bool) -> (Vec<St
             sum_keys.insert(k.clone());
         }
     }
+    let differs = |k: &String| {
+        let vals: BTreeSet<Option<&String>> = per_run_cfg.iter().map(|m| m.get(k)).collect();
+        vals.len() > 1
+    };
     let cfg_cols: Vec<String> = if diff_only && runs.len() > 1 {
-        cfg_keys
-            .into_iter()
-            .filter(|k| {
-                let vals: BTreeSet<Option<&String>> = per_run_cfg.iter().map(|m| m.get(k)).collect();
-                vals.len() > 1
-            })
-            .collect()
+        cfg_keys.into_iter().filter(differs).collect()
     } else {
-        cfg_keys.into_iter().collect()
+        // The keys that differ between the runs come first: among many columns they are the ones to look at.
+        let (mut cols, same): (Vec<String>, Vec<String>) = cfg_keys.into_iter().partition(differs);
+        cols.extend(same);
+        cols
     };
     (cfg_cols, sum_keys.into_iter().collect())
 }
@@ -12503,11 +12504,19 @@ mod tests {
             mk("r1", serde_json::json!({"lr": 0.0003, "arch": "llama"}), serde_json::json!({"loss": 1.2})),
             mk("r2", serde_json::json!({"lr": 0.0001, "arch": "llama"}), serde_json::json!({"loss": 1.1})),
         ];
+        // The keys that differ come first, then the ones that are the same in every run, each group by name.
         let (all_cfg, sum_cols) = config_table_columns(&runs, false);
-        assert_eq!(all_cfg, vec!["arch".to_string(), "lr".to_string()]);
+        assert_eq!(all_cfg, vec!["lr".to_string(), "arch".to_string()]);
         assert_eq!(sum_cols, vec!["loss".to_string()]);
         let (diff_cfg, _) = config_table_columns(&runs, true);
         assert_eq!(diff_cfg, vec!["lr".to_string()]);
+        let many = vec![
+            mk("r1", serde_json::json!({"adam": 0.9, "bf16": true, "lr": 0.0003, "seed": 1}), serde_json::json!({})),
+            mk("r2", serde_json::json!({"adam": 0.9, "bf16": true, "lr": 0.0001, "seed": 1}), serde_json::json!({})),
+            mk("r3", serde_json::json!({"adam": 0.9, "lr": 0.0001, "seed": 2}), serde_json::json!({})),
+        ];
+        assert_eq!(config_table_columns(&many, false).0, ["bf16", "lr", "seed", "adam"]);
+        assert_eq!(config_table_columns(&many[..1], false).0, ["adam", "bf16", "lr", "seed"], "one run: by name");
 
         assert_eq!(parse_slash_command("/dup").unwrap(), SlashCmd::Dup);
         assert_eq!(parse_slash_command("/clone").unwrap(), SlashCmd::Dup);
