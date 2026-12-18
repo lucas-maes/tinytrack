@@ -2144,6 +2144,27 @@ fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
 enum SummaryPayload {
     Scalar(f64),
     Image(Vec<u8>),
+    Text(String),
+}
+
+/// The first string of a string tensor, which is how TensorBoard keeps a text summary.
+fn decode_tensor_string(buf: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_pb_varint(buf, &mut pos)?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u8;
+        if field == 8 && wire == 2 {
+            let len = read_pb_varint(buf, &mut pos)? as usize;
+            if len > buf.len() - pos {
+                return None;
+            }
+            return Some(String::from_utf8_lossy(&buf[pos..pos + len]).into_owned());
+        } else {
+            skip_pb_field(buf, &mut pos, wire)?;
+        }
+    }
+    None
 }
 
 fn decode_summary_image(buf: &[u8]) -> Option<Vec<u8>> {
@@ -2170,6 +2191,7 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
     let mut tag_name = String::new();
     let mut val: Option<f64> = None;
     let mut img: Option<Vec<u8>> = None;
+    let mut text: Option<String> = None;
 
     while pos < buf.len() {
         let tag = read_pb_varint(buf, &mut pos)?;
@@ -2211,6 +2233,9 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
                 if val.is_none() {
                     val = decode_tensor_scalar(&buf[pos..pos + len]);
                 }
+                if val.is_none() {
+                    text = decode_tensor_string(&buf[pos..pos + len]);
+                }
                 pos += len;
             }
             _ => skip_pb_field(buf, &mut pos, wire)?,
@@ -2223,8 +2248,10 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
     if let Some(bytes) = img {
         return Some((tag_name, SummaryPayload::Image(bytes)));
     }
-    val.filter(|v| v.is_finite())
-        .map(|v| (tag_name, SummaryPayload::Scalar(v)))
+    if let Some(v) = val.filter(|v| v.is_finite()) {
+        return Some((tag_name, SummaryPayload::Scalar(v)));
+    }
+    text.map(|t| (tag_name, SummaryPayload::Text(t)))
 }
 
 struct TbScalar {
@@ -2247,6 +2274,8 @@ struct TbImage {
 struct TbEvents {
     scalars: Vec<TbScalar>,
     images: Vec<TbImage>,
+    /// The training arguments, when the logs hold them.
+    config: Option<Map<String, Value>>,
 }
 
 fn decode_tfevent_record(buf: &[u8], out: &mut TbEvents) {
@@ -2324,6 +2353,15 @@ fn decode_tfevent_record(buf: &[u8], out: &mut TbEvents) {
                             let mime = detect_mime(&data, None);
                             out.images.push(TbImage { step, wall_ms, tag: metric, mime, data });
                         }
+                        // HuggingFace Trainer writes its training arguments once, as JSON, in the text
+                        // summary `args`: they are the config of the run.
+                        SummaryPayload::Text(text) => {
+                            if metric.strip_suffix("/text_summary").unwrap_or(&metric) == "args" {
+                                if let Ok(Value::Object(args)) = serde_json::from_str(&text) {
+                                    out.config = Some(args);
+                                }
+                            }
+                        }
                     }
                 }
                 spos += len;
@@ -2387,6 +2425,7 @@ struct TbCursor {
 }
 
 const TB_CURSOR_FILE: &str = ".import_cursor";
+const TB_STAMP_ARGS: &str = "+args";
 const TB_HEAD_LEN: u64 = 64;
 
 impl TbCursor {
@@ -2518,6 +2557,20 @@ fn write_tensorboard_events(
     fw.sync()
 }
 
+/// Gives the run the config its logs hold, when `meta.enc` has another one. The reader sees that the file
+/// changed and reads it again.
+fn set_run_config(run_dir_path: &Path, config: Map<String, Value>, key: Option<&MasterKey>) -> io::Result<()> {
+    let meta_path = run_dir_path.join("meta.enc");
+    let invalid = |e: serde_json::Error| io::Error::new(io::ErrorKind::InvalidData, e);
+    let mut meta: RunMeta = serde_json::from_slice(&open_blob(key, &fs::read(&meta_path)?)?).map_err(invalid)?;
+    let config = Value::Object(config);
+    if meta.config == config {
+        return Ok(());
+    }
+    meta.config = config;
+    atomic_write(&meta_path, &seal_blob(key, &serde_json::to_vec(&meta).map_err(invalid)?)?)
+}
+
 /// Adds to the shard what the logs gained since `cursor`. `None`: the logs or the shard are not the ones the
 /// cursor was taken on, or a metric went back to an earlier step, and the run is imported from its start.
 fn append_tensorboard_run(
@@ -2527,7 +2580,10 @@ fn append_tensorboard_run(
     key: Option<&MasterKey>,
     cursor: TbCursor,
 ) -> Option<TbCursor> {
-    let (logs, events) = read_new_tensorboard_events(files, &cursor.logs)?;
+    let (logs, mut events) = read_new_tensorboard_events(files, &cursor.logs)?;
+    if let Some(config) = events.config.take() {
+        set_run_config(run_dir_path, config, key).ok()?;
+    }
     let names: Vec<String> = cursor.metrics.iter().map(|m| m.name.clone()).collect();
     let mut fw = FrameWriter::reopen(shard, key, cursor.seq, &names).ok()?;
     if fw.len != cursor.shard_len || hex_encode(&fw.salt) != cursor.salt {
@@ -2554,18 +2610,22 @@ fn rewrite_tensorboard_run(
     files: &[PathBuf],
     key: Option<&MasterKey>,
 ) -> io::Result<TbCursor> {
-    let (logs, events) = read_all_tensorboard_events(files);
+    let (logs, mut events) = read_all_tensorboard_events(files);
+    let config = events.config.take().unwrap_or_default();
     let created_ms = earliest_path_time_ms(files).unwrap_or_else(now_ms);
     let walls = events.scalars.iter().map(|s| s.wall_ms).chain(events.images.iter().map(|i| i.wall_ms));
     let finished_ms = walls.max().unwrap_or(created_ms);
     let meta = RunMeta {
         project: "tensorboard".to_string(),
         id: run_id.to_string(),
-        config: Value::Object(Map::new()),
+        config: Value::Object(config.clone()),
         tags: Vec::new(),
         created_ms,
     };
     seed_run_meta(run_dir_path, &meta, key)?;
+    // A run that was imported before keeps its `meta.enc`, and takes the config its logs hold now. A
+    // `meta.enc` that cannot be read is left as it is.
+    let _ = set_run_config(run_dir_path, config, key);
     // The new shard is written whole under another name, then takes the place of the old one in one step.
     let whole = shard.with_extension("tmp");
     fs::create_dir_all(run_dir_path.join("events"))?;
@@ -2584,7 +2644,9 @@ fn rewrite_tensorboard_run(
 /// Imports one TensorBoard run from its logs, in name order. A run whose logs did not change is skipped by
 /// its import stamp; one whose logs grew gets the new points at the end of its shard.
 fn import_tensorboard_run(out_dir: &Path, run_id: &str, files: &[PathBuf], key: Option<&MasterKey>) -> io::Result<String> {
-    let stamp = compute_source_stamp(files);
+    // The stamp also says that the import reads the training arguments: a run imported before it did is
+    // imported once more from the start of its logs, where they are.
+    let stamp = format!("{}{TB_STAMP_ARGS}", compute_source_stamp(files));
     if let Some(existing) = check_import_stamp(out_dir, "tensorboard", run_id, key, &stamp) {
         return Ok(existing);
     }
@@ -2595,7 +2657,10 @@ fn import_tensorboard_run(out_dir: &Path, run_id: &str, files: &[PathBuf], key: 
     let Some(_lock) = ImportLock::take(&run_dir_path) else {
         return Ok(run_dir);
     };
-    let appended = TbCursor::load(&run_dir_path, key).and_then(|c| append_tensorboard_run(&run_dir_path, &shard, files, key, c));
+    let read_args = fs::read_to_string(run_dir_path.join(".import_stamp")).is_ok_and(|s| s.trim().ends_with(TB_STAMP_ARGS));
+    let appended = TbCursor::load(&run_dir_path, key)
+        .filter(|_| read_args)
+        .and_then(|c| append_tensorboard_run(&run_dir_path, &shard, files, key, c));
     let cursor = match appended {
         Some(cursor) => cursor,
         None => rewrite_tensorboard_run(&run_dir_path, &shard, run_id, files, key)?,
@@ -2890,6 +2955,38 @@ machine api.wandb.ai
         rec
     }
 
+    /// One TensorBoard record: the text summary `tag`, as `SummaryWriter.add_text` writes it (a string tensor
+    /// under `tag/text_summary`).
+    fn tb_text_record(wall_secs: f64, tag: &str, text: &str) -> Vec<u8> {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        let (mut tensor, mut val, mut sum, mut ev, mut rec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        pb_varint(1 << 3, &mut tensor);
+        pb_varint(7, &mut tensor);
+        pb_bytes(8, text.as_bytes(), &mut tensor);
+        pb_bytes(1, format!("{tag}/text_summary").as_bytes(), &mut val);
+        pb_bytes(8, &tensor, &mut val);
+        pb_bytes(1, &val, &mut sum);
+        pb_varint((1 << 3) | 1, &mut ev);
+        ev.extend_from_slice(&wall_secs.to_le_bytes());
+        pb_bytes(5, &sum, &mut ev);
+        rec.extend_from_slice(&(ev.len() as u64).to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&ev);
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec
+    }
+
     fn tb_records(steps: std::ops::Range<u64>) -> Vec<u8> {
         steps.flat_map(|s| tb_scalar_record(s, 1000.0 + s as f64, "train/loss", s as f32)).collect()
     }
@@ -2961,6 +3058,74 @@ machine api.wandb.ai
             let whole_out = base.join("whole");
             convert_tensorboard_dir(&base.join("logs"), &whole_out, key.clone()).unwrap();
             assert_eq!(tb_loss(&out, key.as_ref()), tb_loss(&whole_out, key.as_ref()));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn tensorboard_args_text_of_a_huggingface_trainer_is_the_config_of_the_run() {
+        /// The config of the only run, as a store that is opened now reads it.
+        fn config(out: &Path, key: Option<&MasterKey>) -> Value {
+            let mut store = crate::reader::Store::new(out.to_path_buf(), key.cloned());
+            store.refresh().unwrap();
+            store.list_runs()[0].config.clone()
+        }
+        let args = r#"{"learning_rate": 5e-05, "seed": 42, "report_to": ["tensorboard"]}"#;
+        for key in [None, Some(MasterKey::random())] {
+            let base = tb_test_dir(if key.is_some() { "args-enc" } else { "args" });
+            let (log, out) = (base.join("logs/exp1/events.out.tfevents.1.host"), base.join("out"));
+
+            // A training that just started: its log is there, the arguments are not written to it yet.
+            // The store stays open, as the one of the TUI.
+            fs::write(&log, b"").unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            let mut store = crate::reader::Store::new(out.clone(), key.clone());
+            let live = |store: &mut crate::reader::Store| -> Value {
+                store.refresh().unwrap();
+                store.list_runs()[0].config.clone()
+            };
+            assert_eq!(live(&mut store), serde_json::json!({}));
+
+            // As Trainer writes them: the arguments, the config of the model, then the points.
+            let mut written = tb_text_record(1000.0, "args", args);
+            written.extend_from_slice(&tb_text_record(1000.0, "model_config", r#"{"hidden_size": 8}"#));
+            written.extend_from_slice(&tb_records(1..4));
+            fs::write(&log, &written).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert_eq!(live(&mut store), serde_json::from_str::<Value>(args).unwrap(), "the open store shows them");
+            assert_eq!(config(&out, key.as_ref()), serde_json::from_str::<Value>(args).unwrap());
+            assert_eq!(tb_loss(&out, key.as_ref()).len(), 3, "the points are read as before");
+
+            // A log that grows keeps its config, and a text that is not a JSON object leaves it alone.
+            written.extend_from_slice(&tb_text_record(1004.0, "args", "not json"));
+            written.extend_from_slice(&tb_text_record(1004.0, "args", "[1, 2]"));
+            written.extend_from_slice(&tb_records(4..5));
+            fs::write(&log, &written).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert_eq!(config(&out, key.as_ref())["seed"], 42);
+            assert_eq!(tb_loss(&out, key.as_ref()).len(), 4);
+
+            // Arguments that come later, as when a training is started again with other ones, take their place.
+            written.extend_from_slice(&tb_text_record(1005.0, "args", r#"{"seed": 43}"#));
+            fs::write(&log, &written).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert_eq!(live(&mut store), serde_json::json!({ "seed": 43 }));
+
+            // A run that was imported before the import read the arguments gets them at the next import.
+            let run = fs::read_dir(&out).unwrap().flatten().find(|e| e.path().join("meta.enc").exists()).unwrap().path();
+            let stamp = fs::read_to_string(run.join(".import_stamp")).unwrap();
+            fs::write(run.join(".import_stamp"), stamp.trim_end_matches(TB_STAMP_ARGS)).unwrap();
+            set_run_config(&run, Map::new(), key.as_ref()).unwrap();
+            assert_eq!(config(&out, key.as_ref()), serde_json::json!({}));
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert_eq!(config(&out, key.as_ref()), serde_json::json!({ "seed": 43 }));
+            assert_eq!(tb_loss(&out, key.as_ref()).len(), 4);
+
+            // A log without arguments that takes the place of this one takes the config away with it.
+            fs::write(&log, tb_records(1..3)).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert_eq!(live(&mut store), serde_json::json!({}));
+            assert_eq!(tb_loss(&out, key.as_ref()).len(), 2);
             let _ = fs::remove_dir_all(&base);
         }
     }

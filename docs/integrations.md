@@ -142,6 +142,8 @@ Pull or convert existing runs from **Weights & Biases** (online API or offline `
 
 A TensorBoard log that grew since it was imported is read from where the last import stopped, and its new points are added at the end of the run: the points keep the time TensorBoard wrote them at.
 
+A log written by HuggingFace `Trainer` holds its training arguments (the text summary `args`): they become the config of the run, as for a native or W&B run (`tt diff`, `/filter learning_rate=3e-4`, the Runs & Config table).
+
 ```bash
 # TensorBoard .tfevents (single file or recursive logdir tree — pure Rust, zero TensorFlow dep)
 tt tensorboard ./tb_logs                      # or `tt tb ./tb_logs`

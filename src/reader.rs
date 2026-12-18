@@ -61,6 +61,8 @@ struct FileTail {
 
 struct RunState {
     meta: RunMeta,
+    /// The time and the size of `meta.enc` when it was read.
+    meta_stamp: Option<(SystemTime, u64)>,
     summary: Value,
     summary_mtime: Option<SystemTime>,
     files: HashMap<String, FileTail>,
@@ -86,18 +88,29 @@ impl Store {
         for entry in entries.flatten() {
             let run_path = entry.path();
             let meta_path = run_path.join("meta.enc");
-            if !run_path.is_dir() || !meta_path.is_file() { continue; }
+            let Some(meta_file) = fs::metadata(&meta_path).ok().filter(|m| m.is_file()) else { continue };
+            if !run_path.is_dir() { continue; }
             let run_dir = entry.file_name().to_string_lossy().into_owned();
+            let meta_stamp = meta_file.modified().ok().map(|time| (time, meta_file.len()));
             if !self.runs.contains_key(&run_dir) {
                 let Some(meta) = read_json_blob::<RunMeta>(&meta_path, self.key.as_ref()) else { continue };
                 self.runs.insert(run_dir.clone(), RunState {
                     meta,
+                    meta_stamp,
                     summary: Value::Object(Default::default()),
                     summary_mtime: None,
                     files: HashMap::new(),
                 });
             }
             let run = self.runs.get_mut(&run_dir).unwrap();
+            // An import can give a run its config after the run was first read: `meta.enc` is read again
+            // when its time or its size changes.
+            if meta_stamp != run.meta_stamp {
+                if let Some(meta) = read_json_blob::<RunMeta>(&meta_path, self.key.as_ref()) {
+                    run.meta = meta;
+                    run.meta_stamp = meta_stamp;
+                }
+            }
             let sum_path = run_path.join("summary.enc");
             if let Ok(m) = fs::metadata(&sum_path) {
                 let mtime = m.modified().ok();
