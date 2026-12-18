@@ -2203,15 +2203,39 @@ fn kitty_out(seq: &str) -> Cow<'_, str> {
     }
 }
 
-/// Fill each rect with the placeholder cells of its image: the n-th rect shows image n, named by the colour
-/// of its cells. tmux draws them as any text, so the image follows its pane. The colour is one of the 255
-/// indexed ones, which tmux passes on unchanged: images past the 255th are not shown.
-pub(crate) fn stamp_kitty_placeholders(buf: &mut Buffer, rects: &[Rect]) {
+/// The high byte of the image ids of this process under tmux, 1..=255, from its pane (`%N`). The panes of a
+/// tmux share the images of the terminal it runs in, so two processes that both number their images from 1
+/// would draw over each other. Panes whose numbers differ by a multiple of 255 still do.
+pub(crate) fn tmux_pane_namespace(pane: &str, pid: u32) -> u8 {
+    let n = pane.trim_start_matches('%').parse::<u32>().unwrap_or(pid);
+    (n % 255) as u8 + 1
+}
+
+/// The namespace of the images of this process: that of its pane under tmux, none (0) elsewhere.
+fn kitty_namespace() -> u8 {
+    if TMUX_KITTY.load(Ordering::Relaxed) {
+        tmux_pane_namespace(&env::var("TMUX_PANE").unwrap_or_default(), std::process::id())
+    } else {
+        0
+    }
+}
+
+/// The id of the image in `slot` (1-based): the namespace in its high byte, the slot in the low ones.
+pub(crate) fn kitty_image_id(ns: u8, slot: usize) -> usize {
+    (ns as usize) << 24 | slot
+}
+
+/// Fill each rect with the placeholder cells of its image: the n-th rect shows image n of the namespace `ns`,
+/// named by the colour of its cells and by their third mark. tmux draws them as any text, so the image follows
+/// its pane. The colour is one of the 255 indexed ones, which tmux passes on unchanged: images past the 255th
+/// are not shown.
+pub(crate) fn stamp_kitty_placeholders(buf: &mut Buffer, rects: &[Rect], ns: u8) {
+    let high = KITTY_DIACRITICS[ns as usize];
     for (slot, rect) in rects.iter().enumerate().take(255) {
         for (dy, row) in KITTY_DIACRITICS.iter().enumerate().take(rect.height as usize) {
             for (dx, col) in KITTY_DIACRITICS.iter().enumerate().take(rect.width as usize) {
                 if let Some(cell) = buf.cell_mut((rect.x + dx as u16, rect.y + dy as u16)) {
-                    cell.set_symbol(&format!("\u{10EEEE}{row}{col}"));
+                    cell.set_symbol(&format!("\u{10EEEE}{row}{col}{high}"));
                     cell.set_fg(Color::Indexed(slot as u8 + 1));
                 }
             }
@@ -11487,7 +11511,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
             terminal.draw(|f| {
                 app.draw(f);
                 if TMUX_KITTY.load(Ordering::Relaxed) && app.kitty_enabled() {
-                    stamp_kitty_placeholders(f.buffer_mut(), &app.kitty_slot_rects());
+                    stamp_kitty_placeholders(f.buffer_mut(), &app.kitty_slot_rects(), kitty_namespace());
                 }
             })?;
             let kitty_enabled = app.kitty_enabled();
@@ -11522,6 +11546,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     let mut kbuf = String::with_capacity(4096);
                     let mut new_slot_hashes: Vec<u64> = Vec::new();
                     let mut img_id = 0usize;
+                    let ns = kitty_namespace();
                     if kitty_enabled {
                         for kp in &app.kitty_plots {
                             if suppress_fullscreen_kitty || !app.kitty_rect_shown(kp.rect) {
@@ -11541,7 +11566,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                     render_rgba_plot(kp, &app.theme, app.cell_px);
                                 let mut seq = format!("\x1b[{};{}H", kp.rect.y + 1, kp.rect.x + 1);
                                 seq.push_str(&kitty_transmit_rgba_id(
-                                    img_id,
+                                    kitty_image_id(ns, img_id),
                                     &rgba,
                                     px_w,
                                     px_h,
@@ -11561,7 +11586,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                                 new_slot_hashes.push(0);
                                 kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
                                 kbuf.push_str(&kitty_transmit_png_id(
-                                    img_id,
+                                    kitty_image_id(ns, img_id),
                                     png,
                                     rect.width as usize,
                                     rect.height as usize,
@@ -11576,7 +11601,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                             new_slot_hashes.push(0);
                             kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
                             kbuf.push_str(&kitty_transmit_png_id(
-                                img_id,
+                                kitty_image_id(ns, img_id),
                                 png,
                                 rect.width as usize,
                                 rect.height as usize,
@@ -11593,6 +11618,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                         out.push_str("\x1b[?2026h");
                         out.push_str(&kbuf);
                         for stale_id in (img_id + 1)..=last_kitty_count {
+                            let stale_id = kitty_image_id(ns, stale_id);
                             out.push_str(&format!("\x1b_Ga=d,d=i,i={stale_id},q=2\x1b\\"));
                         }
                         if app.cmd_mode {
@@ -12026,6 +12052,22 @@ mod tests {
     }
 
     #[test]
+    fn tmux_image_ids_are_namespaced_by_pane() {
+        // The example of the Kitty protocol: colour 42 with the third mark of 2 names image 42 + (2 << 24).
+        assert_eq!(kitty_image_id(2, 42), 33554474);
+        // No namespace outside tmux: the id is the slot.
+        assert_eq!(kitty_image_id(0, 5), 5);
+        // Every image of a pane is apart from every image of another.
+        assert!(kitty_image_id(1, 255) < kitty_image_id(2, 1));
+
+        assert_eq!(tmux_pane_namespace("%0", 9), 1);
+        assert_eq!(tmux_pane_namespace("%254", 9), 255);
+        assert_eq!(tmux_pane_namespace("%255", 9), 1);
+        // Without a pane, the process id.
+        assert_eq!(tmux_pane_namespace("", 9), 10);
+    }
+
+    #[test]
     fn tmux_passthrough_wrapping_and_placeholder_cells() {
         // Each command in its own passthrough with its ESCs doubled, an image as a virtual placement,
         // what is not a Kitty command left as it is.
@@ -12040,13 +12082,14 @@ mod tests {
             "\x1bPtmux;\x1b\x1b_Ga=d,d=A,q=2\x1b\x1b\\\x1b\\"
         );
 
-        // The second rect shows image 2: its cell on row 1, column 2 carries the marks of 1 and 2.
+        // The second rect shows image 2 of namespace 2: its cell on row 1, column 2 carries the marks of 1, 2
+        // and of the namespace.
         let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
-        stamp_kitty_placeholders(&mut buf, &[Rect::new(0, 0, 2, 2), Rect::new(4, 1, 3, 2)]);
+        stamp_kitty_placeholders(&mut buf, &[Rect::new(0, 0, 2, 2), Rect::new(4, 1, 3, 2)], 2);
         let cell = buf.cell((6, 2)).unwrap();
-        assert_eq!(cell.symbol(), "\u{10EEEE}\u{030D}\u{030E}");
+        assert_eq!(cell.symbol(), "\u{10EEEE}\u{030D}\u{030E}\u{030E}");
         assert_eq!(cell.fg, Color::Indexed(2));
-        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "\u{10EEEE}\u{0305}\u{0305}");
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "\u{10EEEE}\u{0305}\u{0305}\u{030E}");
         assert_eq!(buf.cell((7, 2)).unwrap().symbol(), " ");
         assert_eq!(buf.cell((6, 3)).unwrap().symbol(), " ");
     }
