@@ -975,8 +975,10 @@ pub fn render_plot_svg(
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
     ));
+    // The size is written in pixels: macOS `sips`, which makes the PNG when `rsvg-convert` is missing, reads
+    // `100%` as 100 px and leaves the rest of the plot without a background.
     svg.push_str(&format!(
-        "  <rect width=\"100%\" height=\"100%\" fill=\"{}\" rx=\"{}\"/>\n",
+        "  <rect width=\"{w}\" height=\"{h}\" fill=\"{}\" rx=\"{}\"/>\n",
         xml_escape(&theme.bg),
         theme.radius_px.min(8)
     ));
@@ -2730,6 +2732,14 @@ mod tests {
         assert!(svg.contains("Loss &lt;A&amp;B&gt;"));
         assert!(svg.contains("<polyline "));
         assert!(svg.contains("run-a"));
+    }
+
+    #[test]
+    fn render_plot_svg_background_covers_the_plot_in_pixels() {
+        let theme = crate::theme::get_theme("midnight");
+        let svg = render_plot_svg("", "train/loss", &[], &theme, 0.0);
+        assert!(svg.contains("<rect width=\"840\" height=\"460\" fill=\"#111318\""), "{svg}");
+        assert!(!svg.contains("100%"), "{svg}");
     }
 
     #[test]
